@@ -131,7 +131,6 @@ async function main() {
   // 4. Eksekusi sinyal terbaik (hanya jika data LIVE & status ENTRY_READY)
   let activeCount = openPositions.length + openOrders.filter((o) => !o.reduceOnly).length;
 
-  for (const s of actionable) {
     const MIN_EXECUTION_SCORE = 80;
 
   for (const s of actionable) {
