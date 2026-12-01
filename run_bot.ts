@@ -65,6 +65,14 @@ async function main() {
 
   // 2. Tarik data instrumen & ticker dari Bybit
   await bybitClient.refreshInstruments();
+  // Cek diagnosa koneksi langsung ke Relay
+  const testRes = await fetch(`${bybitBase}/v5/market/time`).catch((e) => e);
+  if (testRes instanceof Response) {
+    console.log('🔎 Tes Relay HTTP:', testRes.status, (await testRes.text()).slice(0, 150));
+  } else {
+    console.log('🔎 Tes Relay Error:', testRes);
+  }
+  console.log('🔎 Health BybitClient:', JSON.stringify(bybitClient.getHealth().bybitRest));
   const tickers = await bybitClient.getTickers();
   const signals: TradingSignal[] = [];
 
