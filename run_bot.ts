@@ -31,17 +31,36 @@ async function sendToGoogleSheets(payload: Record<string, unknown>) {
 async function main() {
   console.log('🚀 Memulai Patroli Bybit Quant Bot (TS)...');
 
-  // 1. Pasang Proxy Non-AS ke global fetch agar bybitClient otomatis memakainya
-  const activeProxy = await setupNonUsBybitProxy();
-  if (activeProxy) {
-    const originalFetch = globalThis.fetch;
-    globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
-      const urlStr = typeof input === 'string' ? input : input.toString();
-      if (urlStr.includes('bybit.com')) {
-        return originalFetch(input, { ...init, proxy: activeProxy } as RequestInit);
-      }
-      return originalFetch(input, init);
-    }) as typeof fetch;
+  // 1. Atur jalur koneksi (Prioritas: Relay Vercel Singapura -> Fallback: Proxy Publik)
+  const bybitBase = process.env.BYBIT_API_BASE?.trim();
+  const relaySecret = process.env.RELAY_SECRET?.trim();
+
+  if (bybitBase) {
+    console.log('✅ Menggunakan jalur Relay Vercel Singapura:', bybitBase);
+    if (relaySecret) {
+      const originalFetch = globalThis.fetch;
+      globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+        const urlStr = typeof input === 'string' ? input : input.toString();
+        if (urlStr.startsWith(bybitBase)) {
+          const headers = new Headers(init?.headers);
+          headers.set('x-relay-secret', relaySecret);
+          return originalFetch(input, { ...init, headers });
+        }
+        return originalFetch(input, init);
+      }) as typeof fetch;
+    }
+  } else {
+    const activeProxy = await setupNonUsBybitProxy();
+    if (activeProxy) {
+      const originalFetch = globalThis.fetch;
+      globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+        const urlStr = typeof input === 'string' ? input : input.toString();
+        if (urlStr.includes('bybit.com')) {
+          return originalFetch(input, { ...init, proxy: activeProxy } as RequestInit);
+        }
+        return originalFetch(input, init);
+      }) as typeof fetch;
+    }
   }
 
   // 2. Tarik data instrumen & ticker dari Bybit
