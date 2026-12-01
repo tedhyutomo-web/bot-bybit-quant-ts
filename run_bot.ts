@@ -132,8 +132,14 @@ async function main() {
   let activeCount = openPositions.length + openOrders.filter((o) => !o.reduceOnly).length;
 
   for (const s of actionable) {
+    const MIN_EXECUTION_SCORE = 80;
+
+  for (const s of actionable) {
+    const isScoreQualified = s.confidenceScore >= MIN_EXECUTION_SCORE;
     console.log(
-      `✅ [${s.status}] ${s.pair} ${s.direction} | Skor: ${s.confidenceScore}/100 | Entry: ${s.entryPrice} | SL: ${s.stopLoss} | TP1: ${s.takeProfit1} | TP2: ${s.takeProfit2} | Net RRR: 1:${s.netRiskRewardRatio}`
+      `${isScoreQualified ? '✅' : '⏭️'} [${s.status}] ${s.pair} ${s.direction} | Skor: ${s.confidenceScore}/100 (${s.signalQualityGrade}) | ` +
+        `Entry: ${s.entryPrice} | SL: ${s.stopLoss} | TP1: ${s.takeProfit1} | Net RRR: 1:${s.netRiskRewardRatio}` +
+        `${isScoreQualified ? '' : ` | Lewat (Skor < ${MIN_EXECUTION_SCORE})`}`
     );
 
     const alreadyInPair =
@@ -143,6 +149,7 @@ async function main() {
     if (
       modeData === 'LIVE' &&
       s.status === 'ENTRY_READY' &&
+      isScoreQualified &&
       !alreadyInPair &&
       activeCount < BOT_RISK_CONFIG.maxConcurrentPositions
     ) {
