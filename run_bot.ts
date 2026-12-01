@@ -1,3 +1,10 @@
+import {
+  getOpenOrders,
+  getOpenPositions,
+  LIVE_EXECUTION_ENABLED,
+  manageActivePositions,
+  placeLimitMakerEntry,
+} from './src/bot/bybitExecutor';
 import { setupNonUsBybitProxy } from './src/bot/proxyFinder';
 import { analyzeMultiTimeframe, generateTradingSignal } from './src/core/scalperV2Engine';
 import { rankSignals } from './src/core/signalRanker';
@@ -5,16 +12,12 @@ import { DEFAULT_RISK_CONFIG } from './src/engines/riskEngine';
 import { bybitClient } from './src/server/bybitClient';
 import type { Candle, Timeframe, TradingSignal } from './src/shared/types';
 
-// Daftar koin prioritas (bebas disesuaikan)
 const TARGET_SYMBOLS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XRPUSDT', 'SUIUSDT'];
 const TIMEFRAMES: Timeframe[] = ['240', '60', '15', '5', '1'];
 
 async function sendToGoogleSheets(payload: Record<string, unknown>) {
   const webhook = process.env.GOOGLE_SHEETS_WEBHOOK_URL?.trim();
-  if (!webhook) {
-    console.log('ℹ️ GOOGLE_SHEETS_WEBHOOK_URL belum diisi, skip kirim ke Sheets.');
-    return;
-  }
+  if (!webhook) return;
   try {
     const res = await fetch(webhook, {
       method: 'POST',
@@ -29,14 +32,16 @@ async function sendToGoogleSheets(payload: Record<string, unknown>) {
 }
 
 async function main() {
-  console.log('🚀 Memulai Patroli Bybit Quant Bot (TS)...');
+  console.log(
+    `🚀 Memulai Patroli Bybit Quant Bot | Eksekusi: ${LIVE_EXECUTION_ENABLED ? 'LIVE REAL MONEY' : 'DRY-RUN (AMAN)'}`
+  );
 
-  // 1. Atur jalur koneksi (Prioritas: Relay Vercel Singapura -> Fallback: Proxy Publik)
+  // 1. Atur jalur koneksi (Prioritas: Relay Vercel Singapura)
   const bybitBase = process.env.BYBIT_API_BASE?.trim();
   const relaySecret = process.env.RELAY_SECRET?.trim();
 
   if (bybitBase) {
-    console.log('✅ Menggunakan jalur Relay Vercel Singapura:', bybitBase);
+    console.log('✅ Jalur Relay Vercel Singapura aktif.');
     if (relaySecret) {
       const originalFetch = globalThis.fetch;
       globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
@@ -63,16 +68,19 @@ async function main() {
     }
   }
 
-  // 2. Tarik data instrumen & ticker dari Bybit
-  await bybitClient.refreshInstruments();
-  // Cek diagnosa koneksi langsung ke Relay
-  const testRes = await fetch(`${bybitBase}/v5/market/time`).catch((e) => e);
-  if (testRes instanceof Response) {
-    console.log('🔎 Tes Relay HTTP:', testRes.status, (await testRes.text()).slice(0, 150));
-  } else {
-    console.log('🔎 Tes Relay Error:', testRes);
+  // 2. Cek posisi & order aktif di Bybit (Rekonsiliasi)
+  const [openPositions, openOrders] = await Promise.all([getOpenPositions(), getOpenOrders()]);
+  const execLogs: string[] = [];
+
+  if (openPositions.length > 0) {
+    const manageLogs = await manageActivePositions(openPositions, (sym) =>
+      bybitClient.getInstrument(sym)
+    );
+    execLogs.push(...manageLogs);
   }
-  console.log('🔎 Health BybitClient:', JSON.stringify(bybitClient.getHealth().bybitRest));
+
+  // 3. Tarik data pasar & analisa MTF
+  await bybitClient.refreshInstruments();
   const tickers = await bybitClient.getTickers();
   const signals: TradingSignal[] = [];
 
@@ -98,7 +106,7 @@ async function main() {
       instrument: bybitClient.getInstrument(symbol),
       mtf,
       riskConfig: DEFAULT_RISK_CONFIG,
-      currentOpenPositions: 0,
+      currentOpenPositions: openPositions.length,
       todayRealizedLossPct: 0,
     });
 
@@ -106,22 +114,48 @@ async function main() {
   }
 
   const { actionable, rejectedOrBlocked } = rankSignals(signals);
+  const modeData = signals[0]?.dataMode ?? 'UNKNOWN';
 
-  console.log(`\n📊 Hasil Scan (${signals[0]?.dataMode ?? 'UNKNOWN'} MODE):`);
-  console.log(`- Sinyal Layak (Actionable): ${actionable.length}`);
-  console.log(`- Ditolak / Menunggu: ${rejectedOrBlocked.length}`);
+  console.log(`\n📊 Hasil Scan (${modeData} MODE) | Posisi Aktif: ${openPositions.length} | Order Antre: ${openOrders.length}`);
+  console.log(`- Sinyal Layak: ${actionable.length} | Ditolak/Menunggu: ${rejectedOrBlocked.length}`);
+
+  // 4. Eksekusi sinyal terbaik (hanya jika data LIVE & status ENTRY_READY)
+  let activeCount = openPositions.length + openOrders.filter((o) => !o.reduceOnly).length;
 
   for (const s of actionable) {
     console.log(
-      `✅ [${s.status}] ${s.pair} ${s.direction} | Skor: ${s.confidenceScore}/100 (${s.signalQualityGrade}) | ` +
-        `Entry: ${s.entryPrice} | SL: ${s.stopLoss} | TP1: ${s.takeProfit1} | TP2: ${s.takeProfit2} | Net RRR: 1:${s.netRiskRewardRatio}`
+      `✅ [${s.status}] ${s.pair} ${s.direction} | Skor: ${s.confidenceScore}/100 | Entry: ${s.entryPrice} | SL: ${s.stopLoss} | TP1: ${s.takeProfit1} | TP2: ${s.takeProfit2} | Net RRR: 1:${s.netRiskRewardRatio}`
     );
+
+    const alreadyInPair =
+      openPositions.some((p) => p.symbol === s.pair) ||
+      openOrders.some((o) => o.symbol === s.pair && !o.reduceOnly);
+
+    if (
+      modeData === 'LIVE' &&
+      s.status === 'ENTRY_READY' &&
+      !alreadyInPair &&
+      activeCount < DEFAULT_RISK_CONFIG.maxConcurrentPositions
+    ) {
+      const msg = await placeLimitMakerEntry(s, bybitClient.getInstrument(s.pair));
+      execLogs.push(msg);
+      activeCount++;
+    }
   }
 
-  // 3. Kirim ringkasan ke Google Sheets
+  // Tampilkan alasan singkat untuk koin yang ditolak/menunggu
+  for (const r of rejectedOrBlocked) {
+    const reason =
+      r.stopConditionReason || r.riskValidation.vetoReasons[0] || 'Belum memenuhi syarat MTF/SMC';
+    console.log(`⏳ [${r.status}] ${r.pair} (${r.direction}, Skor ${r.confidenceScore}) -> ${reason}`);
+  }
+
+  for (const log of execLogs) console.log(log);
+
+  // 5. Kirim laporan ke Google Sheets
   await sendToGoogleSheets({
     tanggal: new Date().toLocaleString('sv-SE', { timeZone: 'Asia/Jakarta' }),
-    mode_data: signals[0]?.dataMode ?? 'UNKNOWN',
+    mode_data: modeData,
     sinyal_layak: actionable.length,
     daftar_sinyal: actionable.map((s) => ({
       pair: s.pair,
