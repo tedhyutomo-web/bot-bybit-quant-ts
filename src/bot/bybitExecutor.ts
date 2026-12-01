@@ -145,11 +145,11 @@ export async function placeLimitMakerEntry(
   const qtyStr = roundToStep(qtyNum, instrument.qtyStep);
   const entryStr = roundToStep(signal.entryPrice, instrument.tickSize);
   const slStr = roundToStep(signal.stopLoss, instrument.tickSize);
-  const tp2Str = roundToStep(signal.takeProfit2, instrument.tickSize);
+  const tp1Str = roundToStep(signal.takeProfit1, instrument.tickSize);
   const lev = Math.min(signal.recommendedLeverage, instrument.maxLeverage);
 
   if (!LIVE_EXECUTION_ENABLED) {
-    return `🧪 [DRY-RUN] Siap pasang Limit Maker ${side} ${signal.pair} | Qty: ${qtyStr} | Entry: ${entryStr} | SL: ${slStr} | TP2: ${tp2Str} | Lev: ${lev}x`;
+    return `🧪 [DRY-RUN] Siap pasang Limit Maker ${side} ${signal.pair} | Qty: ${qtyStr} | Entry: ${entryStr} | SL: ${slStr} | TP1: ${tp1Str} | Lev: ${lev}x`;
   }
 
   // 1. Set Leverage (abaikan kode 110043 jika leverage sudah sama)
@@ -160,7 +160,7 @@ export async function placeLimitMakerEntry(
     sellLeverage: String(lev),
   });
 
-  // 2. Pasang Limit Maker (PostOnly = fee 0.02%) + SL & TP2 di server Bybit
+  // 2. Pasang Limit Maker (PostOnly = fee 0.02%) + SL & TP1 (100% jual di TP1)
   const orderRes = await signedBybitRequest<{ orderId?: string }>('POST', '/v5/order/create', {
     category: 'linear',
     symbol: signal.pair,
@@ -170,12 +170,12 @@ export async function placeLimitMakerEntry(
     price: entryStr,
     timeInForce: 'PostOnly',
     stopLoss: slStr,
-    takeProfit: tp2Str,
+    takeProfit: tp1Str,
     tpslMode: 'Full',
   });
 
   if (orderRes.ok) {
-    return `🚀 [LIVE ORDER #${orderRes.result?.orderId}] Limit Maker ${side} ${signal.pair} @ ${entryStr} (Qty: ${qtyStr}, SL: ${slStr}, TP2: ${tp2Str})`;
+    return `🚀 [LIVE ORDER #${orderRes.result?.orderId}] Limit Maker ${side} ${signal.pair} @ ${entryStr} (Qty: ${qtyStr}, SL: ${slStr}, TP1: ${tp1Str})`;
   }
   return `⚠️ [ORDER GAGAL] ${signal.pair}: ${orderRes.retMsg} (code ${orderRes.retCode})`;
 }
