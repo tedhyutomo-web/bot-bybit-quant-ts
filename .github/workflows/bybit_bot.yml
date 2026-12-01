@@ -1,0 +1,25 @@
+name: Bybit Quant Bot 24/7
+
+on:
+  workflow_dispatch: # Bisa dipicu manual & dari Google Apps Script tiap 5 menit
+
+jobs:
+  run-bot:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repo
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install Dependencies
+        run: bun install --no-save
+
+      - name: Jalankan Bybit Quant Bot
+        env:
+          GOOGLE_SHEETS_WEBHOOK_URL: ${{ secrets.GOOGLE_SHEETS_WEBHOOK_URL }}
+          PROXY_URL: ${{ secrets.PROXY_URL }}
+        run: bun run run_bot.ts
