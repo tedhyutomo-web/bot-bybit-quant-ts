@@ -12,8 +12,17 @@ import { DEFAULT_RISK_CONFIG } from './src/engines/riskEngine';
 import { bybitClient } from './src/server/bybitClient';
 import type { Candle, Timeframe, TradingSignal } from './src/shared/types';
 
-const TARGET_SYMBOLS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XRPUSDT', 'SUIUSDT'];
+// Koin dengan minOrderQty kecil agar aman untuk modal Rp100rb
+const TARGET_SYMBOLS = ['XRPUSDT', 'SUIUSDT', 'LINKUSDT', 'AVAXUSDT', 'NEARUSDT'];
 const TIMEFRAMES: Timeframe[] = ['240', '60', '15', '5', '1'];
+
+// Timpa modal bawaan (Rp10jt) menjadi Rp100rb (otomatis dikonversi ke ~$6.17 USDT)
+const BOT_RISK_CONFIG = {
+  ...DEFAULT_RISK_CONFIG,
+  capitalIdr: 100_000,
+  idrPerUsd: 16_200,
+  maxConcurrentPositions: 1, // Fokus 1 posisi aktif dulu agar margin Rp100rb lega
+};
 
 async function sendToGoogleSheets(payload: Record<string, unknown>) {
   const webhook = process.env.GOOGLE_SHEETS_WEBHOOK_URL?.trim();
@@ -105,7 +114,7 @@ async function main() {
       ticker,
       instrument: bybitClient.getInstrument(symbol),
       mtf,
-      riskConfig: DEFAULT_RISK_CONFIG,
+      riskConfig: BOT_RISK_CONFIG,
       currentOpenPositions: openPositions.length,
       todayRealizedLossPct: 0,
     });
@@ -135,7 +144,7 @@ async function main() {
       modeData === 'LIVE' &&
       s.status === 'ENTRY_READY' &&
       !alreadyInPair &&
-      activeCount < DEFAULT_RISK_CONFIG.maxConcurrentPositions
+      activeCount < BOT_RISK_CONFIG.maxConcurrentPositions
     ) {
       const msg = await placeLimitMakerEntry(s, bybitClient.getInstrument(s.pair));
       execLogs.push(msg);
