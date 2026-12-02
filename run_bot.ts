@@ -228,20 +228,41 @@ async function main() {
   }
 
   const { actionable, rejectedOrBlocked } = rankSignals(signals);
+
+  // Urutkan ulang sinyal layak dengan Relative Strength (RS) vs BTC sebagai pemecah seri
+  const btcChg24h = tickers.find((t) => t.symbol === 'BTCUSDT')?.priceChange24hPct ?? 0;
+  actionable.sort((a, b) => {
+    if (b.confidenceScore !== a.confidenceScore) return b.confidenceScore - a.confidenceScore;
+    const chgA = tickers.find((t) => t.symbol === a.pair)?.priceChange24hPct ?? 0;
+    const chgB = tickers.find((t) => t.symbol === b.pair)?.priceChange24hPct ?? 0;
+    const rsA = a.direction === 'LONG' ? chgA - btcChg24h : btcChg24h - chgA;
+    const rsB = b.direction === 'LONG' ? chgB - btcChg24h : btcChg24h - chgB;
+    return rsB - rsA;
+  });
+  
   const modeData = signals[0]?.dataMode ?? 'UNKNOWN';
 
   console.log(`\n📊 Hasil Scan (${modeData} MODE) | Posisi Aktif: ${openPositions.length} | Order Antre: ${openOrders.length}`);
   console.log(`- Sinyal Layak: ${actionable.length} | Ditolak/Menunggu: ${rejectedOrBlocked.length}`);
 
-  // 4. Eksekusi sinyal terbaik (LIVE, ENTRY_READY, skor >= 80)
+  // 4. Eksekusi sinyal terbaik (LIVE, ENTRY_READY, skor >= 80 + Circuit Breaker)
+  if (perf.coolingOffActive) {
+    const cbMsg = `🧊 [CIRCUIT BREAKER AKTIF] 3x SL beruntun — Jeda entry baru tersisa ${perf.coolingOffHoursLeft.toFixed(1)} jam.`;
+    console.log(cbMsg);
+    execLogs.push(cbMsg);
+  } else if (perf.halfSizeActive) {
+    console.log(`⚠️ [CB HALF-SIZE AKTIF] 2x SL beruntun — Ukuran posisi dipotong 50% & hanya izinkan Excellent (>= 90).`);
+  }
+
+  const effectiveMinScore = perf.halfSizeActive ? 90 : MIN_EXECUTION_SCORE;
   let activeCount = openPositions.length + openOrders.filter((o) => !o.reduceOnly).length;
 
   for (const s of actionable) {
-    const isScoreQualified = s.confidenceScore >= MIN_EXECUTION_SCORE;
+    const isScoreQualified = s.confidenceScore >= effectiveMinScore;
     console.log(
       `${isScoreQualified ? '✅' : '⏭️'} [${s.status}] ${s.pair} ${s.direction} | Skor: ${s.confidenceScore}/100 (${s.signalQualityGrade}) | ` +
         `Entry: ${s.entryPrice} | SL: ${s.stopLoss} | TP1: ${s.takeProfit1} | Net RRR: 1:${s.netRiskRewardRatio}` +
-        `${isScoreQualified ? '' : ` | Lewat (Skor < ${MIN_EXECUTION_SCORE})`}`
+        `${isScoreQualified ? '' : ` | Lewat (Skor < ${effectiveMinScore})`}`
     );
 
     const alreadyInPair =
@@ -249,6 +270,7 @@ async function main() {
       openOrders.some((o) => o.symbol === s.pair && !o.reduceOnly);
 
     if (
+      !perf.coolingOffActive &&
       modeData === 'LIVE' &&
       s.status === 'ENTRY_READY' &&
       isScoreQualified &&
@@ -259,7 +281,8 @@ async function main() {
         s,
         bybitClient.getInstrument(s.pair),
         wallet.equityUsdt,
-        wallet.availableUsdt
+        wallet.availableUsdt,
+        perf.halfSizeActive
       );
       execLogs.push(msg);
       hasRealAction = true;
