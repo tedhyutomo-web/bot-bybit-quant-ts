@@ -356,8 +356,9 @@ export async function placeLimitMakerEntry(
   halfSize = false
 ): Promise<string> {
   const side = signal.direction === 'LONG' ? 'Buy' : 'Sell';
-  const lev = Math.min(signal.recommendedLeverage, instrument.maxLeverage);
-
+  const MAX_BOT_LEVERAGE = 2; // Kunci leverage rendah (2x)
+  const lev = Math.min(signal.recommendedLeverage, instrument.maxLeverage, MAX_BOT_LEVERAGE);
+  
   // Alokasi bertingkat: Excellent (>=90) = 40%, Very Good (80-89) = 25% (potong 50% jika CB Half-Size)
   const baseAllocPct = signal.confidenceScore >= 90 ? 0.4 : 0.25;
   const allocPct = halfSize ? baseAllocPct * 0.5 : baseAllocPct;
@@ -373,9 +374,15 @@ export async function placeLimitMakerEntry(
   const qtyStr = qtyNum.toFixed(decimals);
   const notionalEst = (qtyNum * signal.entryPrice).toFixed(2);
   const entryStr = roundToStep(signal.entryPrice, instrument.tickSize);
-  const slStr = roundToStep(signal.stopLoss, instrument.tickSize);
-  const tp1Str = roundToStep(signal.takeProfit1, instrument.tickSize);
+  const slDist = Math.abs(signal.entryPrice - signal.stopLoss);
+  const fastTp1Price =
+    signal.direction === 'LONG'
+      ? signal.entryPrice + slDist * 1.3
+      : signal.entryPrice - slDist * 1.3;
 
+  const slStr = roundToStep(signal.stopLoss, instrument.tickSize);
+  const tp1Str = roundToStep(fastTp1Price, instrument.tickSize);
+  
   if (!LIVE_EXECUTION_ENABLED) {
     return `🧪 [DRY-RUN] Limit GTC ${side} ${signal.pair} | Qty: ${qtyStr} (~$${notionalEst}) | Entry: ${entryStr} | SL: ${slStr} | TP1: ${tp1Str} | Lev: ${lev}x`;
   }
@@ -454,9 +461,9 @@ export async function manageActivePositions(
       continue;
     }
     
-    // Aktifkan Native Trailing Stop Bybit (0.30%) + geser SL ke Break-Even (+0.15%) saat profit >= +0.70%
-    if (pnlPct >= 0.7 && pos.trailingStop === 0) {
-      const trailingDist = roundToStep(pos.markPrice * 0.003, spec.tickSize);
+    // Fast Scratch Profit: Aktifkan Trailing Stop (0.20%) + geser SL ke Break-Even+ (+0.15%) saat profit harga >= +0.40%
+    if (pnlPct >= 0.4 && pos.trailingStop === 0) {
+      const trailingDist = roundToStep(pos.markPrice * 0.002, spec.tickSize);
       const bePrice = roundToStep(
         isLong ? pos.avgPrice * 1.0015 : pos.avgPrice * 0.9985,
         spec.tickSize
