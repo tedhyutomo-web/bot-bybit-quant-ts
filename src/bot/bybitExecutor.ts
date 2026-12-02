@@ -222,28 +222,16 @@ export async function getOpenOrders(): Promise<BybitOpenOrder[]> {
 export async function placeLimitMakerEntry(
   signal: TradingSignal,
   instrument: InstrumentSpec,
+  equityUsdt: number,
   availableUsdt: number
 ): Promise<string> {
   const side = signal.direction === 'LONG' ? 'Buy' : 'Sell';
   const lev = Math.min(signal.recommendedLeverage, instrument.maxLeverage);
 
-  // Gunakan maksimal 90% saldo tersedia × leverage (10% sisakan untuk fee), minimal $6 USDT
-  const maxNotionalUsdt = availableUsdt * 0.9 * lev;
-  const targetNotionalUsdt = Math.max(MIN_ORDER_VALUE_USDT, maxNotionalUsdt);
-
-  // Hitung qty lalu bulatkan ke kelipatan qtyStep
-  const decimals = Math.max(0, Math.round(-Math.log10(instrument.qtyStep)));
-  let qtyNum = Math.floor(targetNotionalUsdt / signal.entryPrice / instrument.qtyStep) * instrument.qtyStep;
-
-  // Pastikan tidak pernah jatuh di bawah $6 USDT atau minOrderQty
-  const minQtyFor6Usdt = Math.ceil(MIN_ORDER_VALUE_USDT / signal.entryPrice / instrument.qtyStep) * instrument.qtyStep;
-  qtyNum = Math.max(qtyNum, instrument.minOrderQty, minQtyFor6Usdt);
-
-  const qtyStr = qtyNum.toFixed(decimals);
-  const notionalEst = (qtyNum * signal.entryPrice).toFixed(2);
-  const entryStr = roundToStep(signal.entryPrice, instrument.tickSize);
-  const slStr = roundToStep(signal.stopLoss, instrument.tickSize);
-  const tp1Str = roundToStep(signal.takeProfit1, instrument.tickSize);
+  // Alokasi bertingkat: Excellent (>=90) = 40%, Very Good (80-89) = 25%
+  const allocPct = signal.confidenceScore >= 90 ? 0.4 : 0.25;
+  const targetMarginUsdt = Math.min(equityUsdt * allocPct, availableUsdt * 0.9);
+  const targetNotionalUsdt = Math.max(MIN_ORDER_VALUE_USDT, targetMarginUsdt * lev);
 
   if (!LIVE_EXECUTION_ENABLED) {
     return `🧪 [DRY-RUN] Limit Maker ${side} ${signal.pair} | Qty: ${qtyStr} (~$${notionalEst}) | Entry: ${entryStr} | SL: ${slStr} | TP1: ${tp1Str} | Lev: ${lev}x`;
