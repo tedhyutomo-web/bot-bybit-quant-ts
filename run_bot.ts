@@ -94,7 +94,7 @@ async function main() {
     ...DEFAULT_RISK_CONFIG,
     capitalIdr: Math.round(wallet.equityUsdt * 16_200),
     idrPerUsd: 16_200,
-    maxConcurrentPositions: 3,
+    maxConcurrentPositions: 2,
   };
 
   const execLogs: string[] = [];
