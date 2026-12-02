@@ -94,7 +94,7 @@ async function main() {
     ...DEFAULT_RISK_CONFIG,
     capitalIdr: Math.round(wallet.equityUsdt * 16_200),
     idrPerUsd: 16_200,
-    maxConcurrentPositions: 1,
+    maxConcurrentPositions: 3,
   };
 
   const execLogs: string[] = [];
@@ -167,11 +167,12 @@ async function main() {
       !alreadyInPair &&
       activeCount < BOT_RISK_CONFIG.maxConcurrentPositions
     ) {
-      const msg = await placeLimitMakerEntry(
-        s,
-        bybitClient.getInstrument(s.pair),
-        wallet.availableUsdt
-      );
+    const msg = await placeLimitMakerEntry(
+      s,
+      bybitClient.getInstrument(s.pair),
+      wallet.equityUsdt,
+      wallet.availableUsdt
+    );
       execLogs.push(msg);
       activeCount++;
     }
