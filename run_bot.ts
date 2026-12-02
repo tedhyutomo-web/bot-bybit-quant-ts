@@ -97,6 +97,8 @@ async function main() {
     maxConcurrentPositions: 2,
   };
 
+  await bybitClient.refreshInstruments();
+  
   const execLogs: string[] = [];
   if (openPositions.length > 0) {
     const manageLogs = await manageActivePositions(openPositions, (sym) =>
@@ -106,7 +108,6 @@ async function main() {
   }
 
   // 3. Tarik data pasar & analisa MTF
-  await bybitClient.refreshInstruments();
   const tickers = await bybitClient.getTickers();
   const signals: TradingSignal[] = [];
 
