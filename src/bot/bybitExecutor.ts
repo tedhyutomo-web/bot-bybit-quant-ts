@@ -251,7 +251,12 @@ export async function placeLimitMakerEntry(
     return `🧪 [DRY-RUN] Limit Maker ${side} ${signal.pair} | Qty: ${qtyStr} (~$${notionalEst}) | Entry: ${entryStr} | SL: ${slStr} | TP1: ${tp1Str} | Lev: ${lev}x`;
   }
 
-  // 1. Set Leverage
+  // 1. Pastikan akun Unified menggunakan mode Isolated Margin
+  await signedBybitRequest('POST', '/v5/account/set-margin-mode', {
+    setMarginMode: 'ISOLATED_MARGIN',
+  });
+
+  // 2. Set Leverage
   await signedBybitRequest('POST', '/v5/position/set-leverage', {
     category: 'linear',
     symbol: signal.pair,
@@ -259,7 +264,7 @@ export async function placeLimitMakerEntry(
     sellLeverage: String(lev),
   });
 
-  // 2. Pasang Limit Maker (PostOnly) + SL & TP1 (jual habis 100% di TP1)
+  // 3. Pasang Order Limit (GTC) + SL & TP1 (jual habis 100% di TP1)
   const orderRes = await signedBybitRequest<{ orderId?: string }>('POST', '/v5/order/create', {
     category: 'linear',
     symbol: signal.pair,
