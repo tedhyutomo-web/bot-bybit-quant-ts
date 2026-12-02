@@ -20,6 +20,7 @@ export interface BybitPosition {
   stopLoss: number;
   takeProfit: number;
   trailingStop: number;
+  createdTime: number;
 }
 
 export interface BybitOpenOrder {
@@ -56,6 +57,10 @@ export interface PerformanceStats {
   surplusUsdt: number;
   surplusPct: number;
   byCoin: CoinStat[];
+  consecutiveLosses: number;
+  halfSizeActive: boolean;
+  coolingOffActive: boolean;
+  coolingOffHoursLeft: number;
 }
 
 function roundToStep(value: number, step: number): string {
@@ -164,16 +169,32 @@ export async function getPerformanceStats(
       surplusUsdt,
       surplusPct,
       byCoin: [],
+      consecutiveLosses: 0,
+      halfSizeActive: false,
+      coolingOffActive: false,
+      coolingOffHoursLeft: 0,
     };
   }
 
-  const res = await signedBybitRequest<{ list?: Array<{ symbol?: string; closedPnl?: string }> }>(
-    'GET',
-    '/v5/position/closed-pnl',
-    { category: 'linear', limit: 50 }
-  );
+  const res = await signedBybitRequest<{
+    list?: Array<{ symbol?: string; closedPnl?: string; updatedTime?: string }>;
+  }>('GET', '/v5/position/closed-pnl', { category: 'linear', limit: 50 });
 
   const list = res.ok && res.result?.list ? res.result.list : [];
+
+  // Hitung kekalahan beruntun dari transaksi paling baru (indeks 0)
+  let consecutiveLosses = 0;
+  for (const item of list) {
+    if (Number(item.closedPnl || 0) < 0) consecutiveLosses++;
+    else break;
+  }
+
+  const lastLossTime = consecutiveLosses > 0 ? Number(list[0]?.updatedTime || 0) : 0;
+  const coolingUntil = lastLossTime + 24 * 3600 * 1000;
+  const coolingOffActive = consecutiveLosses >= 3 && Date.now() < coolingUntil;
+  const coolingOffHoursLeft = coolingOffActive ? (coolingUntil - Date.now()) / 3_600_000 : 0;
+  const halfSizeActive = consecutiveLosses === 2;
+
   let wins = 0;
   let losses = 0;
   let sumWin = 0;
@@ -221,6 +242,10 @@ export async function getPerformanceStats(
     surplusUsdt,
     surplusPct,
     byCoin,
+    consecutiveLosses,
+    halfSizeActive,
+    coolingOffActive,
+    coolingOffHoursLeft,
   };
 }
 
@@ -244,6 +269,7 @@ export async function getOpenPositions(): Promise<BybitPosition[]> {
       stopLoss: Number(p.stopLoss || 0),
       takeProfit: Number(p.takeProfit || 0),
       trailingStop: Number(p.trailingStop || 0),
+      createdTime: Number(p.createdTime || p.updatedTime || Date.now()),
     }))
     .filter((p) => p.size > 0 && p.side !== 'None');
 }
@@ -326,13 +352,15 @@ export async function placeLimitMakerEntry(
   signal: TradingSignal,
   instrument: InstrumentSpec,
   equityUsdt: number,
-  availableUsdt: number
+  availableUsdt: number,
+  halfSize = false
 ): Promise<string> {
   const side = signal.direction === 'LONG' ? 'Buy' : 'Sell';
   const lev = Math.min(signal.recommendedLeverage, instrument.maxLeverage);
 
-  // Alokasi bertingkat: Excellent (>=90) = 40%, Very Good (80-89) = 25%
-  const allocPct = signal.confidenceScore >= 90 ? 0.4 : 0.25;
+  // Alokasi bertingkat: Excellent (>=90) = 40%, Very Good (80-89) = 25% (potong 50% jika CB Half-Size)
+  const baseAllocPct = signal.confidenceScore >= 90 ? 0.4 : 0.25;
+  const allocPct = halfSize ? baseAllocPct * 0.5 : baseAllocPct;
   const targetMarginUsdt = Math.min(equityUsdt * allocPct, availableUsdt * 0.9);
   const targetNotionalUsdt = Math.max(MIN_ORDER_VALUE_USDT, targetMarginUsdt * lev);
 
@@ -401,6 +429,31 @@ export async function manageActivePositions(
 
     const spec = getInstrument(pos.symbol);
 
+    // Stale Time-Stop: Jika posisi > 24 jam, belum pernah aktif Trailing, dan profit harga < +0.30% -> tutup agar hemat funding fee
+    const ageHours = (Date.now() - pos.createdTime) / 3_600_000;
+    if (ageHours >= 24 && pos.trailingStop === 0 && pnlPct < 0.3) {
+      const closeSide = isLong ? 'Sell' : 'Buy';
+      if (!LIVE_EXECUTION_ENABLED) {
+        logs.push(`🧪 [DRY-RUN STALE 24H] Tutup ${pos.symbol} (${ageHours.toFixed(1)}j, PnL: ${pnlPct.toFixed(2)}%)`);
+        continue;
+      }
+      const closeRes = await signedBybitRequest('POST', '/v5/order/create', {
+        category: 'linear',
+        symbol: pos.symbol,
+        side: closeSide,
+        orderType: 'Market',
+        qty: String(pos.size),
+        reduceOnly: true,
+      });
+      if (closeRes.ok) hasAction = true;
+      logs.push(
+        closeRes.ok
+          ? `⌛ [STALE TIME-STOP 24H] ${pos.symbol} ditutup otomatis (${ageHours.toFixed(1)}j stagnan, PnL: ${pnlPct.toFixed(2)}%)`
+          : `⚠️ [STALE CLOSE GAGAL] ${pos.symbol}: ${closeRes.retMsg}`
+      );
+      continue;
+    }
+    
     // Aktifkan Native Trailing Stop Bybit (0.30%) + geser SL ke Break-Even (+0.15%) saat profit >= +0.70%
     if (pnlPct >= 0.7 && pos.trailingStop === 0) {
       const trailingDist = roundToStep(pos.markPrice * 0.003, spec.tickSize);
