@@ -5,6 +5,7 @@ const BYBIT_BASE = (process.env.BYBIT_API_BASE || 'https://api.bybit.com').repla
 const API_KEY = (process.env.BYBIT_API_KEY || '').trim();
 const API_SECRET = (process.env.BYBIT_API_SECRET || '').trim();
 const RECV_WINDOW = '10000';
+const MIN_ORDER_VALUE_USDT = 6.0; // Minimal $6 USDT agar lega di atas syarat $5 Bybit
 
 export const LIVE_EXECUTION_ENABLED =
   process.env.ENABLE_LIVE_EXECUTION === 'true' && Boolean(API_KEY && API_SECRET);
@@ -28,6 +29,21 @@ export interface BybitOpenOrder {
   price: number;
   qty: number;
   reduceOnly: boolean;
+}
+
+export interface WalletBalance {
+  equityUsdt: number;
+  availableUsdt: number;
+}
+
+export interface PerformanceStats {
+  totalTrades: number;
+  wins: number;
+  losses: number;
+  winRatePct: number;
+  realizedPnlUsdt: number;
+  surplusUsdt: number;
+  surplusPct: number;
 }
 
 function roundToStep(value: number, step: number): string {
@@ -93,6 +109,73 @@ async function signedBybitRequest<T>(
   }
 }
 
+export async function getUsdtBalance(fallbackUsdt = 11.7): Promise<WalletBalance> {
+  if (!API_KEY || !API_SECRET) return { equityUsdt: fallbackUsdt, availableUsdt: fallbackUsdt };
+  const res = await signedBybitRequest<{
+    list?: Array<{
+      totalAvailableBalance?: string;
+      coin?: Array<{ coin?: string; equity?: string; walletBalance?: string }>;
+    }>;
+  }>('GET', '/v5/account/wallet-balance', { accountType: 'UNIFIED', coin: 'USDT' });
+
+  if (!res.ok || !res.result?.list?.[0]) {
+    return { equityUsdt: fallbackUsdt, availableUsdt: fallbackUsdt };
+  }
+
+  const acct = res.result.list[0];
+  const usdtCoin = acct.coin?.find((c) => c.coin === 'USDT');
+  const equityUsdt = Number(usdtCoin?.equity || usdtCoin?.walletBalance || fallbackUsdt);
+  const availableUsdt = Number(acct.totalAvailableBalance || equityUsdt);
+
+  return {
+    equityUsdt: Number.isFinite(equityUsdt) && equityUsdt > 0 ? equityUsdt : fallbackUsdt,
+    availableUsdt: Number.isFinite(availableUsdt) && availableUsdt >= 0 ? availableUsdt : fallbackUsdt,
+  };
+}
+
+export async function getPerformanceStats(
+  initialCapitalUsdt: number,
+  currentEquityUsdt: number
+): Promise<PerformanceStats> {
+  const surplusUsdt = currentEquityUsdt - initialCapitalUsdt;
+  const surplusPct = initialCapitalUsdt > 0 ? (surplusUsdt / initialCapitalUsdt) * 100 : 0;
+
+  if (!API_KEY || !API_SECRET) {
+    return { totalTrades: 0, wins: 0, losses: 0, winRatePct: 0, realizedPnlUsdt: 0, surplusUsdt, surplusPct };
+  }
+
+  const res = await signedBybitRequest<{ list?: Array<{ closedPnl?: string }> }>(
+    'GET',
+    '/v5/position/closed-pnl',
+    { category: 'linear', limit: 50 }
+  );
+
+  const list = res.ok && res.result?.list ? res.result.list : [];
+  let wins = 0;
+  let losses = 0;
+  let realizedPnlUsdt = 0;
+
+  for (const item of list) {
+    const pnl = Number(item.closedPnl || 0);
+    realizedPnlUsdt += pnl;
+    if (pnl > 0) wins++;
+    else losses++;
+  }
+
+  const totalTrades = list.length;
+  const winRatePct = totalTrades > 0 ? (wins / totalTrades) * 100 : 0;
+
+  return {
+    totalTrades,
+    wins,
+    losses,
+    winRatePct,
+    realizedPnlUsdt,
+    surplusUsdt,
+    surplusPct,
+  };
+}
+
 export async function getOpenPositions(): Promise<BybitPosition[]> {
   if (!API_KEY || !API_SECRET) return [];
   const res = await signedBybitRequest<{ list?: Array<Record<string, string>> }>(
@@ -138,21 +221,35 @@ export async function getOpenOrders(): Promise<BybitOpenOrder[]> {
 
 export async function placeLimitMakerEntry(
   signal: TradingSignal,
-  instrument: InstrumentSpec
+  instrument: InstrumentSpec,
+  availableUsdt: number
 ): Promise<string> {
   const side = signal.direction === 'LONG' ? 'Buy' : 'Sell';
-  const qtyNum = Math.max(signal.positionQty, instrument.minOrderQty);
-  const qtyStr = roundToStep(qtyNum, instrument.qtyStep);
+  const lev = Math.min(signal.recommendedLeverage, instrument.maxLeverage);
+
+  // Gunakan maksimal 90% saldo tersedia × leverage (10% sisakan untuk fee), minimal $6 USDT
+  const maxNotionalUsdt = availableUsdt * 0.9 * lev;
+  const targetNotionalUsdt = Math.max(MIN_ORDER_VALUE_USDT, maxNotionalUsdt);
+
+  // Hitung qty lalu bulatkan ke kelipatan qtyStep
+  const decimals = Math.max(0, Math.round(-Math.log10(instrument.qtyStep)));
+  let qtyNum = Math.floor(targetNotionalUsdt / signal.entryPrice / instrument.qtyStep) * instrument.qtyStep;
+
+  // Pastikan tidak pernah jatuh di bawah $6 USDT atau minOrderQty
+  const minQtyFor6Usdt = Math.ceil(MIN_ORDER_VALUE_USDT / signal.entryPrice / instrument.qtyStep) * instrument.qtyStep;
+  qtyNum = Math.max(qtyNum, instrument.minOrderQty, minQtyFor6Usdt);
+
+  const qtyStr = qtyNum.toFixed(decimals);
+  const notionalEst = (qtyNum * signal.entryPrice).toFixed(2);
   const entryStr = roundToStep(signal.entryPrice, instrument.tickSize);
   const slStr = roundToStep(signal.stopLoss, instrument.tickSize);
   const tp1Str = roundToStep(signal.takeProfit1, instrument.tickSize);
-  const lev = Math.min(signal.recommendedLeverage, instrument.maxLeverage);
 
   if (!LIVE_EXECUTION_ENABLED) {
-    return `🧪 [DRY-RUN] Siap pasang Limit Maker ${side} ${signal.pair} | Qty: ${qtyStr} | Entry: ${entryStr} | SL: ${slStr} | TP1: ${tp1Str} | Lev: ${lev}x`;
+    return `🧪 [DRY-RUN] Limit Maker ${side} ${signal.pair} | Qty: ${qtyStr} (~$${notionalEst}) | Entry: ${entryStr} | SL: ${slStr} | TP1: ${tp1Str} | Lev: ${lev}x`;
   }
 
-  // 1. Set Leverage (abaikan kode 110043 jika leverage sudah sama)
+  // 1. Set Leverage
   await signedBybitRequest('POST', '/v5/position/set-leverage', {
     category: 'linear',
     symbol: signal.pair,
@@ -160,7 +257,7 @@ export async function placeLimitMakerEntry(
     sellLeverage: String(lev),
   });
 
-  // 2. Pasang Limit Maker (PostOnly = fee 0.02%) + SL & TP1 (100% jual di TP1)
+  // 2. Pasang Limit Maker (PostOnly) + SL & TP1 (jual habis 100% di TP1)
   const orderRes = await signedBybitRequest<{ orderId?: string }>('POST', '/v5/order/create', {
     category: 'linear',
     symbol: signal.pair,
@@ -175,7 +272,7 @@ export async function placeLimitMakerEntry(
   });
 
   if (orderRes.ok) {
-    return `🚀 [LIVE ORDER #${orderRes.result?.orderId}] Limit Maker ${side} ${signal.pair} @ ${entryStr} (Qty: ${qtyStr}, SL: ${slStr}, TP1: ${tp1Str})`;
+    return `🚀 [LIVE ORDER #${orderRes.result?.orderId}] Limit Maker ${side} ${signal.pair} @ ${entryStr} (Qty: ${qtyStr} / ~$${notionalEst}, Lev: ${lev}x, SL: ${slStr}, TP1: ${tp1Str})`;
   }
   return `⚠️ [ORDER GAGAL] ${signal.pair}: ${orderRes.retMsg} (code ${orderRes.retCode})`;
 }
