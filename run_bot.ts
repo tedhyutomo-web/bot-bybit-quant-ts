@@ -23,6 +23,8 @@ const TARGET_SYMBOLS = ['XRPUSDT', 'SUIUSDT', 'LINKUSDT', 'AVAXUSDT', 'NEARUSDT'
 const TIMEFRAMES: Timeframe[] = ['240', '60', '15', '5', '1'];
 const INITIAL_CAPITAL_USDT = 11.7;
 const MIN_EXECUTION_SCORE = 80;
+const FAST_WATCH_ROUNDS = 3; // Maks 3x60 detik (selesai aman sebelum siklus 5 menit berikutnya)
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function sendToGoogleSheets(payload: Record<string, unknown>) {
   const webhook = process.env.GOOGLE_SHEETS_WEBHOOK_URL?.trim();
@@ -334,6 +336,51 @@ async function main() {
     });
   } else {
     console.log('ℹ️ [SHEETS SKIP] Tidak ada aksi eksekusi baru pada siklus ini (Anti-Spam).');
+  }
+  // 7. FAST WATCH 60 DETIK (Hanya aktif jika ada posisi terbuka yang belum Trailing Stop)
+  let watchPositions = await getOpenPositions();
+  const needsWatch = () => watchPositions.some((p) => p.trailingStop === 0);
+
+  if (needsWatch()) {
+    console.log(`\n🔥 [FAST WATCH 60s AKTIF] Mengawasi ${watchPositions.length} posisi terbuka (Maks ${FAST_WATCH_ROUNDS} menit)...`);
+
+    for (let round = 1; round <= FAST_WATCH_ROUNDS; round++) {
+      await sleep(60_000);
+      watchPositions = await getOpenPositions();
+
+      if (watchPositions.length === 0) {
+        console.log(`✅ [FAST WATCH #${round}] Semua posisi sudah tertutup (TP/SL). Berhenti.`);
+        break;
+      }
+
+      const managed = await manageActivePositions(watchPositions, (sym) => bybitClient.getInstrument(sym));
+      console.log(`⏱️ [FAST WATCH #${round}/${FAST_WATCH_ROUNDS}]`);
+      for (const log of managed.logs) console.log('  ', log);
+
+      // Jika Tingkat 1 / Tingkat 2 / Stale terpicu saat Fast Watch -> langsung lapor Google Sheets
+      if (managed.hasAction) {
+        const latestWallet = await getUsdtBalance(INITIAL_CAPITAL_USDT);
+        const latestPerf = await getPerformanceStats(INITIAL_CAPITAL_USDT, latestWallet.equityUsdt);
+        await sendToGoogleSheets({
+          tanggal: new Date().toLocaleString('sv-SE', { timeZone: 'Asia/Jakarta' }),
+          mode_data: modeData,
+          saldo_usdt: Number(latestWallet.equityUsdt.toFixed(2)),
+          surplus_usdt: Number(latestPerf.surplusUsdt.toFixed(2)),
+          win_rate_pct: Number(latestPerf.winRatePct.toFixed(1)),
+          menang_kalah: `${latestPerf.wins}W/${latestPerf.losses}L`,
+          aksi: managed.logs.filter((l) => !l.startsWith('📌')).join(' | '),
+          sinyal_layak: 0,
+          daftar_sinyal: [],
+        });
+      }
+
+      // Cek ulang: jika semua posisi sudah mengaktifkan Trailing Stop, hentikan Fast Watch
+      watchPositions = await getOpenPositions();
+      if (!needsWatch()) {
+        console.log(`🛡️ [FAST WATCH SELESAI] Trailing Stop server Bybit sudah aktif pada semua posisi.`);
+        break;
+      }
+    }
   }
 }
 
