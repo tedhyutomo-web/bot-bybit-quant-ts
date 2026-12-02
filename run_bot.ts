@@ -1,4 +1,6 @@
+import { appendFileSync } from 'fs';
 import {
+  cancelStaleOpenOrders,
   getOpenOrders,
   getOpenPositions,
   getPerformanceStats,
@@ -6,6 +8,9 @@ import {
   LIVE_EXECUTION_ENABLED,
   manageActivePositions,
   placeLimitMakerEntry,
+  type BybitPosition,
+  type PerformanceStats,
+  type WalletBalance,
 } from './src/bot/bybitExecutor';
 import { setupNonUsBybitProxy } from './src/bot/proxyFinder';
 import { analyzeMultiTimeframe, generateTradingSignal } from './src/core/scalperV2Engine';
@@ -16,7 +21,7 @@ import type { Candle, Timeframe, TradingSignal } from './src/shared/types';
 
 const TARGET_SYMBOLS = ['XRPUSDT', 'SUIUSDT', 'LINKUSDT', 'AVAXUSDT', 'NEARUSDT'];
 const TIMEFRAMES: Timeframe[] = ['240', '60', '15', '5', '1'];
-const INITIAL_CAPITAL_USDT = 11.7; // Modal awal sebagai patokan hitung surplus
+const INITIAL_CAPITAL_USDT = 11.7;
 const MIN_EXECUTION_SCORE = 80;
 
 async function sendToGoogleSheets(payload: Record<string, unknown>) {
@@ -32,6 +37,81 @@ async function sendToGoogleSheets(payload: Record<string, unknown>) {
     console.log('📤 Laporan Google Sheets:', await res.text());
   } catch (err) {
     console.error('⚠️ Gagal kirim ke Google Sheets:', err);
+  }
+}
+
+function writeGitHubStepSummary(params: {
+  modeData: string;
+  wallet: WalletBalance;
+  perf: PerformanceStats;
+  openPositions: BybitPosition[];
+  actionable: TradingSignal[];
+  rejectedOrBlocked: TradingSignal[];
+  execLogs: string[];
+}) {
+  const summaryPath = process.env.GITHUB_STEP_SUMMARY?.trim();
+  if (!summaryPath) return;
+
+  const { modeData, wallet, perf, openPositions, actionable, rejectedOrBlocked, execLogs } = params;
+  const waktuWib = new Date().toLocaleString('sv-SE', { timeZone: 'Asia/Jakarta' }) + ' WIB';
+
+  const perCoinStr =
+    perf.byCoin.length > 0
+      ? perf.byCoin
+          .map(
+            (c) =>
+              `${c.symbol}: ${c.wins}W/${c.losses}L (${c.winRatePct.toFixed(0)}%, ${c.netPnlUsdt >= 0 ? '+' : ''}$${c.netPnlUsdt.toFixed(2)})`
+          )
+          .join(' | ')
+      : 'Belum ada transaksi tertutup';
+
+  const posLines =
+    openPositions.length > 0
+      ? openPositions
+          .map(
+            (p) =>
+              `- **${p.symbol} (${p.side})**: Qty \`${p.size}\` | Entry \`${p.avgPrice}\` | Mark \`${p.markPrice}\` | PnL: \`$${p.unrealisedPnl.toFixed(2)}\` | SL \`${p.stopLoss}\` / TP \`${p.takeProfit}\``
+          )
+          .join('\n')
+      : '- Tidak ada posisi aktif (Cash is King)';
+
+  const radarLines = [
+    ...actionable.map(
+      (s) =>
+        `| ${s.pair} | ${s.direction} | ${s.confidenceScore}/100 (${s.signalQualityGrade}) | ${s.status} | ${s.confidenceScore >= MIN_EXECUTION_SCORE ? '✅ LOLOS' : `⏭️ Skor < ${MIN_EXECUTION_SCORE}`} |`
+    ),
+    ...rejectedOrBlocked.map((r) => {
+      const reason = r.stopConditionReason || r.riskValidation.vetoReasons[0] || 'Belum memenuhi syarat';
+      return `| ${r.pair} | ${r.direction} | ${r.confidenceScore}/100 | ${r.status} | ❌ ${reason} |`;
+    }),
+  ].join('\n');
+
+  const aksiLines = execLogs.length > 0 ? execLogs.map((l) => `- ${l}`).join('\n') : '- Tidak ada aksi eksekusi baru';
+
+  const md = [
+    `### 🤖 Ringkasan Patroli Bybit Quant Bot (${waktuWib})`,
+    `- **Mode:** \`${LIVE_EXECUTION_ENABLED ? 'LIVE REAL MONEY' : 'DRY-RUN'}\` (${modeData})`,
+    `- **Saldo:** \`$${wallet.equityUsdt.toFixed(2)}\` (Tersedia: \`$${wallet.availableUsdt.toFixed(2)}\`) | **Surplus:** \`${perf.surplusUsdt >= 0 ? '+' : ''}$${perf.surplusUsdt.toFixed(2)} (${perf.surplusPct >= 0 ? '+' : ''}${perf.surplusPct.toFixed(2)}%)\``,
+    `- **Performa (50 Trade):** \`${perf.wins}W / ${perf.losses}L\` | **Win Rate:** \`${perf.winRatePct.toFixed(1)}%\` | **Avg Win:** \`+$${perf.avgWinUsdt.toFixed(2)}\` | **Avg Loss:** \`$${perf.avgLossUsdt.toFixed(2)}\``,
+    `- **Win Rate Per Koin:** ${perCoinStr}`,
+    ``,
+    `#### 📌 Posisi Aktif`,
+    posLines,
+    ``,
+    `#### 📡 Radar Diagnosa Koin`,
+    `| Pair | Arah | Skor | Status | Diagnosa |`,
+    `| :--- | :---: | :---: | :---: | :--- |`,
+    radarLines,
+    ``,
+    `#### ⚡ Log Aksi`,
+    aksiLines,
+    `\n`,
+  ].join('\n');
+
+  try {
+    appendFileSync(summaryPath, md, 'utf-8');
+  } catch (err) {
+    console.error('⚠️ Gagal tulis GitHub Step Summary:', err);
   }
 }
 
@@ -72,11 +152,13 @@ async function main() {
     }
   }
 
-  // 2. Cek saldo riil, performa (surplus & win rate), posisi, dan order aktif di Bybit
-  const [wallet, openPositions, openOrders] = await Promise.all([
+  // 2. Cek saldo, performa, posisi, order aktif, dan spesifikasi instrumen
+  await bybitClient.refreshInstruments();
+  const [wallet, openPositions, rawOpenOrders, tickers] = await Promise.all([
     getUsdtBalance(INITIAL_CAPITAL_USDT),
     getOpenPositions(),
     getOpenOrders(),
+    bybitClient.getTickers(),
   ]);
   const perf = await getPerformanceStats(INITIAL_CAPITAL_USDT, wallet.equityUsdt);
 
@@ -85,11 +167,28 @@ async function main() {
       `Surplus: ${perf.surplusUsdt >= 0 ? '+' : ''}$${perf.surplusUsdt.toFixed(2)} (${perf.surplusPct >= 0 ? '+' : ''}${perf.surplusPct.toFixed(2)}%)`
   );
   console.log(
-    `🏆 Performa (50 Trade Terakhir): ${perf.wins} Menang / ${perf.losses} Kalah | ` +
-      `Win Rate: ${perf.winRatePct.toFixed(1)}% | Realized PnL: ${perf.realizedPnlUsdt >= 0 ? '+' : ''}$${perf.realizedPnlUsdt.toFixed(2)}`
+    `🏆 Performa (50 Trade): ${perf.wins}W/${perf.losses}L | Win Rate: ${perf.winRatePct.toFixed(1)}% | ` +
+      `Avg Win: +$${perf.avgWinUsdt.toFixed(2)} | Avg Loss: $${perf.avgLossUsdt.toFixed(2)}`
   );
 
-  // Sinkronkan modal ke riskConfig secara otomatis
+  const execLogs: string[] = [];
+  let hasRealAction = false;
+
+  // 2B. Bersihkan order antre GTC yang timeout (>= 30m) atau drift (>= 0.60%)
+  const { logs: cancelLogs, cancelledIds } = await cancelStaleOpenOrders(rawOpenOrders, tickers, 30, 0.006);
+  if (cancelLogs.length > 0) {
+    execLogs.push(...cancelLogs);
+    if (cancelledIds.size > 0) hasRealAction = true;
+  }
+  const openOrders = rawOpenOrders.filter((o) => !cancelledIds.has(o.orderId));
+
+  // 2C. Kelola posisi aktif (SL+ & Trailing Stop)
+  if (openPositions.length > 0) {
+    const managed = await manageActivePositions(openPositions, (sym) => bybitClient.getInstrument(sym));
+    execLogs.push(...managed.logs);
+    if (managed.hasAction) hasRealAction = true;
+  }
+
   const BOT_RISK_CONFIG = {
     ...DEFAULT_RISK_CONFIG,
     capitalIdr: Math.round(wallet.equityUsdt * 16_200),
@@ -97,20 +196,8 @@ async function main() {
     maxConcurrentPositions: 2,
   };
 
-  await bybitClient.refreshInstruments();
-  
-  const execLogs: string[] = [];
-  if (openPositions.length > 0) {
-    const manageLogs = await manageActivePositions(openPositions, (sym) =>
-      bybitClient.getInstrument(sym)
-    );
-    execLogs.push(...manageLogs);
-  }
-
-  // 3. Tarik data pasar & analisa MTF
-  const tickers = await bybitClient.getTickers();
+  // 3. Analisa MTF seluruh koin target
   const signals: TradingSignal[] = [];
-
   for (const symbol of TARGET_SYMBOLS) {
     const ticker = tickers.find((t) => t.symbol === symbol);
     if (!ticker) continue;
@@ -128,16 +215,16 @@ async function main() {
     const derivatives = await bybitClient.getDerivativesMetrics(symbol, ticker, candlesByTf['15']);
     const mtf = analyzeMultiTimeframe(symbol, candlesByTf, derivatives, orderBook, dataMode);
 
-    const signal = generateTradingSignal({
-      ticker,
-      instrument: bybitClient.getInstrument(symbol),
-      mtf,
-      riskConfig: BOT_RISK_CONFIG,
-      currentOpenPositions: openPositions.length,
-      todayRealizedLossPct: 0,
-    });
-
-    signals.push(signal);
+    signals.push(
+      generateTradingSignal({
+        ticker,
+        instrument: bybitClient.getInstrument(symbol),
+        mtf,
+        riskConfig: BOT_RISK_CONFIG,
+        currentOpenPositions: openPositions.length,
+        todayRealizedLossPct: 0,
+      })
+    );
   }
 
   const { actionable, rejectedOrBlocked } = rankSignals(signals);
@@ -146,7 +233,7 @@ async function main() {
   console.log(`\n📊 Hasil Scan (${modeData} MODE) | Posisi Aktif: ${openPositions.length} | Order Antre: ${openOrders.length}`);
   console.log(`- Sinyal Layak: ${actionable.length} | Ditolak/Menunggu: ${rejectedOrBlocked.length}`);
 
-  // 4. Eksekusi sinyal terbaik (hanya data LIVE, status ENTRY_READY, dan skor >= 80)
+  // 4. Eksekusi sinyal terbaik (LIVE, ENTRY_READY, skor >= 80)
   let activeCount = openPositions.length + openOrders.filter((o) => !o.reduceOnly).length;
 
   for (const s of actionable) {
@@ -168,13 +255,14 @@ async function main() {
       !alreadyInPair &&
       activeCount < BOT_RISK_CONFIG.maxConcurrentPositions
     ) {
-    const msg = await placeLimitMakerEntry(
-      s,
-      bybitClient.getInstrument(s.pair),
-      wallet.equityUsdt,
-      wallet.availableUsdt
-    );
+      const msg = await placeLimitMakerEntry(
+        s,
+        bybitClient.getInstrument(s.pair),
+        wallet.equityUsdt,
+        wallet.availableUsdt
+      );
       execLogs.push(msg);
+      hasRealAction = true;
       activeCount++;
     }
   }
@@ -187,27 +275,43 @@ async function main() {
 
   for (const log of execLogs) console.log(log);
 
-  // 5. Kirim laporan ke Google Sheets (termasuk saldo, surplus, dan win rate)
-  await sendToGoogleSheets({
-    tanggal: new Date().toLocaleString('sv-SE', { timeZone: 'Asia/Jakarta' }),
-    mode_data: modeData,
-    saldo_usdt: Number(wallet.equityUsdt.toFixed(2)),
-    surplus_usdt: Number(perf.surplusUsdt.toFixed(2)),
-    win_rate_pct: Number(perf.winRatePct.toFixed(1)),
-    menang_kalah: `${perf.wins}W/${perf.losses}L`,
-    sinyal_layak: actionable.length,
-    daftar_sinyal: actionable.map((s) => ({
-      pair: s.pair,
-      dir: s.direction,
-      status: s.status,
-      skor: s.confidenceScore,
-      entry: s.entryPrice,
-      sl: s.stopLoss,
-      tp1: s.takeProfit1,
-      tp2: s.takeProfit2,
-      netRRR: s.netRiskRewardRatio,
-    })),
+  // 5. Tulis GitHub Step Summary (selalu aktif agar mudah dipantau dari HP)
+  writeGitHubStepSummary({
+    modeData,
+    wallet,
+    perf,
+    openPositions,
+    actionable,
+    rejectedOrBlocked,
+    execLogs,
   });
+
+  // 6. Anti-Spam Google Sheets: hanya kirim saat ada aksi nyata (Order baru, Cancel, atau Trailing aktif)
+  if (hasRealAction) {
+    await sendToGoogleSheets({
+      tanggal: new Date().toLocaleString('sv-SE', { timeZone: 'Asia/Jakarta' }),
+      mode_data: modeData,
+      saldo_usdt: Number(wallet.equityUsdt.toFixed(2)),
+      surplus_usdt: Number(perf.surplusUsdt.toFixed(2)),
+      win_rate_pct: Number(perf.winRatePct.toFixed(1)),
+      menang_kalah: `${perf.wins}W/${perf.losses}L`,
+      aksi: execLogs.filter((l) => !l.startsWith('📌')).join(' | '),
+      sinyal_layak: actionable.length,
+      daftar_sinyal: actionable.map((s) => ({
+        pair: s.pair,
+        dir: s.direction,
+        status: s.status,
+        skor: s.confidenceScore,
+        entry: s.entryPrice,
+        sl: s.stopLoss,
+        tp1: s.takeProfit1,
+        tp2: s.takeProfit2,
+        netRRR: s.netRiskRewardRatio,
+      })),
+    });
+  } else {
+    console.log('ℹ️ [SHEETS SKIP] Tidak ada aksi eksekusi baru pada siklus ini (Anti-Spam).');
+  }
 }
 
 main().catch((err) => {
