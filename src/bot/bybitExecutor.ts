@@ -1,5 +1,5 @@
 import { createHmac } from 'crypto';
-import type { InstrumentSpec, TradingSignal } from '../shared/types';
+import type { InstrumentSpec, MarketTicker, TradingSignal } from '../shared/types';
 
 const BYBIT_BASE = (process.env.BYBIT_API_BASE || 'https://api.bybit.com').replace(/\/$/, '');
 const API_KEY = (process.env.BYBIT_API_KEY || '').trim();
@@ -29,6 +29,7 @@ export interface BybitOpenOrder {
   price: number;
   qty: number;
   reduceOnly: boolean;
+  createdTime: number;
 }
 
 export interface WalletBalance {
@@ -36,14 +37,25 @@ export interface WalletBalance {
   availableUsdt: number;
 }
 
+export interface CoinStat {
+  symbol: string;
+  wins: number;
+  losses: number;
+  winRatePct: number;
+  netPnlUsdt: number;
+}
+
 export interface PerformanceStats {
   totalTrades: number;
   wins: number;
   losses: number;
   winRatePct: number;
+  avgWinUsdt: number;
+  avgLossUsdt: number;
   realizedPnlUsdt: number;
   surplusUsdt: number;
   surplusPct: number;
+  byCoin: CoinStat[];
 }
 
 function roundToStep(value: number, step: number): string {
@@ -141,10 +153,21 @@ export async function getPerformanceStats(
   const surplusPct = initialCapitalUsdt > 0 ? (surplusUsdt / initialCapitalUsdt) * 100 : 0;
 
   if (!API_KEY || !API_SECRET) {
-    return { totalTrades: 0, wins: 0, losses: 0, winRatePct: 0, realizedPnlUsdt: 0, surplusUsdt, surplusPct };
+    return {
+      totalTrades: 0,
+      wins: 0,
+      losses: 0,
+      winRatePct: 0,
+      avgWinUsdt: 0,
+      avgLossUsdt: 0,
+      realizedPnlUsdt: 0,
+      surplusUsdt,
+      surplusPct,
+      byCoin: [],
+    };
   }
 
-  const res = await signedBybitRequest<{ list?: Array<{ closedPnl?: string }> }>(
+  const res = await signedBybitRequest<{ list?: Array<{ symbol?: string; closedPnl?: string }> }>(
     'GET',
     '/v5/position/closed-pnl',
     { category: 'linear', limit: 50 }
@@ -153,26 +176,51 @@ export async function getPerformanceStats(
   const list = res.ok && res.result?.list ? res.result.list : [];
   let wins = 0;
   let losses = 0;
+  let sumWin = 0;
+  let sumLoss = 0;
   let realizedPnlUsdt = 0;
+  const coinMap = new Map<string, { wins: number; losses: number; netPnlUsdt: number }>();
 
   for (const item of list) {
+    const sym = item.symbol || 'UNKNOWN';
     const pnl = Number(item.closedPnl || 0);
     realizedPnlUsdt += pnl;
-    if (pnl > 0) wins++;
-    else losses++;
+
+    const entry = coinMap.get(sym) || { wins: 0, losses: 0, netPnlUsdt: 0 };
+    entry.netPnlUsdt += pnl;
+    if (pnl > 0) {
+      wins++;
+      sumWin += pnl;
+      entry.wins++;
+    } else {
+      losses++;
+      sumLoss += pnl;
+      entry.losses++;
+    }
+    coinMap.set(sym, entry);
   }
 
   const totalTrades = list.length;
   const winRatePct = totalTrades > 0 ? (wins / totalTrades) * 100 : 0;
+  const byCoin: CoinStat[] = Array.from(coinMap.entries()).map(([symbol, st]) => ({
+    symbol,
+    wins: st.wins,
+    losses: st.losses,
+    winRatePct: st.wins + st.losses > 0 ? (st.wins / (st.wins + st.losses)) * 100 : 0,
+    netPnlUsdt: st.netPnlUsdt,
+  }));
 
   return {
     totalTrades,
     wins,
     losses,
     winRatePct,
+    avgWinUsdt: wins > 0 ? sumWin / wins : 0,
+    avgLossUsdt: losses > 0 ? sumLoss / losses : 0,
     realizedPnlUsdt,
     surplusUsdt,
     surplusPct,
+    byCoin,
   };
 }
 
@@ -216,7 +264,62 @@ export async function getOpenOrders(): Promise<BybitOpenOrder[]> {
     price: Number(o.price || 0),
     qty: Number(o.qty || 0),
     reduceOnly: Boolean(o.reduceOnly),
+    createdTime: Number(o.createdTime || Date.now()),
   }));
+}
+
+export async function cancelStaleOpenOrders(
+  openOrders: BybitOpenOrder[],
+  tickers: MarketTicker[],
+  maxAgeMin = 30,
+  maxDriftPct = 0.006
+): Promise<{ logs: string[]; cancelledIds: Set<string> }> {
+  const logs: string[] = [];
+  const cancelledIds = new Set<string>();
+  const now = Date.now();
+
+  for (const o of openOrders) {
+    if (o.reduceOnly) continue; // Jangan pernah batalkan order TP/SL
+    const ageMin = (now - o.createdTime) / 60_000;
+    const ticker = tickers.find((t) => t.symbol === o.symbol);
+    const livePrice = ticker?.lastPrice || 0;
+
+    // Hitung drift menjauh dari harga order
+    const driftPct =
+      livePrice > 0 && o.price > 0
+        ? o.side === 'Buy'
+          ? (livePrice - o.price) / o.price
+          : (o.price - livePrice) / o.price
+        : 0;
+
+    if (ageMin >= maxAgeMin || driftPct >= maxDriftPct) {
+      const reason =
+        ageMin >= maxAgeMin
+          ? `Timeout ${ageMin.toFixed(0)}m >= ${maxAgeMin}m`
+          : `Drift +${(driftPct * 100).toFixed(2)}% >= ${(maxDriftPct * 100).toFixed(2)}%`;
+
+      if (!LIVE_EXECUTION_ENABLED) {
+        logs.push(`🧪 [DRY-RUN CANCEL] ${o.symbol} #${o.orderId} (${reason})`);
+        cancelledIds.add(o.orderId);
+        continue;
+      }
+
+      const res = await signedBybitRequest('POST', '/v5/order/cancel', {
+        category: 'linear',
+        symbol: o.symbol,
+        orderId: o.orderId,
+      });
+
+      if (res.ok) {
+        cancelledIds.add(o.orderId);
+        logs.push(`🧹 [ORDER BATAL OTOMATIS] ${o.symbol} #${o.orderId} dibatalkan (${reason})`);
+      } else {
+        logs.push(`⚠️ [GAGAL BATAL ORDER] ${o.symbol} #${o.orderId}: ${res.retMsg}`);
+      }
+    }
+  }
+
+  return { logs, cancelledIds };
 }
 
 export async function placeLimitMakerEntry(
@@ -233,11 +336,9 @@ export async function placeLimitMakerEntry(
   const targetMarginUsdt = Math.min(equityUsdt * allocPct, availableUsdt * 0.9);
   const targetNotionalUsdt = Math.max(MIN_ORDER_VALUE_USDT, targetMarginUsdt * lev);
 
-  // Hitung qty lalu bulatkan ke kelipatan qtyStep
   const decimals = Math.max(0, Math.round(-Math.log10(instrument.qtyStep)));
   let qtyNum = Math.floor(targetNotionalUsdt / signal.entryPrice / instrument.qtyStep) * instrument.qtyStep;
 
-  // Pastikan tidak pernah jatuh di bawah $6 USDT atau minOrderQty
   const minQtyFor6Usdt = Math.ceil(MIN_ORDER_VALUE_USDT / signal.entryPrice / instrument.qtyStep) * instrument.qtyStep;
   qtyNum = Math.max(qtyNum, instrument.minOrderQty, minQtyFor6Usdt);
 
@@ -246,9 +347,9 @@ export async function placeLimitMakerEntry(
   const entryStr = roundToStep(signal.entryPrice, instrument.tickSize);
   const slStr = roundToStep(signal.stopLoss, instrument.tickSize);
   const tp1Str = roundToStep(signal.takeProfit1, instrument.tickSize);
-  
+
   if (!LIVE_EXECUTION_ENABLED) {
-    return `🧪 [DRY-RUN] Limit Maker ${side} ${signal.pair} | Qty: ${qtyStr} (~$${notionalEst}) | Entry: ${entryStr} | SL: ${slStr} | TP1: ${tp1Str} | Lev: ${lev}x`;
+    return `🧪 [DRY-RUN] Limit GTC ${side} ${signal.pair} | Qty: ${qtyStr} (~$${notionalEst}) | Entry: ${entryStr} | SL: ${slStr} | TP1: ${tp1Str} | Lev: ${lev}x`;
   }
 
   // 1. Pastikan akun Unified menggunakan mode Isolated Margin
@@ -279,7 +380,7 @@ export async function placeLimitMakerEntry(
   });
 
   if (orderRes.ok) {
-    return `🚀 [LIVE ORDER #${orderRes.result?.orderId}] Limit Maker ${side} ${signal.pair} @ ${entryStr} (Qty: ${qtyStr} / ~$${notionalEst}, Lev: ${lev}x, SL: ${slStr}, TP1: ${tp1Str})`;
+    return `🚀 [LIVE ORDER #${orderRes.result?.orderId}] Limit GTC ${side} ${signal.pair} @ ${entryStr} (Qty: ${qtyStr} / ~$${notionalEst}, Lev: ${lev}x, SL: ${slStr}, TP1: ${tp1Str})`;
   }
   return `⚠️ [ORDER GAGAL] ${signal.pair}: ${orderRes.retMsg} (code ${orderRes.retCode})`;
 }
@@ -287,8 +388,9 @@ export async function placeLimitMakerEntry(
 export async function manageActivePositions(
   positions: BybitPosition[],
   getInstrument: (sym: string) => InstrumentSpec
-): Promise<string[]> {
+): Promise<{ logs: string[]; hasAction: boolean }> {
   const logs: string[] = [];
+  let hasAction = false;
 
   for (const pos of positions) {
     if (pos.avgPrice <= 0 || pos.markPrice <= 0) continue;
@@ -323,6 +425,7 @@ export async function manageActivePositions(
         tpslMode: 'Full',
       });
 
+      if (res.ok) hasAction = true;
       logs.push(
         res.ok
           ? `🛡️ [TRAILING AKTIF] ${pos.symbol} (+${pnlPct.toFixed(2)}%) -> SL+ ${bePrice} & Trailing ${trailingDist}`
@@ -330,10 +433,10 @@ export async function manageActivePositions(
       );
     } else {
       logs.push(
-        `📌 [POSISI AKTIF] ${pos.symbol} ${pos.side} | Qty: ${pos.size} | PnL: ${pnlPct >= 0 ? '+' : ''}${pnlPct.toFixed(2)}% ($${pos.unrealisedPnl.toFixed(2)})`
+        `📌 [POSISI AKTIF] ${pos.symbol} ${pos.side} | Qty: ${pos.size} | PnL Harga: ${pnlPct >= 0 ? '+' : ''}${pnlPct.toFixed(2)}% ($${pos.unrealisedPnl.toFixed(2)})`
       );
     }
   }
 
-  return logs;
+  return { logs, hasAction };
 }
