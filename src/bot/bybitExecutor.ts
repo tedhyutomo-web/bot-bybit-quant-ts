@@ -461,17 +461,29 @@ export async function manageActivePositions(
       continue;
     }
     
-    // Fast Scratch Profit: Aktifkan Trailing Stop (0.20%) + geser SL ke Break-Even+ (+0.15%) saat profit harga >= +0.40%
-    if (pnlPct >= 0.4 && pos.trailingStop === 0) {
-      const trailingDist = roundToStep(pos.markPrice * 0.002, spec.tickSize);
-      const bePrice = roundToStep(
-        isLong ? pos.avgPrice * 1.0015 : pos.avgPrice * 0.9985,
+    // =========================================================================
+    // PILIHAN B (2 TINGKAT SCRATCH & TRAILING STOP)
+    // Tingkat 2 (>= +0.70% harga / +1.40% ROI 2x): SL+ +0.40% & Trailing 0.25%
+    // Tingkat 1 (>= +0.50% harga / +1.00% ROI 2x): Geser SL+ +0.20% (tanpa trailing)
+    // =========================================================================
+    const be1Num = Number(
+      roundToStep(isLong ? pos.avgPrice * 1.002 : pos.avgPrice * 0.998, spec.tickSize)
+    );
+    const needTier1SL = isLong
+      ? pos.stopLoss < be1Num
+      : pos.stopLoss === 0 || pos.stopLoss > be1Num;
+
+    if (pnlPct >= 0.7 && pos.trailingStop === 0) {
+      // TINGKAT 2: Kunci SL di +0.40% + Aktifkan Trailing Stop 0.25%
+      const trailingDist = roundToStep(pos.markPrice * 0.0025, spec.tickSize);
+      const be2Price = roundToStep(
+        isLong ? pos.avgPrice * 1.004 : pos.avgPrice * 0.996,
         spec.tickSize
       );
 
       if (!LIVE_EXECUTION_ENABLED) {
         logs.push(
-          `🧪 [DRY-RUN TRAILING] ${pos.symbol} (+${pnlPct.toFixed(2)}%) -> Aktifkan Trailing ${trailingDist} & SL+ ${bePrice}`
+          `🧪 [DRY-RUN TINGKAT 2] ${pos.symbol} (+${pnlPct.toFixed(2)}%) -> SL+ ${be2Price} (+0.40%) & Trailing ${trailingDist} (0.25%)`
         );
         continue;
       }
@@ -480,7 +492,7 @@ export async function manageActivePositions(
         category: 'linear',
         symbol: pos.symbol,
         positionIdx: 0,
-        stopLoss: bePrice,
+        stopLoss: be2Price,
         trailingStop: trailingDist,
         tpslMode: 'Full',
       });
@@ -488,8 +500,33 @@ export async function manageActivePositions(
       if (res.ok) hasAction = true;
       logs.push(
         res.ok
-          ? `🛡️ [TRAILING AKTIF] ${pos.symbol} (+${pnlPct.toFixed(2)}%) -> SL+ ${bePrice} & Trailing ${trailingDist}`
-          : `⚠️ [TRAILING GAGAL] ${pos.symbol}: ${res.retMsg}`
+          ? `🛡️ [SCRATCH TINGKAT 2 AKTIF] ${pos.symbol} (+${pnlPct.toFixed(2)}%) -> SL+ ${be2Price} (+0.40%) & Trailing ${trailingDist} (0.25%)`
+          : `⚠️ [TINGKAT 2 GAGAL] ${pos.symbol}: ${res.retMsg}`
+      );
+    } else if (pnlPct >= 0.5 && pos.trailingStop === 0 && needTier1SL) {
+      // TINGKAT 1: Hanya geser SL ke +0.20% (ruang napas tanpa trailing)
+      const be1Price = roundToStep(be1Num, spec.tickSize);
+
+      if (!LIVE_EXECUTION_ENABLED) {
+        logs.push(
+          `🧪 [DRY-RUN TINGKAT 1] ${pos.symbol} (+${pnlPct.toFixed(2)}%) -> Geser SL+ ke ${be1Price} (+0.20%)`
+        );
+        continue;
+      }
+
+      const res = await signedBybitRequest('POST', '/v5/position/trading-stop', {
+        category: 'linear',
+        symbol: pos.symbol,
+        positionIdx: 0,
+        stopLoss: be1Price,
+        tpslMode: 'Full',
+      });
+
+      if (res.ok) hasAction = true;
+      logs.push(
+        res.ok
+          ? `🔒 [SCRATCH TINGKAT 1 AKTIF] ${pos.symbol} (+${pnlPct.toFixed(2)}%) -> SL+ digeser ke ${be1Price} (+0.20%)`
+          : `⚠️ [TINGKAT 1 GAGAL] ${pos.symbol}: ${res.retMsg}`
       );
     } else {
       logs.push(
