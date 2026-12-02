@@ -233,6 +233,20 @@ export async function placeLimitMakerEntry(
   const targetMarginUsdt = Math.min(equityUsdt * allocPct, availableUsdt * 0.9);
   const targetNotionalUsdt = Math.max(MIN_ORDER_VALUE_USDT, targetMarginUsdt * lev);
 
+  // Hitung qty lalu bulatkan ke kelipatan qtyStep
+  const decimals = Math.max(0, Math.round(-Math.log10(instrument.qtyStep)));
+  let qtyNum = Math.floor(targetNotionalUsdt / signal.entryPrice / instrument.qtyStep) * instrument.qtyStep;
+
+  // Pastikan tidak pernah jatuh di bawah $6 USDT atau minOrderQty
+  const minQtyFor6Usdt = Math.ceil(MIN_ORDER_VALUE_USDT / signal.entryPrice / instrument.qtyStep) * instrument.qtyStep;
+  qtyNum = Math.max(qtyNum, instrument.minOrderQty, minQtyFor6Usdt);
+
+  const qtyStr = qtyNum.toFixed(decimals);
+  const notionalEst = (qtyNum * signal.entryPrice).toFixed(2);
+  const entryStr = roundToStep(signal.entryPrice, instrument.tickSize);
+  const slStr = roundToStep(signal.stopLoss, instrument.tickSize);
+  const tp1Str = roundToStep(signal.takeProfit1, instrument.tickSize);
+  
   if (!LIVE_EXECUTION_ENABLED) {
     return `🧪 [DRY-RUN] Limit Maker ${side} ${signal.pair} | Qty: ${qtyStr} (~$${notionalEst}) | Entry: ${entryStr} | SL: ${slStr} | TP1: ${tp1Str} | Lev: ${lev}x`;
   }
