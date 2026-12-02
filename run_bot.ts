@@ -1,6 +1,8 @@
 import {
   getOpenOrders,
   getOpenPositions,
+  getPerformanceStats,
+  getUsdtBalance,
   LIVE_EXECUTION_ENABLED,
   manageActivePositions,
   placeLimitMakerEntry,
@@ -12,17 +14,10 @@ import { DEFAULT_RISK_CONFIG } from './src/engines/riskEngine';
 import { bybitClient } from './src/server/bybitClient';
 import type { Candle, Timeframe, TradingSignal } from './src/shared/types';
 
-// Koin dengan minOrderQty kecil agar aman untuk modal Rp100rb
 const TARGET_SYMBOLS = ['XRPUSDT', 'SUIUSDT', 'LINKUSDT', 'AVAXUSDT', 'NEARUSDT'];
 const TIMEFRAMES: Timeframe[] = ['240', '60', '15', '5', '1'];
-
-// Timpa modal bawaan (Rp10jt) menjadi Rp100rb (otomatis dikonversi ke ~$6.17 USDT)
-const BOT_RISK_CONFIG = {
-  ...DEFAULT_RISK_CONFIG,
-  capitalIdr: 100_000,
-  idrPerUsd: 16_200,
-  maxConcurrentPositions: 1, // Fokus 1 posisi aktif dulu agar margin Rp100rb lega
-};
+const INITIAL_CAPITAL_USDT = 11.7; // Modal awal sebagai patokan hitung surplus
+const MIN_EXECUTION_SCORE = 80;
 
 async function sendToGoogleSheets(payload: Record<string, unknown>) {
   const webhook = process.env.GOOGLE_SHEETS_WEBHOOK_URL?.trim();
@@ -77,10 +72,32 @@ async function main() {
     }
   }
 
-  // 2. Cek posisi & order aktif di Bybit (Rekonsiliasi)
-  const [openPositions, openOrders] = await Promise.all([getOpenPositions(), getOpenOrders()]);
-  const execLogs: string[] = [];
+  // 2. Cek saldo riil, performa (surplus & win rate), posisi, dan order aktif di Bybit
+  const [wallet, openPositions, openOrders] = await Promise.all([
+    getUsdtBalance(INITIAL_CAPITAL_USDT),
+    getOpenPositions(),
+    getOpenOrders(),
+  ]);
+  const perf = await getPerformanceStats(INITIAL_CAPITAL_USDT, wallet.equityUsdt);
 
+  console.log(
+    `💰 Saldo Bybit: $${wallet.equityUsdt.toFixed(2)} (Tersedia: $${wallet.availableUsdt.toFixed(2)}) | ` +
+      `Surplus: ${perf.surplusUsdt >= 0 ? '+' : ''}$${perf.surplusUsdt.toFixed(2)} (${perf.surplusPct >= 0 ? '+' : ''}${perf.surplusPct.toFixed(2)}%)`
+  );
+  console.log(
+    `🏆 Performa (50 Trade Terakhir): ${perf.wins} Menang / ${perf.losses} Kalah | ` +
+      `Win Rate: ${perf.winRatePct.toFixed(1)}% | Realized PnL: ${perf.realizedPnlUsdt >= 0 ? '+' : ''}$${perf.realizedPnlUsdt.toFixed(2)}`
+  );
+
+  // Sinkronkan modal ke riskConfig secara otomatis
+  const BOT_RISK_CONFIG = {
+    ...DEFAULT_RISK_CONFIG,
+    capitalIdr: Math.round(wallet.equityUsdt * 16_200),
+    idrPerUsd: 16_200,
+    maxConcurrentPositions: 1,
+  };
+
+  const execLogs: string[] = [];
   if (openPositions.length > 0) {
     const manageLogs = await manageActivePositions(openPositions, (sym) =>
       bybitClient.getInstrument(sym)
@@ -128,10 +145,8 @@ async function main() {
   console.log(`\n📊 Hasil Scan (${modeData} MODE) | Posisi Aktif: ${openPositions.length} | Order Antre: ${openOrders.length}`);
   console.log(`- Sinyal Layak: ${actionable.length} | Ditolak/Menunggu: ${rejectedOrBlocked.length}`);
 
-  // 4. Eksekusi sinyal terbaik (hanya jika data LIVE & status ENTRY_READY)
+  // 4. Eksekusi sinyal terbaik (hanya data LIVE, status ENTRY_READY, dan skor >= 80)
   let activeCount = openPositions.length + openOrders.filter((o) => !o.reduceOnly).length;
-
-    const MIN_EXECUTION_SCORE = 80;
 
   for (const s of actionable) {
     const isScoreQualified = s.confidenceScore >= MIN_EXECUTION_SCORE;
@@ -152,13 +167,16 @@ async function main() {
       !alreadyInPair &&
       activeCount < BOT_RISK_CONFIG.maxConcurrentPositions
     ) {
-      const msg = await placeLimitMakerEntry(s, bybitClient.getInstrument(s.pair));
+      const msg = await placeLimitMakerEntry(
+        s,
+        bybitClient.getInstrument(s.pair),
+        wallet.availableUsdt
+      );
       execLogs.push(msg);
       activeCount++;
     }
   }
 
-  // Tampilkan alasan singkat untuk koin yang ditolak/menunggu
   for (const r of rejectedOrBlocked) {
     const reason =
       r.stopConditionReason || r.riskValidation.vetoReasons[0] || 'Belum memenuhi syarat MTF/SMC';
@@ -167,10 +185,14 @@ async function main() {
 
   for (const log of execLogs) console.log(log);
 
-  // 5. Kirim laporan ke Google Sheets
+  // 5. Kirim laporan ke Google Sheets (termasuk saldo, surplus, dan win rate)
   await sendToGoogleSheets({
     tanggal: new Date().toLocaleString('sv-SE', { timeZone: 'Asia/Jakarta' }),
     mode_data: modeData,
+    saldo_usdt: Number(wallet.equityUsdt.toFixed(2)),
+    surplus_usdt: Number(perf.surplusUsdt.toFixed(2)),
+    win_rate_pct: Number(perf.winRatePct.toFixed(1)),
+    menang_kalah: `${perf.wins}W/${perf.losses}L`,
     sinyal_layak: actionable.length,
     daftar_sinyal: actionable.map((s) => ({
       pair: s.pair,
