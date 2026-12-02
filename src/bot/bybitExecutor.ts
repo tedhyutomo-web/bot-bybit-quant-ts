@@ -267,7 +267,7 @@ export async function placeLimitMakerEntry(
     orderType: 'Limit',
     qty: qtyStr,
     price: entryStr,
-    timeInForce: 'PostOnly',
+    timeInForce: 'GTC',
     stopLoss: slStr,
     takeProfit: tp1Str,
     tpslMode: 'Full',
