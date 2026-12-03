@@ -441,14 +441,14 @@ export async function placeLimitMakerEntry(
     orderType: 'Limit',
     qty: qtyStr,
     price: entryStr,
-    timeInForce: 'GTC',
+    timeInForce: 'PostOnly',
     stopLoss: slStr,
     takeProfit: tp1Str,
     tpslMode: 'Full',
   });
 
   if (orderRes.ok) {
-    return `🚀 [LIVE ORDER #${orderRes.result?.orderId}] Limit GTC ${side} ${signal.pair} @ ${entryStr} (Qty: ${qtyStr} / ~$${notionalEst}, Lev: ${lev}x, SL: ${slStr}, TP1: ${tp1Str})`;
+    return `🚀 [LIVE ORDER #${orderRes.result?.orderId}] Limit PostOnly (Maker) ${side} ${signal.pair} @ ${entryStr} (Qty: ${qtyStr} / ~$${notionalEst}, Lev: ${lev}x, SL: ${slStr}, TP1: ${tp1Str})`;
   }
   return `⚠️ [ORDER GAGAL] ${signal.pair}: ${orderRes.retMsg} (code ${orderRes.retCode})`;
 }
