@@ -6,6 +6,7 @@ const API_KEY = (process.env.BYBIT_API_KEY || '').trim();
 const API_SECRET = (process.env.BYBIT_API_SECRET || '').trim();
 const RECV_WINDOW = '10000';
 const MIN_ORDER_VALUE_USDT = 6.0; // Minimal $6 USDT agar lega di atas syarat $5 Bybit
+const MAX_SAFE_LEVERAGE = 15; // Pengaman atas agar koin mahal tidak lompat ke 50x-100x
 
 export const LIVE_EXECUTION_ENABLED =
   process.env.ENABLE_LIVE_EXECUTION === 'true' && Boolean(API_KEY && API_SECRET);
@@ -150,6 +151,35 @@ export async function getUsdtBalance(fallbackUsdt = 11.7): Promise<WalletBalance
   };
 }
 
+export async function getCoinCooldowns(cooldownHours = 8): Promise> {
+  const cooldownMap = new Map<string, number>();
+  if (!API_KEY || !API_SECRET) return cooldownMap;
+
+  const res = await signedBybitRequest<{
+    list?: Array<{ symbol?: string; closedPnl?: string; updatedTime?: string }>;
+  }>('GET', '/v5/position/closed-pnl', { category: 'linear', limit: 50 });
+
+  const list = res.ok && res.result?.list ? res.result.list : [];
+  const seenSymbols = new Set<string>();
+  const now = Date.now();
+  const cooldownMs = cooldownHours * 3_600_000;
+
+  for (const item of list) {
+    const sym = item.symbol;
+    if (!sym || seenSymbols.has(sym)) continue;
+    seenSymbols.add(sym); // Hanya cek transaksi terakhir dari masing-masing koin
+
+    const pnl = Number(item.closedPnl || 0);
+    const updatedTime = Number(item.updatedTime || 0);
+    if (pnl < 0 && updatedTime > 0 && now - updatedTime < cooldownMs) {
+      const hoursLeft = (cooldownMs - (now - updatedTime)) / 3_600_000;
+      cooldownMap.set(sym, hoursLeft);
+    }
+  }
+
+  return cooldownMap;
+}
+
 export async function getPerformanceStats(
   initialCapitalUsdt: number,
   currentEquityUsdt: number
@@ -182,7 +212,6 @@ export async function getPerformanceStats(
 
   const list = res.ok && res.result?.list ? res.result.list : [];
 
-  // Hitung kekalahan beruntun dari transaksi paling baru (indeks 0)
   let consecutiveLosses = 0;
   for (const item of list) {
     if (Number(item.closedPnl || 0) < 0) consecutiveLosses++;
@@ -310,7 +339,6 @@ export async function cancelStaleOpenOrders(
     const ticker = tickers.find((t) => t.symbol === o.symbol);
     const livePrice = ticker?.lastPrice || 0;
 
-    // Hitung drift menjauh dari harga order
     const driftPct =
       livePrice > 0 && o.price > 0
         ? o.side === 'Buy'
@@ -356,25 +384,24 @@ export async function placeLimitMakerEntry(
   halfSize = false
 ): Promise<string> {
   const side = signal.direction === 'LONG' ? 'Buy' : 'Sell';
-  const MAX_SAFE_LEVERAGE = 10; // Batas pengaman atas agar koin mahal (mis. BTC) tidak loncat ke 30x-100x
 
-  // 1. Hitung jatah margin sesuai porsi skor (40% Excellent, 25% Very Good, dibagi 2 jika CB Half-Size)
+  // 1. Jatah margin sesuai skor (40% Excellent, 25% Very Good, dibagi 2 jika CB Half-Size)
   const baseAllocPct = signal.confidenceScore >= 90 ? 0.4 : 0.25;
   const allocPct = halfSize ? baseAllocPct * 0.5 : baseAllocPct;
   const targetMarginUsdt = Math.min(equityUsdt * allocPct, availableUsdt * 0.9);
 
-  // 2. Hitung nilai posisi minimal yang sah di Bybit (mana lebih besar: $6 atau minOrderQty * harga)
+  // 2. Nilai posisi minimal yang sah di Bybit (mana lebih besar: $6 atau minOrderQty * harga)
   const decimals = Math.max(0, Math.round(-Math.log10(instrument.qtyStep)));
   const minQtyByUsd =
     Math.ceil(MIN_ORDER_VALUE_USDT / signal.entryPrice / instrument.qtyStep) * instrument.qtyStep;
   const minRequiredQty = Math.max(instrument.minOrderQty, minQtyByUsd);
   const minRequiredNotional = minRequiredQty * signal.entryPrice;
 
-  // 3. Ambil leverage terendah yang cukup untuk membuka posisi minimal menggunakan jatah margin tersebut
+  // 3. Ambil leverage terendah yang sanggup membuka posisi minimal menggunakan jatah margin tersebut
   const rawMinLev = targetMarginUsdt > 0 ? Math.ceil(minRequiredNotional / targetMarginUsdt) : 1;
   const lev = Math.max(1, Math.min(rawMinLev, instrument.maxLeverage, MAX_SAFE_LEVERAGE));
 
-  // 4. Hitung kuantitas final & pastikan saldo tersedia benar-benar mencukupi
+  // 4. Hitung kuantitas final & pastikan saldo tersedia mencukupi
   const targetNotionalUsdt = Math.max(minRequiredNotional, targetMarginUsdt * lev);
   let qtyNum =
     Math.floor(targetNotionalUsdt / signal.entryPrice / instrument.qtyStep) * instrument.qtyStep;
@@ -389,25 +416,17 @@ export async function placeLimitMakerEntry(
   const qtyStr = qtyNum.toFixed(decimals);
   const notionalEst = actualNotional.toFixed(2);
   const entryStr = roundToStep(signal.entryPrice, instrument.tickSize);
-  const slDist = Math.abs(signal.entryPrice - signal.stopLoss);
-  const fastTp1Price =
-    signal.direction === 'LONG'
-      ? signal.entryPrice + slDist * 1.3
-      : signal.entryPrice - slDist * 1.3;
-
   const slStr = roundToStep(signal.stopLoss, instrument.tickSize);
-  const tp1Str = roundToStep(fastTp1Price, instrument.tickSize);
-  
+  const tp1Str = roundToStep(signal.takeProfit1, instrument.tickSize); // TP1 murni dari scalperV2Engine (1.65x SL)
+
   if (!LIVE_EXECUTION_ENABLED) {
     return `🧪 [DRY-RUN] Limit GTC ${side} ${signal.pair} | Qty: ${qtyStr} (~$${notionalEst}) | Entry: ${entryStr} | SL: ${slStr} | TP1: ${tp1Str} | Lev: ${lev}x`;
   }
 
-  // 1. Pastikan akun Unified menggunakan mode Isolated Margin
   await signedBybitRequest('POST', '/v5/account/set-margin-mode', {
     setMarginMode: 'ISOLATED_MARGIN',
   });
 
-  // 2. Set Leverage
   await signedBybitRequest('POST', '/v5/position/set-leverage', {
     category: 'linear',
     symbol: signal.pair,
@@ -415,7 +434,6 @@ export async function placeLimitMakerEntry(
     sellLeverage: String(lev),
   });
 
-  // 3. Pasang Order Limit (GTC) + SL & TP1 (jual habis 100% di TP1)
   const orderRes = await signedBybitRequest<{ orderId?: string }>('POST', '/v5/order/create', {
     category: 'linear',
     symbol: signal.pair,
@@ -436,11 +454,9 @@ export async function placeLimitMakerEntry(
 }
 
 export async function manageActivePositions(
-  positions: BybitPosition[],
-  getInstrument: (sym: string) => InstrumentSpec
+  positions: BybitPosition[]
 ): Promise<{ logs: string[]; hasAction: boolean }> {
   const logs: string[] = [];
-  let hasAction = false;
 
   for (const pos of positions) {
     if (pos.avgPrice <= 0 || pos.markPrice <= 0) continue;
@@ -449,106 +465,10 @@ export async function manageActivePositions(
       ? ((pos.markPrice - pos.avgPrice) / pos.avgPrice) * 100
       : ((pos.avgPrice - pos.markPrice) / pos.avgPrice) * 100;
 
-    const spec = getInstrument(pos.symbol);
-
-    // Stale Time-Stop: Jika posisi > 24 jam, belum pernah aktif Trailing, dan profit harga < +0.30% -> tutup agar hemat funding fee
-    const ageHours = (Date.now() - pos.createdTime) / 3_600_000;
-    if (ageHours >= 24 && pos.trailingStop === 0 && pnlPct < 0.3) {
-      const closeSide = isLong ? 'Sell' : 'Buy';
-      if (!LIVE_EXECUTION_ENABLED) {
-        logs.push(`🧪 [DRY-RUN STALE 24H] Tutup ${pos.symbol} (${ageHours.toFixed(1)}j, PnL: ${pnlPct.toFixed(2)}%)`);
-        continue;
-      }
-      const closeRes = await signedBybitRequest('POST', '/v5/order/create', {
-        category: 'linear',
-        symbol: pos.symbol,
-        side: closeSide,
-        orderType: 'Market',
-        qty: String(pos.size),
-        reduceOnly: true,
-      });
-      if (closeRes.ok) hasAction = true;
-      logs.push(
-        closeRes.ok
-          ? `⌛ [STALE TIME-STOP 24H] ${pos.symbol} ditutup otomatis (${ageHours.toFixed(1)}j stagnan, PnL: ${pnlPct.toFixed(2)}%)`
-          : `⚠️ [STALE CLOSE GAGAL] ${pos.symbol}: ${closeRes.retMsg}`
-      );
-      continue;
-    }
-    
-    // =========================================================================
-    // PILIHAN B (2 TINGKAT SCRATCH & TRAILING STOP)
-    // Tingkat 2 (>= +0.70% harga / +1.40% ROI 2x): SL+ +0.40% & Trailing 0.25%
-    // Tingkat 1 (>= +0.50% harga / +1.00% ROI 2x): Geser SL+ +0.20% (tanpa trailing)
-    // =========================================================================
-    const be1Num = Number(
-      roundToStep(isLong ? pos.avgPrice * 1.002 : pos.avgPrice * 0.998, spec.tickSize)
+    logs.push(
+      `📌 [POSISI AKTIF] ${pos.symbol} ${pos.side} | Qty: ${pos.size} | PnL Harga: ${pnlPct >= 0 ? '+' : ''}${pnlPct.toFixed(2)}% ($${pos.unrealisedPnl.toFixed(2)}) | SL: ${pos.stopLoss} | TP1: ${pos.takeProfit}`
     );
-    const needTier1SL = isLong
-      ? pos.stopLoss < be1Num
-      : pos.stopLoss === 0 || pos.stopLoss > be1Num;
-
-    if (pnlPct >= 0.7 && pos.trailingStop === 0) {
-      // TINGKAT 2: Kunci SL di +0.40% + Aktifkan Trailing Stop 0.25%
-      const trailingDist = roundToStep(pos.markPrice * 0.0025, spec.tickSize);
-      const be2Price = roundToStep(
-        isLong ? pos.avgPrice * 1.004 : pos.avgPrice * 0.996,
-        spec.tickSize
-      );
-
-      if (!LIVE_EXECUTION_ENABLED) {
-        logs.push(
-          `🧪 [DRY-RUN TINGKAT 2] ${pos.symbol} (+${pnlPct.toFixed(2)}%) -> SL+ ${be2Price} (+0.40%) & Trailing ${trailingDist} (0.25%)`
-        );
-        continue;
-      }
-
-      const res = await signedBybitRequest('POST', '/v5/position/trading-stop', {
-        category: 'linear',
-        symbol: pos.symbol,
-        positionIdx: 0,
-        stopLoss: be2Price,
-        trailingStop: trailingDist,
-        tpslMode: 'Full',
-      });
-
-      if (res.ok) hasAction = true;
-      logs.push(
-        res.ok
-          ? `🛡️ [SCRATCH TINGKAT 2 AKTIF] ${pos.symbol} (+${pnlPct.toFixed(2)}%) -> SL+ ${be2Price} (+0.40%) & Trailing ${trailingDist} (0.25%)`
-          : `⚠️ [TINGKAT 2 GAGAL] ${pos.symbol}: ${res.retMsg}`
-      );
-    } else if (pnlPct >= 0.5 && pos.trailingStop === 0 && needTier1SL) {
-      // TINGKAT 1: Hanya geser SL ke +0.20% (ruang napas tanpa trailing)
-      const be1Price = roundToStep(be1Num, spec.tickSize);
-
-      if (!LIVE_EXECUTION_ENABLED) {
-        logs.push(
-          `🧪 [DRY-RUN TINGKAT 1] ${pos.symbol} (+${pnlPct.toFixed(2)}%) -> Geser SL+ ke ${be1Price} (+0.20%)`
-        );
-        continue;
-      }
-
-      const res = await signedBybitRequest('POST', '/v5/position/trading-stop', {
-        category: 'linear',
-        symbol: pos.symbol,
-        positionIdx: 0,
-        stopLoss: be1Price,
-        tpslMode: 'Full',
-      });
-
-      if (res.ok) hasAction = true;
-      logs.push(
-        res.ok
-          ? `🔒 [SCRATCH TINGKAT 1 AKTIF] ${pos.symbol} (+${pnlPct.toFixed(2)}%) -> SL+ digeser ke ${be1Price} (+0.20%)`
-          : `⚠️ [TINGKAT 1 GAGAL] ${pos.symbol}: ${res.retMsg}`
-      );
-    } else {
-      logs.push(
-        `📌 [POSISI AKTIF] ${pos.symbol} ${pos.side} | Qty: ${pos.size} | PnL Harga: ${pnlPct >= 0 ? '+' : ''}${pnlPct.toFixed(2)}% ($${pos.unrealisedPnl.toFixed(2)})`
-      );
-    }
   }
 
-  return { logs, hasAction };
+  return { logs, hasAction: false };
 }
