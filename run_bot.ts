@@ -205,8 +205,8 @@ async function main() {
   const execLogs: string[] = [];
   let hasRealAction = false;
 
-  // 2B. Bersihkan order antre GTC yang timeout (>= 30m) atau drift (>= 0.60%)
-  const { logs: cancelLogs, cancelledIds } = await cancelStaleOpenOrders(rawOpenOrders, tickers, 30, 0.006);
+  // 2B. Bersihkan order antre PostOnly yang timeout (>= 30m) atau drift (>= 0.85%)
+  const { logs: cancelLogs, cancelledIds } = await cancelStaleOpenOrders(rawOpenOrders, tickers, 30, 0.0085);
   if (cancelLogs.length > 0) {
     execLogs.push(...cancelLogs);
     if (cancelledIds.size > 0) hasRealAction = true;
