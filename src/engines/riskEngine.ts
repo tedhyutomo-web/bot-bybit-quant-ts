@@ -24,12 +24,38 @@ export const DEFAULT_RISK_CONFIG: RiskConfig = {
   requireFundingData: false,
 };
 
-function roundToStep(value: number, step: number): number {
-  if (!Number.isFinite(value) || value <= 0 || step <= 0) return 0;
-  const decimals = Math.max(0, Math.ceil(-Math.log10(step)));
-  const stepped = Math.floor(value / step) * step;
+export function roundToStep(value: number, step: number): number {
+  if (!Number.isFinite(value) || value <= 0) return 0;
+  const safeStep = Number.isFinite(step) && step > 0 ? step : 0.01;
+  const decimals = Math.min(12, Math.max(0, Math.ceil(-Math.log10(safeStep))));
+  const stepped = Math.floor(value / safeStep + 1e-9) * safeStep;
   return Number(stepped.toFixed(decimals));
 }
+
+export function computeSlippagePerSidePct(spreadPct: number): number {
+  const safeSpread = Number.isFinite(spreadPct) && spreadPct >= 0 ? spreadPct : 0.03;
+  return Math.max(0.015, safeSpread * 0.5);
+}
+
+export function computeBreakevenPrice(
+  direction: 'LONG' | 'SHORT',
+  entryPrice: number,
+  takerFeePct: number,
+  spreadPct: number
+): number {
+  if (!Number.isFinite(entryPrice) || entryPrice <= 0) return 0;
+  const safeSpread = Number.isFinite(spreadPct) && spreadPct >= 0 ? spreadPct : 0.02;
+  const safeFee = Number.isFinite(takerFeePct) && takerFeePct >= 0 ? takerFeePct : 0.055;
+  const slippagePerSidePct = computeSlippagePerSidePct(safeSpread);
+  const roundTripCostPct = safeFee * 2 + safeSpread + slippagePerSidePct * 2;
+  const raw =
+    direction === 'LONG'
+      ? entryPrice * (1 + roundTripCostPct / 100)
+      : entryPrice * (1 - roundTripCostPct / 100);
+  return Number(raw.toFixed(6));
+}
+
+export const MIN_BLENDED_NET_RR = 1.8;
 
 export interface RiskEvaluationInput {
   direction: SignalDirection;
@@ -46,6 +72,8 @@ export interface RiskEvaluationInput {
   currentOpenPositions: number;
   todayRealizedLossPct: number;
   requestedLeverage?: number;
+  nearestObstacleDistance?: number | null;
+  nowMs?: number;
   config: RiskConfig;
 }
 
@@ -66,6 +94,8 @@ export function evaluateTradeRisk(input: RiskEvaluationInput): RiskValidationRes
     currentOpenPositions,
     todayRealizedLossPct,
     requestedLeverage,
+    nearestObstacleDistance,
+    nowMs,
     config,
   } = input;
 
@@ -86,11 +116,21 @@ export function evaluateTradeRisk(input: RiskEvaluationInput): RiskValidationRes
     vetoReasons.push('Harga Entry, Stop Loss, atau Take Profit tidak valid.');
   }
 
-  if (direction === 'LONG' && (stopLoss >= entryPrice || takeProfit1 <= entryPrice)) {
-    vetoReasons.push('Geometri LONG tidak valid: SL harus di bawah Entry dan TP1 di atas Entry.');
+  if (direction === 'LONG') {
+    if (stopLoss >= entryPrice || takeProfit1 <= entryPrice) {
+      vetoReasons.push('Geometri LONG tidak valid: SL harus di bawah Entry dan TP1 di atas Entry.');
+    }
+    if (takeProfit1 >= takeProfit2 || takeProfit2 >= takeProfit3) {
+      vetoReasons.push('Hierarki target LONG tidak konsisten (wajib TP1 < TP2 < TP3).');
+    }
   }
-  if (direction === 'SHORT' && (stopLoss <= entryPrice || takeProfit1 >= entryPrice)) {
-    vetoReasons.push('Geometri SHORT tidak valid: SL harus di atas Entry dan TP1 di bawah Entry.');
+  if (direction === 'SHORT') {
+    if (stopLoss <= entryPrice || takeProfit1 >= entryPrice) {
+      vetoReasons.push('Geometri SHORT tidak valid: SL harus di atas Entry dan TP1 di bawah Entry.');
+    }
+    if (takeProfit1 <= takeProfit2 || takeProfit2 <= takeProfit3) {
+      vetoReasons.push('Hierarki target SHORT tidak konsisten (wajib TP1 > TP2 > TP3).');
+    }
   }
 
   if (currentOpenPositions >= config.maxConcurrentPositions) {
@@ -171,7 +211,7 @@ export function evaluateTradeRisk(input: RiskEvaluationInput): RiskValidationRes
   }
 
   // Funding Projection (prospective — explicitly labeled ESTIMATED if crossing settlement, or 0 if not)
-  const now = Date.now();
+  const now = nowMs ?? Date.now();
   const fundingSummary = calculateProspectiveFundingProjection({
     direction,
     positionValueUsd: positionNotionalUsd,
@@ -185,7 +225,7 @@ export function evaluateTradeRisk(input: RiskEvaluationInput): RiskValidationRes
     vetoReasons.push('Data funding rate wajib tersedia tetapi gagal diambil atau kedaluwarsa (FUNDING_UNAVAILABLE).');
   }
 
-  const slippagePerSidePct = Math.max(0.015, (Number.isFinite(spreadPct) ? spreadPct : 0.03) * 0.5);
+  const slippagePerSidePct = computeSlippagePerSidePct(spreadPct);
   const spreadCostEstUsd = positionNotionalUsd * (Math.max(0, spreadPct) / 100);
   const roundTripFeesEstUsd = positionNotionalUsd * ((config.takerFeePct * 2) / 100);
   const roundTripSlipEstUsd = positionNotionalUsd * ((slippagePerSidePct * 2) / 100);
@@ -254,6 +294,29 @@ export function evaluateTradeRisk(input: RiskEvaluationInput): RiskValidationRes
   const grossRiskReward = slDistance > 0 ? tp2Dist / slDistance : 0;
   const netRiskReward = pnlAtTp2.netRiskReward;
 
+  // Blended Net R:R: realistic partial take-profit (50% closed at TP1 + 50% closed at TP2)
+  const blendedNetPnlUsd = (pnlAtTp1.netPnlUsd + pnlAtTp2.netPnlUsd) / 2;
+  const blendedNetRiskReward =
+    maxLossUsd > 0 && blendedNetPnlUsd > 0 ? blendedNetPnlUsd / maxLossUsd : 0;
+
+  if (
+    nearestObstacleDistance !== undefined &&
+    nearestObstacleDistance !== null &&
+    Number.isFinite(nearestObstacleDistance) &&
+    slDistance > 0 &&
+    nearestObstacleDistance < slDistance * 1.4
+  ) {
+    vetoReasons.push(
+      `Ruang gerak ke Support/Resistance terdekat (${nearestObstacleDistance.toFixed(4)}) terlalu sempit (< 1.4x jarak Stop Loss).`
+    );
+  }
+
+  if (pnlAtTp1.netPnlUsd <= 0) {
+    vetoReasons.push(
+      `Biaya transaksi (fee, spread, slippage, funding) membuat Net PnL pada TP1 tidak positif ($${pnlAtTp1.netPnlUsd.toFixed(2)}).`
+    );
+  }
+
   if (pnlAtTp2.netPnlUsd <= 0) {
     vetoReasons.push(
       `Biaya transaksi (fee, spread, slippage, funding) membuat Net PnL pada TP2 negatif ($${pnlAtTp2.netPnlUsd.toFixed(2)}).`
@@ -261,6 +324,10 @@ export function evaluateTradeRisk(input: RiskEvaluationInput): RiskValidationRes
   } else if (netRiskReward < config.minRiskReward) {
     vetoReasons.push(
       `Net Risk/Reward setelah seluruh biaya (${netRiskReward.toFixed(2)}) di bawah minimum 1:${config.minRiskReward.toFixed(1)}.`
+    );
+  } else if (blendedNetRiskReward < MIN_BLENDED_NET_RR) {
+    vetoReasons.push(
+      `Blended Net Risk/Reward (50% TP1 + 50% TP2 = 1:${blendedNetRiskReward.toFixed(2)}) di bawah minimum 1:${MIN_BLENDED_NET_RR.toFixed(1)}.`
     );
   }
 
@@ -299,9 +366,11 @@ export function evaluateTradeRisk(input: RiskEvaluationInput): RiskValidationRes
     estimatedSlippageUsd: pnlAtTp2.totalSlippageUsd,
     estimatedFundingCostUsd: pnlAtTp2.fundingCostUsd,
     fundingSummary,
+    pnlAtTp1,
     pnlAtTp2,
     grossRiskReward: Number(grossRiskReward.toFixed(2)),
     netRiskReward: Number(netRiskReward.toFixed(2)),
+    blendedNetRiskReward: Number(blendedNetRiskReward.toFixed(2)),
     liquidationPrice,
     liquidationDistancePct: Number(liquidationDistancePct.toFixed(2)),
   };
