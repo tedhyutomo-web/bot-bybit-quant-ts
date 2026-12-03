@@ -321,10 +321,11 @@ async function main() {
         perf.halfSizeActive
       );
       execLogs.push(msg);
-      hasRealAction = true;
-      activeCount++;
+      if (msg.startsWith('🚀') || msg.startsWith('🧪')) {
+        hasRealAction = true;
+        activeCount++;
+      }
     }
-  }
 
   for (const r of rejectedOrBlocked) {
     const reason =
