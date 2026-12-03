@@ -117,9 +117,10 @@ function classifyTimeframeSnapshot(
     else if (indicators.ema20 < indicators.ema50) bearPoints += 1;
   }
 
+  // EMA200 sebagai konteks ringan (0.5) agar inersia tren lama tidak mengunci transisi sideways
   if (indicators.ema200 !== null) {
-    if (latestClose > indicators.ema200) bullPoints += 1;
-    else if (latestClose < indicators.ema200) bearPoints += 1;
+    if (latestClose > indicators.ema200) bullPoints += 0.5;
+    else if (latestClose < indicators.ema200) bearPoints += 0.5;
   }
 
   if (indicators.vwap !== null) {
@@ -128,8 +129,17 @@ function classifyTimeframeSnapshot(
   }
 
   let trend: 'BULLISH' | 'BEARISH' | 'NEUTRAL' = 'NEUTRAL';
-  if (bullPoints >= bearPoints + 2) trend = 'BULLISH';
-  else if (bearPoints >= bullPoints + 2) trend = 'BEARISH';
+  if (bullPoints >= bearPoints + 1.5) trend = 'BULLISH';
+  else if (bearPoints >= bullPoints + 1.5) trend = 'BEARISH';
+
+  // Sideways Regime Damping: ADX lemah + struktur ranging -> NEUTRAL
+  if (
+    indicators.adx14 !== null &&
+    indicators.adx14 < 17.5 &&
+    structure.structureBias === 'RANGING'
+  ) {
+    trend = 'NEUTRAL';
+  }
 
   let momScore = 0;
   if (indicators.rsi14 !== null) {
@@ -231,8 +241,16 @@ export function analyzeMultiTimeframe(
       tf15.structure.breakdownDetected ||
       tf15.momentum !== 'NEUTRAL');
 
-  // Detect Conflict vs Normal Pullback:
-  // If 4H & 1H strongly align in one direction while 15M opposes WITHOUT a valid CHoCH reversal -> CONFLICTING_SIGNAL
+  // Toleransi Konflik 4H/1H: izinkan transisi tren jika 4H sudah melemah (ADX < 20) atau ada bukti pembalikan (CHoCH / Sweep)
+  const reversalDir = primaryTrend1H !== 'NEUTRAL' ? primaryTrend1H : setupDirection15M;
+  const hasReversalProof15M =
+    (reversalDir !== 'NEUTRAL' && tf15.structure.lastCHoCH?.direction === reversalDir) ||
+    (reversalDir === 'BULLISH' && tf15.structure.liquiditySweep?.type === 'SELL_SIDE_SWEEP') ||
+    (reversalDir === 'BEARISH' && tf15.structure.liquiditySweep?.type === 'BUY_SIDE_SWEEP');
+
+  const is4HExhausted =
+    tf240.indicators.adx14 !== null && tf240.indicators.adx14 < 20;
+
   let hasConflict = false;
   let conflictDetail: string | null = null;
   if (
@@ -240,20 +258,19 @@ export function analyzeMultiTimeframe(
     primaryTrend1H !== 'NEUTRAL' &&
     macroTrend4H !== primaryTrend1H
   ) {
-    // Allow if 15M explicitly aligns with 1H CHoCH reversal, otherwise flag MTF conflict
-    if (!tf15.structure.lastCHoCH) {
+    if (!hasReversalProof15M && !is4HExhausted) {
       hasConflict = true;
-      conflictDetail = `Konflik timeframe besar: Bias 4H (${macroTrend4H}) bertentangan dengan Tren 1H (${primaryTrend1H}) tanpa struktur CHoCH terkonfirmasi.`;
+      conflictDetail = `Konflik timeframe besar: Bias 4H (${macroTrend4H}) bertentangan dengan Tren 1H (${primaryTrend1H}) tanpa CHoCH/Sweep terkonfirmasi.`;
     }
   } else if (
     macroTrend4H !== 'NEUTRAL' &&
     setupDirection15M !== 'NEUTRAL' &&
     macroTrend4H !== setupDirection15M &&
     primaryTrend1H === macroTrend4H &&
-    !tf15.structure.lastCHoCH
+    !hasReversalProof15M
   ) {
     hasConflict = true;
-    conflictDetail = `Setup 15M (${setupDirection15M}) berlawanan dengan Bias 4H & Tren 1H (${macroTrend4H}) dan bukan struktur pembalikan tervalidasi.`;
+    conflictDetail = `Setup 15M (${setupDirection15M}) berlawanan dengan Bias 4H & Tren 1H (${macroTrend4H}) dan belum ada bukti pembalikan tervalidasi.`;
   }
 
   // Detect 5M Entry Confirmation matching 15M setup
@@ -782,15 +799,88 @@ export function generateTradingSignal(input: GenerateSignalInput): TradingSignal
   }
 
   const slDist = Math.abs(entryPrice - stopLoss);
-  const takeProfit1 = tickRound(
-    algoDirection === 'LONG' ? entryPrice + slDist * 1.65 : entryPrice - slDist * 1.65
-  );
-  const takeProfit2 = tickRound(
-    algoDirection === 'LONG' ? entryPrice + slDist * 2.8 : entryPrice - slDist * 2.8
-  );
-  const takeProfit3 = tickRound(
-    algoDirection === 'LONG' ? entryPrice + slDist * 4.0 : entryPrice - slDist * 4.0
-  );
+  const safeTickSize =
+    Number.isFinite(instrument.tickSize) && instrument.tickSize > 0 ? instrument.tickSize : 0.01;
+
+  let tp1Target =
+    algoDirection === 'LONG' ? entryPrice + slDist * 1.95 : entryPrice - slDist * 1.95;
+  let tp2Target =
+    algoDirection === 'LONG' ? entryPrice + slDist * 3.25 : entryPrice - slDist * 3.25;
+  let tp3Target =
+    algoDirection === 'LONG' ? entryPrice + slDist * 4.5 : entryPrice - slDist * 4.5;
+
+  // Jarak minimal agar TP1 tetap Net PnL positif setelah fee, spread, dan funding
+  const fundingRateAbsPct = Math.abs(mtf.derivatives.fundingRate ?? ticker.fundingRate ?? 0) * 100;
+  const minPositiveNetMove =
+    entryPrice *
+    ((riskConfig.takerFeePct * 2 + Math.max(0.02, ticker.spreadPct) * 2 + fundingRateAbsPct + 0.05) /
+      100);
+
+  // S/R-Aware TP Optimization: front-run tembok S/R kuat 15M agar TP tidak tertahan sebelum memantul
+  const minStructuralObstacleDist = Math.max(effectiveAtr * 0.95, slDist * 0.72);
+  if (algoDirection === 'LONG') {
+    const obstacles = [...tf15.structure.resistanceLevels]
+      .filter((r) => Number.isFinite(r) && r > entryPrice + minStructuralObstacleDist)
+      .sort((a, b) => a - b);
+    const obs1 = obstacles[0];
+    if (obs1 !== undefined) {
+      if (obs1 <= tp1Target + effectiveAtr * 0.1) {
+        const frontRunTp1 = obs1 - effectiveAtr * 0.15;
+        if (frontRunTp1 > entryPrice + minPositiveNetMove) tp1Target = frontRunTp1;
+        tp2Target = Math.max(tp2Target, tp1Target + Math.max(effectiveAtr * 0.4, slDist * 0.6));
+        tp3Target = Math.max(tp3Target, tp2Target + Math.max(effectiveAtr * 0.6, slDist * 0.8));
+      } else if (obs1 <= tp2Target + effectiveAtr * 0.1) {
+        const frontRunTp2 = obs1 - effectiveAtr * 0.15;
+        const minGap = Math.max(safeTickSize * 2, effectiveAtr * 0.25, slDist * 0.35);
+        if (frontRunTp2 > entryPrice + minPositiveNetMove + minGap) {
+          tp2Target = frontRunTp2;
+          const adjTp2Dist = tp2Target - entryPrice;
+          tp1Target = Math.min(
+            tp2Target - minGap,
+            Math.max(entryPrice + minPositiveNetMove, Math.min(tp1Target, entryPrice + adjTp2Dist * 0.6))
+          );
+          tp3Target = Math.max(obs1 + effectiveAtr * 0.8, tp3Target);
+        }
+      }
+    }
+  } else {
+    const obstacles = [...tf15.structure.supportLevels]
+      .filter((s) => Number.isFinite(s) && s < entryPrice - minStructuralObstacleDist)
+      .sort((a, b) => b - a);
+    const obs1 = obstacles[0];
+    if (obs1 !== undefined) {
+      if (obs1 >= tp1Target - effectiveAtr * 0.1) {
+        const frontRunTp1 = obs1 + effectiveAtr * 0.15;
+        if (frontRunTp1 < entryPrice - minPositiveNetMove) tp1Target = frontRunTp1;
+        tp2Target = Math.min(tp2Target, tp1Target - Math.max(effectiveAtr * 0.4, slDist * 0.6));
+        tp3Target = Math.min(tp3Target, tp2Target - Math.max(effectiveAtr * 0.6, slDist * 0.8));
+      } else if (obs1 >= tp2Target - effectiveAtr * 0.1) {
+        const frontRunTp2 = obs1 + effectiveAtr * 0.15;
+        const minGap = Math.max(safeTickSize * 2, effectiveAtr * 0.25, slDist * 0.35);
+        if (frontRunTp2 < entryPrice - minPositiveNetMove - minGap) {
+          tp2Target = frontRunTp2;
+          const adjTp2Dist = entryPrice - tp2Target;
+          tp1Target = Math.max(
+            tp2Target + minGap,
+            Math.min(entryPrice - minPositiveNetMove, Math.max(tp1Target, entryPrice - adjTp2Dist * 0.6))
+          );
+          tp3Target = Math.min(obs1 - effectiveAtr * 0.8, tp3Target);
+        }
+      }
+    }
+  }
+
+  const takeProfit1 = tickRound(tp1Target);
+  let takeProfit2 = tickRound(tp2Target);
+  let takeProfit3 = tickRound(tp3Target);
+
+  if (algoDirection === 'LONG') {
+    if (takeProfit2 <= takeProfit1) takeProfit2 = tickRound(takeProfit1 + Math.max(safeTickSize * 2, slDist * 0.5));
+    if (takeProfit3 <= takeProfit2) takeProfit3 = tickRound(takeProfit2 + Math.max(safeTickSize * 2, slDist * 0.75));
+  } else {
+    if (takeProfit2 >= takeProfit1) takeProfit2 = tickRound(takeProfit1 - Math.max(safeTickSize * 2, slDist * 0.5));
+    if (takeProfit3 >= takeProfit2) takeProfit3 = tickRound(takeProfit2 - Math.max(safeTickSize * 2, slDist * 0.75));
+  }
    
   // Risk Management Veto Engine (Highest Authority)
   const riskValidation = evaluateTradeRisk({
