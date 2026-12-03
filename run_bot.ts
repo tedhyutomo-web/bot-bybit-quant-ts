@@ -326,6 +326,7 @@ async function main() {
         activeCount++;
       }
     }
+  }
 
   for (const r of rejectedOrBlocked) {
     const reason =
