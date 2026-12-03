@@ -1,6 +1,7 @@
 import { appendFileSync } from 'fs';
 import {
   cancelStaleOpenOrders,
+  getCoinCooldowns,
   getOpenOrders,
   getOpenPositions,
   getPerformanceStats,
@@ -19,12 +20,11 @@ import { DEFAULT_RISK_CONFIG } from './src/engines/riskEngine';
 import { bybitClient } from './src/server/bybitClient';
 import type { Candle, Timeframe, TradingSignal } from './src/shared/types';
 
-const TARGET_SYMBOLS = ['XRPUSDT', 'SUIUSDT', 'LINKUSDT', 'AVAXUSDT', 'NEARUSDT'];
+const SCREENER_TOP_N = 10; // Scan otomatis 10 koin paling aktif & likuid di Bybit
+const COIN_COOLDOWN_HOURS = 8; // Blokir sementara koin yang baru saja kena SL (8 jam)
 const TIMEFRAMES: Timeframe[] = ['240', '60', '15', '5', '1'];
 const INITIAL_CAPITAL_USDT = 11.7;
 const MIN_EXECUTION_SCORE = 80;
-const FAST_WATCH_ROUNDS = 3; // Maks 3x60 detik (selesai aman sebelum siklus 5 menit berikutnya)
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function sendToGoogleSheets(payload: Record<string, unknown>) {
   const webhook = process.env.GOOGLE_SHEETS_WEBHOOK_URL?.trim();
@@ -44,6 +44,8 @@ async function sendToGoogleSheets(payload: Record<string, unknown>) {
 
 function writeGitHubStepSummary(params: {
   modeData: string;
+  screenedSymbols: string[];
+  cooldowns: Map<string, number>;
   wallet: WalletBalance;
   perf: PerformanceStats;
   openPositions: BybitPosition[];
@@ -54,7 +56,17 @@ function writeGitHubStepSummary(params: {
   const summaryPath = process.env.GITHUB_STEP_SUMMARY?.trim();
   if (!summaryPath) return;
 
-  const { modeData, wallet, perf, openPositions, actionable, rejectedOrBlocked, execLogs } = params;
+  const {
+    modeData,
+    screenedSymbols,
+    cooldowns,
+    wallet,
+    perf,
+    openPositions,
+    actionable,
+    rejectedOrBlocked,
+    execLogs,
+  } = params;
   const waktuWib = new Date().toLocaleString('sv-SE', { timeZone: 'Asia/Jakarta' }) + ' WIB';
 
   const perCoinStr =
@@ -67,12 +79,19 @@ function writeGitHubStepSummary(params: {
           .join(' | ')
       : 'Belum ada transaksi tertutup';
 
+  const cooldownStr =
+    cooldowns.size > 0
+      ? Array.from(cooldowns.entries())
+          .map(([sym, hrs]) => `${sym} (${hrs.toFixed(1)}j)`)
+          .join(', ')
+      : 'Tidak ada';
+
   const posLines =
     openPositions.length > 0
       ? openPositions
           .map(
             (p) =>
-              `- **${p.symbol} (${p.side})**: Qty \`${p.size}\` | Entry \`${p.avgPrice}\` | Mark \`${p.markPrice}\` | PnL: \`$${p.unrealisedPnl.toFixed(2)}\` | SL \`${p.stopLoss}\` / TP \`${p.takeProfit}\``
+              `- **${p.symbol} (${p.side})**: Qty \`${p.size}\` | Entry \`${p.avgPrice}\` | Mark \`${p.markPrice}\` | PnL: \`$${p.unrealisedPnl.toFixed(2)}\` | SL \`${p.stopLoss}\` / TP1 \`${p.takeProfit}\``
           )
           .join('\n')
       : '- Tidak ada posisi aktif (Cash is King)';
@@ -96,6 +115,8 @@ function writeGitHubStepSummary(params: {
     `- **Saldo:** \`$${wallet.equityUsdt.toFixed(2)}\` (Tersedia: \`$${wallet.availableUsdt.toFixed(2)}\`) | **Surplus:** \`${perf.surplusUsdt >= 0 ? '+' : ''}$${perf.surplusUsdt.toFixed(2)} (${perf.surplusPct >= 0 ? '+' : ''}${perf.surplusPct.toFixed(2)}%)\``,
     `- **Performa (50 Trade):** \`${perf.wins}W / ${perf.losses}L\` | **Win Rate:** \`${perf.winRatePct.toFixed(1)}%\` | **Avg Win:** \`+$${perf.avgWinUsdt.toFixed(2)}\` | **Avg Loss:** \`$${perf.avgLossUsdt.toFixed(2)}\``,
     `- **Win Rate Per Koin:** ${perCoinStr}`,
+    `- **Dynamic Screener (Top ${screenedSymbols.length}):** \`${screenedSymbols.join(', ')}\``,
+    `- **Cooldown Koin (Pasca-SL):** ${cooldownStr}`,
     ``,
     `#### 📌 Posisi Aktif`,
     posLines,
@@ -154,13 +175,14 @@ async function main() {
     }
   }
 
-  // 2. Cek saldo, performa, posisi, order aktif, dan spesifikasi instrumen
+  // 2. Refresh seluruh instrumen Bybit (dengan paginasi), cek saldo, cooldown, posisi & order
   await bybitClient.refreshInstruments();
-  const [wallet, openPositions, rawOpenOrders, tickers] = await Promise.all([
+  const [wallet, openPositions, rawOpenOrders, tickers, coinCooldowns] = await Promise.all([
     getUsdtBalance(INITIAL_CAPITAL_USDT),
     getOpenPositions(),
     getOpenOrders(),
     bybitClient.getTickers(),
+    getCoinCooldowns(COIN_COOLDOWN_HOURS),
   ]);
   const perf = await getPerformanceStats(INITIAL_CAPITAL_USDT, wallet.equityUsdt);
 
@@ -173,6 +195,13 @@ async function main() {
       `Avg Win: +$${perf.avgWinUsdt.toFixed(2)} | Avg Loss: $${perf.avgLossUsdt.toFixed(2)}`
   );
 
+  if (coinCooldowns.size > 0) {
+    const cdList = Array.from(coinCooldowns.entries())
+      .map(([s, h]) => `${s} (${h.toFixed(1)}j)`)
+      .join(', ');
+    console.log(`⏳ Cooldown Pasca-SL aktif: ${cdList}`);
+  }
+
   const execLogs: string[] = [];
   let hasRealAction = false;
 
@@ -184,11 +213,10 @@ async function main() {
   }
   const openOrders = rawOpenOrders.filter((o) => !cancelledIds.has(o.orderId));
 
-  // 2C. Kelola posisi aktif (SL+ & Trailing Stop)
+  // 2C. Pantau posisi aktif (TP1 & SL dijaga langsung oleh server Bybit)
   if (openPositions.length > 0) {
-    const managed = await manageActivePositions(openPositions, (sym) => bybitClient.getInstrument(sym));
+    const managed = await manageActivePositions(openPositions);
     execLogs.push(...managed.logs);
-    if (managed.hasAction) hasRealAction = true;
   }
 
   const BOT_RISK_CONFIG = {
@@ -198,9 +226,15 @@ async function main() {
     maxConcurrentPositions: 2,
   };
 
-  // 3. Analisa MTF seluruh koin target
+  // 3. Dynamic Screener: pilih Top 10 koin paling aktif & likuid (kecualikan yang sedang cooldown)
+  const screenedSymbols = await bybitClient.getScreenedSymbols(
+    SCREENER_TOP_N,
+    new Set(coinCooldowns.keys())
+  );
+  console.log(`🔎 Dynamic Screener Top ${screenedSymbols.length}: ${screenedSymbols.join(', ')}`);
+
   const signals: TradingSignal[] = [];
-  for (const symbol of TARGET_SYMBOLS) {
+  for (const symbol of screenedSymbols) {
     const ticker = tickers.find((t) => t.symbol === symbol);
     if (!ticker) continue;
 
@@ -231,7 +265,7 @@ async function main() {
 
   const { actionable, rejectedOrBlocked } = rankSignals(signals);
 
-  // Urutkan ulang sinyal layak dengan Relative Strength (RS) vs BTC sebagai pemecah seri
+  // Urutkan sinyal layak dengan Relative Strength (RS) vs BTC sebagai pemecah seri
   const btcChg24h = tickers.find((t) => t.symbol === 'BTCUSDT')?.priceChange24hPct ?? 0;
   actionable.sort((a, b) => {
     if (b.confidenceScore !== a.confidenceScore) return b.confidenceScore - a.confidenceScore;
@@ -241,7 +275,7 @@ async function main() {
     const rsB = b.direction === 'LONG' ? chgB - btcChg24h : btcChg24h - chgB;
     return rsB - rsA;
   });
-  
+
   const modeData = signals[0]?.dataMode ?? 'UNKNOWN';
 
   console.log(`\n📊 Hasil Scan (${modeData} MODE) | Posisi Aktif: ${openPositions.length} | Order Antre: ${openOrders.length}`);
@@ -300,9 +334,11 @@ async function main() {
 
   for (const log of execLogs) console.log(log);
 
-  // 5. Tulis GitHub Step Summary (selalu aktif agar mudah dipantau dari HP)
+  // 5. Tulis GitHub Step Summary
   writeGitHubStepSummary({
     modeData,
+    screenedSymbols,
+    cooldowns: coinCooldowns,
     wallet,
     perf,
     openPositions,
@@ -311,7 +347,7 @@ async function main() {
     execLogs,
   });
 
-  // 6. Anti-Spam Google Sheets: hanya kirim saat ada aksi nyata (Order baru, Cancel, atau Trailing aktif)
+  // 6. Anti-Spam Google Sheets: hanya kirim saat ada aksi nyata
   if (hasRealAction) {
     await sendToGoogleSheets({
       tanggal: new Date().toLocaleString('sv-SE', { timeZone: 'Asia/Jakarta' }),
@@ -336,51 +372,6 @@ async function main() {
     });
   } else {
     console.log('ℹ️ [SHEETS SKIP] Tidak ada aksi eksekusi baru pada siklus ini (Anti-Spam).');
-  }
-  // 7. FAST WATCH 60 DETIK (Hanya aktif jika ada posisi terbuka yang belum Trailing Stop)
-  let watchPositions = await getOpenPositions();
-  const needsWatch = () => watchPositions.some((p) => p.trailingStop === 0);
-
-  if (needsWatch()) {
-    console.log(`\n🔥 [FAST WATCH 60s AKTIF] Mengawasi ${watchPositions.length} posisi terbuka (Maks ${FAST_WATCH_ROUNDS} menit)...`);
-
-    for (let round = 1; round <= FAST_WATCH_ROUNDS; round++) {
-      await sleep(60_000);
-      watchPositions = await getOpenPositions();
-
-      if (watchPositions.length === 0) {
-        console.log(`✅ [FAST WATCH #${round}] Semua posisi sudah tertutup (TP/SL). Berhenti.`);
-        break;
-      }
-
-      const managed = await manageActivePositions(watchPositions, (sym) => bybitClient.getInstrument(sym));
-      console.log(`⏱️ [FAST WATCH #${round}/${FAST_WATCH_ROUNDS}]`);
-      for (const log of managed.logs) console.log('  ', log);
-
-      // Jika Tingkat 1 / Tingkat 2 / Stale terpicu saat Fast Watch -> langsung lapor Google Sheets
-      if (managed.hasAction) {
-        const latestWallet = await getUsdtBalance(INITIAL_CAPITAL_USDT);
-        const latestPerf = await getPerformanceStats(INITIAL_CAPITAL_USDT, latestWallet.equityUsdt);
-        await sendToGoogleSheets({
-          tanggal: new Date().toLocaleString('sv-SE', { timeZone: 'Asia/Jakarta' }),
-          mode_data: modeData,
-          saldo_usdt: Number(latestWallet.equityUsdt.toFixed(2)),
-          surplus_usdt: Number(latestPerf.surplusUsdt.toFixed(2)),
-          win_rate_pct: Number(latestPerf.winRatePct.toFixed(1)),
-          menang_kalah: `${latestPerf.wins}W/${latestPerf.losses}L`,
-          aksi: managed.logs.filter((l) => !l.startsWith('📌')).join(' | '),
-          sinyal_layak: 0,
-          daftar_sinyal: [],
-        });
-      }
-
-      // Cek ulang: jika semua posisi sudah mengaktifkan Trailing Stop, hentikan Fast Watch
-      watchPositions = await getOpenPositions();
-      if (!needsWatch()) {
-        console.log(`🛡️ [FAST WATCH SELESAI] Trailing Stop server Bybit sudah aktif pada semua posisi.`);
-        break;
-      }
-    }
   }
 }
 
