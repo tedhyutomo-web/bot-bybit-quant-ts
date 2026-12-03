@@ -450,10 +450,15 @@ export class BybitMarketClient {
     topN = 10,
     excludedSymbols: Set<string> = new Set()
   ): Promise<string[]> {
+    const NON_CRYPTO_CONTRACTS = new Set([
+      'MSTRUSDT', 'TSLAUSDT', 'NVDAUSDT', 'AAPLUSDT', 'MSFTUSDT',
+      'AMZNUSDT', 'GOOGLUSDT', 'METAUSDT', 'COINUSDT', 'SPYUSDT', 'QQQUSDT',
+    ]);
+
     const tickers = await this.getTickers();
     const validUsdt = tickers.filter((t) => {
       if (!t.symbol.endsWith('USDT')) return false;
-      if (excludedSymbols.has(t.symbol)) return false;
+      if (excludedSymbols.has(t.symbol) || NON_CRYPTO_CONTRACTS.has(t.symbol)) return false;
       const spec = this.getInstrument(t.symbol);
       return spec.status === 'Trading' && t.turnover24h >= 15_000_000 && t.spreadPct <= 0.08;
     });
