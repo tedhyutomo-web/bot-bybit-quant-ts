@@ -729,7 +729,7 @@ export function generateTradingSignal(input: GenerateSignalInput): TradingSignal
     }
   }
 
-  // Entry, SL, TP1/TP2/TP3 derived strictly from validated ATR + 15M Structure S/R (never fabricated!)
+  // Entry, SL, TP1/TP2/TP3 berbasis Pullback ATR + Struktur 15M (Optimasi Harga & Fee Maker)
   const price = ticker.lastPrice;
   const atr = tf15.indicators.atr14!;
   const tickRound = (val: number) => {
@@ -738,31 +738,44 @@ export function generateTradingSignal(input: GenerateSignalInput): TradingSignal
   };
 
   const effectiveAtr = Math.max(atr, price * 0.0038);
-  const entryZoneHalf = effectiveAtr * 0.28;
-  const entryPrice = tickRound(price);
-  const entryZoneMin = tickRound(price - entryZoneHalf);
-  const entryZoneMax = tickRound(price + entryZoneHalf);
+  const pullbackDist = Math.min(Math.max(effectiveAtr * 0.3, price * 0.0015), price * 0.0045);
+
+  const rawPullbackEntry =
+    algoDirection === 'LONG'
+      ? Math.min(
+          price - pullbackDist,
+          ticker.bid1Price > 0 ? ticker.bid1Price - instrument.tickSize : price - pullbackDist
+        )
+      : Math.max(
+          price + pullbackDist,
+          ticker.ask1Price > 0 ? ticker.ask1Price + instrument.tickSize : price + pullbackDist
+        );
+
+  const entryPrice = tickRound(rawPullbackEntry);
+  const entryZoneHalf = effectiveAtr * 0.25;
+  const entryZoneMin = tickRound(entryPrice - entryZoneHalf);
+  const entryZoneMax = tickRound(entryPrice + entryZoneHalf);
 
   let stopLoss: number;
   if (algoDirection === 'LONG') {
     const structSupport = tf15.structure.supportLevels[0];
-    const atrStop = price - Math.max(effectiveAtr * 1.5, price * 0.0055);
+    const atrStop = entryPrice - Math.max(effectiveAtr * 1.5, entryPrice * 0.0055);
     stopLoss = tickRound(
       structSupport &&
-        structSupport < price &&
-        price - structSupport < effectiveAtr * 2.8 &&
-        price - structSupport >= price * 0.0055
+        structSupport < entryPrice &&
+        entryPrice - structSupport < effectiveAtr * 2.8 &&
+        entryPrice - structSupport >= entryPrice * 0.0055
         ? Math.min(atrStop, structSupport - effectiveAtr * 0.2)
         : atrStop
     );
   } else {
     const structResist = tf15.structure.resistanceLevels[0];
-    const atrStop = price + Math.max(effectiveAtr * 1.5, price * 0.0055);
+    const atrStop = entryPrice + Math.max(effectiveAtr * 1.5, entryPrice * 0.0055);
     stopLoss = tickRound(
       structResist &&
-        structResist > price &&
-        structResist - price < effectiveAtr * 2.8 &&
-        structResist - price >= price * 0.0055
+        structResist > entryPrice &&
+        structResist - entryPrice < effectiveAtr * 2.8 &&
+        structResist - entryPrice >= entryPrice * 0.0055
         ? Math.max(atrStop, structResist + effectiveAtr * 0.2)
         : atrStop
     );
@@ -778,7 +791,7 @@ export function generateTradingSignal(input: GenerateSignalInput): TradingSignal
   const takeProfit3 = tickRound(
     algoDirection === 'LONG' ? entryPrice + slDist * 4.0 : entryPrice - slDist * 4.0
   );
-
+   
   // Risk Management Veto Engine (Highest Authority)
   const riskValidation = evaluateTradeRisk({
     direction: algoDirection,
@@ -815,7 +828,7 @@ export function generateTradingSignal(input: GenerateSignalInput): TradingSignal
   } else if (!mtf.entry5MConfirmed) {
     status = 'WAITING_ENTRY';
     stopConditionReason = 'Setup 15M valid, namun konfirmasi entry pada timeframe 5M belum terbentuk.';
-  } else if (price >= entryZoneMin && price <= entryZoneMax) {
+  } else if (Math.abs(price - entryPrice) / price <= 0.006) {
     status = 'ENTRY_READY';
   } else {
     status = 'WAITING_ENTRY';
