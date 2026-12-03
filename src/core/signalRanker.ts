@@ -166,10 +166,10 @@ export function validateSignalMetrics(params: {
   };
 }
 
+export const MIN_PUBLISHING_SCORE = 75;
+
 /**
- * STAGE 2: Quantitative Scoring
- * Configurable weights: Technical 30%, Structure 25%, Volume 20%, MTF 15%, Derivatives 10%.
- * Zero AI scoring, zero placeholder scoring.
+ * STAGE 2: Quantitative Scoring (Strict 0 Baseline — Tanpa Skor Inflasi)
  */
 export function scoreQuantitativeComponents(params: {
   mtf: MultiTimeframeAnalysis;
@@ -180,96 +180,123 @@ export function scoreQuantitativeComponents(params: {
   const tf15 = mtf.timeframes['15'];
   const tf5 = mtf.timeframes['5'];
   const tf60 = mtf.timeframes['60'];
+  const desired = direction === 'LONG' ? 'BULLISH' : 'BEARISH';
 
-  // 1. Technical Analysis Score (0-100)
-  let techRaw = 35;
-  if (tf15.indicators.adx14 !== null && tf15.indicators.adx14 >= 20) techRaw += 18;
-  if (tf15.indicators.adx14 !== null && tf15.indicators.adx14 >= 28) techRaw += 8;
+  // 1. Technical Analysis Score (0-100, mulai dari 0)
+  let techRaw = 0;
+  const { ema9, ema20, ema50, adx14 } = tf15.indicators;
+  if (ema9 !== null && ema20 !== null && ema50 !== null) {
+    if (
+      (direction === 'LONG' && ema9 > ema20 && ema20 > ema50) ||
+      (direction === 'SHORT' && ema9 < ema20 && ema20 < ema50)
+    ) {
+      techRaw += 24;
+    } else if (
+      (direction === 'LONG' && tf15.latestClose > ema20 && ema9 > ema20) ||
+      (direction === 'SHORT' && tf15.latestClose < ema20 && ema9 < ema20)
+    ) {
+      techRaw += 18;
+    } else if (
+      (direction === 'LONG' && tf15.latestClose > ema20) ||
+      (direction === 'SHORT' && tf15.latestClose < ema20)
+    ) {
+      techRaw += 10;
+    }
+  }
+  if (adx14 !== null && adx14 >= 20) techRaw += 16;
+  if (adx14 !== null && adx14 >= 28) techRaw += 8;
   if (
     (direction === 'LONG' && tf15.momentum.includes('BULL')) ||
     (direction === 'SHORT' && tf15.momentum.includes('BEAR'))
   ) {
-    techRaw += tf15.momentum.includes('STRONG') ? 22 : 14;
+    techRaw += tf15.momentum.includes('STRONG') ? 22 : 15;
   }
   if (
     (direction === 'LONG' && tf60.momentum.includes('BULL')) ||
     (direction === 'SHORT' && tf60.momentum.includes('BEAR'))
   ) {
-    techRaw += 12;
+    techRaw += tf60.momentum.includes('STRONG') ? 18 : 14;
   }
   if (
     (direction === 'LONG' && tf5.momentum.includes('BULL')) ||
     (direction === 'SHORT' && tf5.momentum.includes('BEAR'))
   ) {
-    techRaw += 8;
+    techRaw += 12;
   }
   const technicalScore = Math.max(0, Math.min(100, Math.round(techRaw)));
 
-  // 2. Market Structure Score (0-100)
-  let structRaw = 35;
-  if (
-    (direction === 'LONG' && tf15.structure.structureBias === 'BULLISH') ||
-    (direction === 'SHORT' && tf15.structure.structureBias === 'BEARISH')
-  ) {
-    structRaw += 25;
+  // 2. Market Structure Score (0-100, mulai dari 0)
+  let structRaw = 0;
+  if (tf15.structure.structureBias === desired) structRaw += 34;
+  if (tf15.structure.trendDirection === desired) structRaw += 10;
+  if (tf15.structure.lastBOS?.direction === desired) {
+    structRaw += 22;
+  } else if (tf15.structure.lastCHoCH?.direction === desired) {
+    structRaw += 22;
   }
   if (
-    tf15.structure.lastBOS &&
-    ((direction === 'LONG' && tf15.structure.lastBOS.direction === 'BULLISH') ||
-      (direction === 'SHORT' && tf15.structure.lastBOS.direction === 'BEARISH'))
+    (direction === 'LONG' && tf15.structure.breakoutDetected) ||
+    (direction === 'SHORT' && tf15.structure.breakdownDetected)
   ) {
-    structRaw += 18;
+    structRaw += 14;
   }
   if (tf15.structure.retestDetected) structRaw += 10;
-  if (tf15.structure.orderBlocks.length > 0) structRaw += 7;
-  if (tf15.structure.fairValueGaps.length > 0) structRaw += 5;
+  if (tf15.structure.orderBlocks.some((ob) => ob.type === desired)) structRaw += 8;
+  if (tf15.structure.fairValueGaps.some((fvg) => fvg.type === desired)) structRaw += 6;
   const structureScore = Math.max(0, Math.min(100, Math.round(structRaw)));
 
-  // 3. Volume Confirmation Score (0-100)
+  // 3. Volume Confirmation Score (0-100, mulai dari 0)
   const relVol = mtf.derivatives.relativeVolume ?? 0;
-  let volRaw = 30 + Math.min(40, relVol * 20);
-  if (mtf.derivatives.volumeSpikeDetected) volRaw += 15;
-  if (
-    (direction === 'LONG' && mtf.orderBook.imbalanceScore > 8) ||
-    (direction === 'SHORT' && mtf.orderBook.imbalanceScore < -8)
-  ) {
-    volRaw += 15;
+  let volRaw = Math.min(54, Math.round(relVol * 32));
+  if (mtf.derivatives.volumeSpikeDetected) volRaw += 20;
+  else if (relVol >= 1.2) volRaw += 14;
+
+  const obScore = mtf.orderBook.imbalanceScore;
+  if ((direction === 'LONG' && obScore > 10) || (direction === 'SHORT' && obScore < -10)) {
+    volRaw += 26;
+  } else if ((direction === 'LONG' && obScore > 0) || (direction === 'SHORT' && obScore < 0)) {
+    volRaw += 12;
   }
   const volumeScore = Math.max(0, Math.min(100, Math.round(volRaw)));
 
-  // 4. Multi-Timeframe Alignment Score (0-100)
-  const desired = direction === 'LONG' ? 'BULLISH' : 'BEARISH';
-  let mtfRaw = 20;
-  if (mtf.macroTrend4H === desired) mtfRaw += 25;
-  if (mtf.primaryTrend1H === desired) mtfRaw += 25;
-  if (mtf.setupDirection15M === desired) mtfRaw += 15;
-  if (mtf.entryTrigger5M === desired) mtfRaw += 15;
+  // 4. Multi-Timeframe Alignment Score (0-100, mulai dari 0)
+  let mtfRaw = 0;
+  const hasLowerTfAlignment =
+    mtf.primaryTrend1H === desired || mtf.setupDirection15M === desired;
+  if (mtf.macroTrend4H === desired) {
+    mtfRaw += 28;
+  } else if (hasLowerTfAlignment && mtf.macroTrend4H === 'NEUTRAL') {
+    mtfRaw += 12;
+  }
+  if (mtf.primaryTrend1H === desired) mtfRaw += 28;
+  if (mtf.setupDirection15M === desired) mtfRaw += 24;
+  if (mtf.entryTrigger5M === desired) mtfRaw += 20;
   const mtfScore = Math.max(0, Math.min(100, Math.round(mtfRaw)));
 
-  // 5. Derivatives Metrics Score (0-100) — only score available verified components
+  // 5. Derivatives Metrics Score (0-100, mulai dari 0)
   let derivActive = 0;
   let derivAcc = 0;
-  // Open Interest change
+
   derivActive++;
-  derivAcc += Math.min(100, 45 + Math.abs(mtf.derivatives.openInterestChangePct24h) * 8);
-  // Funding crowding check
+  derivAcc += Math.min(100, Math.round(Math.abs(mtf.derivatives.openInterestChangePct24h) * 18));
+
   if (mtf.derivatives.fundingRate !== null && mtf.derivatives.fundingStatus === 'VALID') {
     derivActive++;
     const adverse =
       (direction === 'LONG' && mtf.derivatives.fundingRate > 0.0005) ||
       (direction === 'SHORT' && mtf.derivatives.fundingRate < -0.0005);
-    derivAcc += adverse ? 45 : 82;
+    derivAcc += adverse ? 25 : 80;
   }
-  // Orderbook imbalance
+
   derivActive++;
   const obAligned =
-    (direction === 'LONG' && mtf.orderBook.imbalanceScore >= 0) ||
-    (direction === 'SHORT' && mtf.orderBook.imbalanceScore <= 0);
-  derivAcc += obAligned ? Math.min(100, 60 + Math.abs(mtf.orderBook.imbalanceScore)) : 38;
+    (direction === 'LONG' && obScore >= 0) || (direction === 'SHORT' && obScore <= 0);
+  derivAcc += obAligned
+    ? Math.min(100, 40 + Math.round(Math.abs(obScore) * 2))
+    : Math.max(0, 30 - Math.round(Math.abs(obScore)));
 
   const derivativesScore = derivActive > 0 ? Math.round(derivAcc / derivActive) : 0;
 
-  // Normalize weights strictly over configured positive weights
   const weightSum =
     weights.technical +
     weights.structure +
@@ -299,22 +326,20 @@ export function scoreQuantitativeComponents(params: {
 
 /**
  * STAGE 4: Final Signal Eligibility & Grade Classification
- * Quality score reflects structural/quantitative alignment quality, NEVER win probability.
  */
 export function evaluateFinalEligibility(score: number): {
   grade: SignalGrade;
   eligibleForPublishing: boolean;
 } {
   if (score >= 90) return { grade: 'Excellent', eligibleForPublishing: true };
-  if (score >= 80) return { grade: 'Very Good', eligibleForPublishing: true };
-  if (score >= 70) return { grade: 'Good', eligibleForPublishing: true };
-  if (score >= 60) return { grade: 'Moderate', eligibleForPublishing: true };
+  if (score >= 82) return { grade: 'Very Good', eligibleForPublishing: true };
+  if (score >= MIN_PUBLISHING_SCORE) return { grade: 'Good', eligibleForPublishing: true };
+  if (score >= 60) return { grade: 'Moderate', eligibleForPublishing: false };
   return { grade: 'Reject', eligibleForPublishing: false };
 }
 
 /**
  * STAGE 3: Signal Ranking
- * Never mutates INSUFFICIENT_DATA or rejected signals into BUY/SELL.
  */
 export function rankSignals(signals: TradingSignal[]): {
   actionable: TradingSignal[];
@@ -331,7 +356,7 @@ export function rankSignals(signals: TradingSignal[]): {
         s.status !== 'CONFLICTING_SIGNAL' &&
         s.status !== 'FUNDING_UNAVAILABLE' &&
         s.status !== 'DATA_STALE' &&
-        s.confidenceScore >= 60
+        s.confidenceScore >= MIN_PUBLISHING_SCORE
     )
     .sort(
       (a, b) =>
