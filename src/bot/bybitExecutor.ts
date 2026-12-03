@@ -356,23 +356,38 @@ export async function placeLimitMakerEntry(
   halfSize = false
 ): Promise<string> {
   const side = signal.direction === 'LONG' ? 'Buy' : 'Sell';
-  const MAX_BOT_LEVERAGE = 2; // Kunci leverage rendah (2x)
-  const lev = Math.min(signal.recommendedLeverage, instrument.maxLeverage, MAX_BOT_LEVERAGE);
-  
-  // Alokasi bertingkat: Excellent (>=90) = 40%, Very Good (80-89) = 25% (potong 50% jika CB Half-Size)
+  const MAX_SAFE_LEVERAGE = 10; // Batas pengaman atas agar koin mahal (mis. BTC) tidak loncat ke 30x-100x
+
+  // 1. Hitung jatah margin sesuai porsi skor (40% Excellent, 25% Very Good, dibagi 2 jika CB Half-Size)
   const baseAllocPct = signal.confidenceScore >= 90 ? 0.4 : 0.25;
   const allocPct = halfSize ? baseAllocPct * 0.5 : baseAllocPct;
   const targetMarginUsdt = Math.min(equityUsdt * allocPct, availableUsdt * 0.9);
-  const targetNotionalUsdt = Math.max(MIN_ORDER_VALUE_USDT, targetMarginUsdt * lev);
 
+  // 2. Hitung nilai posisi minimal yang sah di Bybit (mana lebih besar: $6 atau minOrderQty * harga)
   const decimals = Math.max(0, Math.round(-Math.log10(instrument.qtyStep)));
-  let qtyNum = Math.floor(targetNotionalUsdt / signal.entryPrice / instrument.qtyStep) * instrument.qtyStep;
+  const minQtyByUsd =
+    Math.ceil(MIN_ORDER_VALUE_USDT / signal.entryPrice / instrument.qtyStep) * instrument.qtyStep;
+  const minRequiredQty = Math.max(instrument.minOrderQty, minQtyByUsd);
+  const minRequiredNotional = minRequiredQty * signal.entryPrice;
 
-  const minQtyFor6Usdt = Math.ceil(MIN_ORDER_VALUE_USDT / signal.entryPrice / instrument.qtyStep) * instrument.qtyStep;
-  qtyNum = Math.max(qtyNum, instrument.minOrderQty, minQtyFor6Usdt);
+  // 3. Ambil leverage terendah yang cukup untuk membuka posisi minimal menggunakan jatah margin tersebut
+  const rawMinLev = targetMarginUsdt > 0 ? Math.ceil(minRequiredNotional / targetMarginUsdt) : 1;
+  const lev = Math.max(1, Math.min(rawMinLev, instrument.maxLeverage, MAX_SAFE_LEVERAGE));
+
+  // 4. Hitung kuantitas final & pastikan saldo tersedia benar-benar mencukupi
+  const targetNotionalUsdt = Math.max(minRequiredNotional, targetMarginUsdt * lev);
+  let qtyNum =
+    Math.floor(targetNotionalUsdt / signal.entryPrice / instrument.qtyStep) * instrument.qtyStep;
+  qtyNum = Math.max(qtyNum, minRequiredQty);
+
+  const actualNotional = qtyNum * signal.entryPrice;
+  const requiredMargin = actualNotional / lev;
+  if (requiredMargin > availableUsdt * 0.95) {
+    return `⏭️ [SKIP MODAL KURANG] ${signal.pair} butuh margin ~$${requiredMargin.toFixed(2)} (Lev ${lev}x), tersedia $${availableUsdt.toFixed(2)}`;
+  }
 
   const qtyStr = qtyNum.toFixed(decimals);
-  const notionalEst = (qtyNum * signal.entryPrice).toFixed(2);
+  const notionalEst = actualNotional.toFixed(2);
   const entryStr = roundToStep(signal.entryPrice, instrument.tickSize);
   const slDist = Math.abs(signal.entryPrice - signal.stopLoss);
   const fastTp1Price =
