@@ -151,7 +151,7 @@ export async function getUsdtBalance(fallbackUsdt = 11.7): Promise<WalletBalance
   };
 }
 
-export async function getCoinCooldowns(cooldownHours = 8): Promise> {
+export async function getCoinCooldowns(cooldownHours = 8) {
   const cooldownMap = new Map<string, number>();
   if (!API_KEY || !API_SECRET) return cooldownMap;
 
