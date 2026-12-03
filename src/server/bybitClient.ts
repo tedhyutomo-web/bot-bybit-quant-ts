@@ -299,58 +299,68 @@ export class BybitMarketClient {
 
   public async refreshInstruments(): Promise<void> {
     type BybitInstrumentResp = {
+      nextPageCursor?: string;
       list?: Array<{
         symbol: string;
         baseCoin: string;
         quoteCoin: string;
         status: string;
-        fundingInterval?: number; // in minutes (e.g. 480 = 8h, 240 = 4h)
+        fundingInterval?: number;
         priceFilter?: { tickSize?: string };
         lotSizeFilter?: { qtyStep?: string; minOrderQty?: string };
         leverageFilter?: { maxLeverage?: string };
       }>;
     };
 
-    const res = await this.fetchWithRetry<BybitInstrumentResp>(
-      `${BYBIT_BASE}/v5/market/instruments-info?category=linear&limit=500`,
-      'instruments-info',
-      1
-    );
-    if (!res?.list || res.list.length === 0) return;
-
     const activeFromExchange = new Set<string>();
-    for (const item of res.list) {
-      if (item.quoteCoin !== 'USDT' && item.quoteCoin !== 'USDC') continue;
-      activeFromExchange.add(item.symbol);
-      const existing = this.instrumentMap.get(item.symbol);
-      if (!existing && !PRIORITY_SYMBOLS.includes(item.symbol)) continue;
+    let cursor = '';
 
-      const marketType: MarketType = item.quoteCoin === 'USDC' ? 'USDC_PERP' : 'USDT_PERP';
-      const fundingIntervalHours =
-        item.fundingInterval && Number.isFinite(Number(item.fundingInterval))
-          ? Math.max(1, Number(item.fundingInterval) / 60)
-          : existing?.fundingIntervalHours ?? 8;
+    do {
+      const qs = new URLSearchParams({ category: 'linear', limit: '500' });
+      if (cursor) qs.set('cursor', cursor);
 
-      this.instrumentMap.set(item.symbol, {
-        symbol: item.symbol,
-        baseCoin: item.baseCoin,
-        quoteCoin: item.quoteCoin,
-        category: 'linear',
-        marketType,
-        isPriority: PRIORITY_SYMBOLS.includes(item.symbol),
-        tickSize: Number(item.priceFilter?.tickSize || existing?.tickSize || 0.01),
-        qtyStep: Number(item.lotSizeFilter?.qtyStep || existing?.qtyStep || 0.01),
-        minOrderQty: Number(item.lotSizeFilter?.minOrderQty || existing?.minOrderQty || 0.01),
-        maxLeverage: Number(item.leverageFilter?.maxLeverage || existing?.maxLeverage || 50),
-        fundingIntervalHours,
-        status: item.status === 'Trading' ? 'Trading' : 'Unavailable',
-      });
-    }
+      const res = await this.fetchWithRetry<BybitInstrumentResp>(
+        `${BYBIT_BASE}/v5/market/instruments-info?${qs.toString()}`,
+        'instruments-info',
+        1
+      );
+      if (!res?.list || res.list.length === 0) break;
 
-    // Mark instruments NOT listed by Bybit as Unavailable in LIVE mode (honest XAUUSDT availability!)
-    for (const [sym, spec] of this.instrumentMap.entries()) {
-      if (!activeFromExchange.has(sym)) {
-        this.instrumentMap.set(sym, { ...spec, status: 'Unavailable' });
+      for (const item of res.list) {
+        if (item.quoteCoin !== 'USDT' && item.quoteCoin !== 'USDC') continue;
+        activeFromExchange.add(item.symbol);
+        const existing = this.instrumentMap.get(item.symbol);
+
+        const marketType: MarketType = item.quoteCoin === 'USDC' ? 'USDC_PERP' : 'USDT_PERP';
+        const fundingIntervalHours =
+          item.fundingInterval && Number.isFinite(Number(item.fundingInterval))
+            ? Math.max(1, Number(item.fundingInterval) / 60)
+            : existing?.fundingIntervalHours ?? 8;
+
+        this.instrumentMap.set(item.symbol, {
+          symbol: item.symbol,
+          baseCoin: item.baseCoin,
+          quoteCoin: item.quoteCoin,
+          category: 'linear',
+          marketType,
+          isPriority: PRIORITY_SYMBOLS.includes(item.symbol),
+          tickSize: Number(item.priceFilter?.tickSize || existing?.tickSize || 0.01),
+          qtyStep: Number(item.lotSizeFilter?.qtyStep || existing?.qtyStep || 0.01),
+          minOrderQty: Number(item.lotSizeFilter?.minOrderQty || existing?.minOrderQty || 0.01),
+          maxLeverage: Number(item.leverageFilter?.maxLeverage || existing?.maxLeverage || 50),
+          fundingIntervalHours,
+          status: item.status === 'Trading' ? 'Trading' : 'Unavailable',
+        });
+      }
+
+      cursor = res.nextPageCursor?.trim() || '';
+    } while (cursor);
+
+    if (activeFromExchange.size > 0) {
+      for (const [sym, spec] of this.instrumentMap.entries()) {
+        if (!activeFromExchange.has(sym)) {
+          this.instrumentMap.set(sym, { ...spec, status: 'Unavailable' });
+        }
       }
     }
   }
@@ -384,11 +394,10 @@ export class BybitMarketClient {
 
     if (res?.list && res.list.length > 0 && !this.forceDemoMode) {
       const now = Date.now();
-      const targetSymbols = new Set(CORE_INSTRUMENTS.map((i) => i.symbol));
       const matched: MarketTicker[] = [];
 
       for (const raw of res.list) {
-        if (!targetSymbols.has(raw.symbol)) continue;
+        if (!raw.symbol.endsWith('USDT') && !this.instrumentMap.has(raw.symbol)) continue;
         const spec = this.getInstrument(raw.symbol);
         const last = Number(raw.lastPrice);
         if (!Number.isFinite(last) || last <= 0) continue;
@@ -397,7 +406,6 @@ export class BybitMarketClient {
         const ask = Number(raw.ask1Price) || last;
         const spreadPct = last > 0 ? Math.max(0.001, ((ask - bid) / last) * 100) : 0.02;
 
-        // Strict parsing: NEVER default to hardcoded 0.0001
         const fundingRate = parseNullableFinite(raw.fundingRate);
         const nextFundingTime = parseNullableFinite(raw.nextFundingTime);
 
@@ -435,8 +443,42 @@ export class BybitMarketClient {
       }
     }
 
-    // Fallback eksplisit ke feed DEMO deterministik (bukan data live)
     return CORE_INSTRUMENTS.map((spec) => this.buildDemoTicker(spec));
+  }
+
+  public async getScreenedSymbols(
+    topN = 10,
+    excludedSymbols: Set<string> = new Set()
+  ): Promise<string[]> {
+    const tickers = await this.getTickers();
+    const validUsdt = tickers.filter((t) => {
+      if (!t.symbol.endsWith('USDT')) return false;
+      if (excludedSymbols.has(t.symbol)) return false;
+      const spec = this.getInstrument(t.symbol);
+      return spec.status === 'Trading' && t.turnover24h >= 15_000_000 && t.spreadPct <= 0.08;
+    });
+
+    // Prioritaskan koin yang sedang aktif bergerak (1.5% - 18% dalam 24j) + likuiditas tinggi
+    const activeMovers = validUsdt
+      .filter((t) => Math.abs(t.priceChange24hPct) >= 1.5 && Math.abs(t.priceChange24hPct) <= 18)
+      .sort((a, b) => {
+        const scoreA = Math.abs(a.priceChange24hPct) * Math.log10(Math.max(10, a.turnover24h));
+        const scoreB = Math.abs(b.priceChange24hPct) * Math.log10(Math.max(10, b.turnover24h));
+        return scoreB - scoreA;
+      });
+
+    const selected = activeMovers.slice(0, topN).map((t) => t.symbol);
+
+    // Jika pasar sedang sangat sepi (< topN), lengkapi dari koin dengan volume terbesar
+    if (selected.length < topN) {
+      const byTurnover = [...validUsdt].sort((a, b) => b.turnover24h - a.turnover24h);
+      for (const t of byTurnover) {
+        if (selected.length >= topN) break;
+        if (!selected.includes(t.symbol)) selected.push(t.symbol);
+      }
+    }
+
+    return selected;
   }
 
   public async getFundingRateData(
