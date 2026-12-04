@@ -1,7 +1,7 @@
-export function formatJakartaTime(timestampMs: number): string {
+export function formatMakassarTime(timestampMs: number): string {
   try {
     const formatter = new Intl.DateTimeFormat('en-GB', {
-      timeZone: 'Asia/Jakarta',
+      timeZone: 'Asia/Makassar',
       year: 'numeric',
       month: '2-digit',
       day: '2-digit',
@@ -10,14 +10,16 @@ export function formatJakartaTime(timestampMs: number): string {
       second: '2-digit',
       hour12: false,
     });
-    return `${formatter.format(new Date(timestampMs))} WIB`;
+    return `${formatter.format(new Date(timestampMs))} WITA`;
   } catch {
-    // Deterministic fallback for UTC+7 if Intl timezone data is constrained
-    const wib = new Date(timestampMs + 7 * 3600 * 1000);
-    const iso = wib.toISOString().replace('T', ' ').slice(0, 19);
-    return `${iso} WIB`;
+    // Deterministic fallback for UTC+8 if Intl timezone data is constrained
+    const wita = new Date(timestampMs + 8 * 3600 * 1000);
+    const iso = wita.toISOString().replace('T', ' ').slice(0, 19);
+    return `${iso} WITA`;
   }
 }
+
+export const formatJakartaTime = formatMakassarTime;
 
 export function formatIdr(amountIdr: number): string {
   return `Rp${Math.round(amountIdr).toLocaleString('id-ID')}`;
