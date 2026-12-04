@@ -455,12 +455,40 @@ export class BybitMarketClient {
     const NON_CRYPTO_CONTRACTS = new Set([
       'MSTRUSDT', 'TSLAUSDT', 'NVDAUSDT', 'AAPLUSDT', 'MSFTUSDT',
       'AMZNUSDT', 'GOOGLUSDT', 'METAUSDT', 'COINUSDT', 'SPYUSDT', 'QQQUSDT',
+      'SOXLUSDT', 'SOXSUSDT', 'SNDKUSDT', 'NBISUSDT', 'XAUUSDT', 'XAGUSDT',
     ]);
+
+    // Cross-check ke pasar Spot Bybit agar 100% hanya koin kripto asli yang lolos
+    const spotSymbols = new Set<string>();
+    if (!this.forceDemoMode) {
+      type BybitSpotResp = { list?: Array<{ symbol: string }> };
+      const spotRes = await this.fetchWithRetry<BybitSpotResp>(
+        `${BYBIT_BASE}/v5/market/tickers?category=spot`,
+        'spot-tickers-filter',
+        1
+      );
+      if (spotRes?.list) {
+        for (const item of spotRes.list) {
+          if (item.symbol?.endsWith('USDT')) {
+            spotSymbols.add(item.symbol);
+          }
+        }
+      }
+    }
 
     const tickers = await this.getTickers();
     const validUsdt = tickers.filter((t) => {
       if (!t.symbol.endsWith('USDT')) return false;
       if (excludedSymbols.has(t.symbol) || NON_CRYPTO_CONTRACTS.has(t.symbol)) return false;
+
+      // Jika data Spot tersedia, pastikan pair (termasuk versi 1000x seperti 1000PEPEUSDT) ada di Spot
+      if (spotSymbols.size > 0) {
+        const normalizedSym = t.symbol.replace(/^1000+/, '');
+        if (!spotSymbols.has(t.symbol) && !spotSymbols.has(normalizedSym)) {
+          return false;
+        }
+      }
+
       const spec = this.getInstrument(t.symbol);
       return spec.status === 'Trading' && t.turnover24h >= 15_000_000 && t.spreadPct <= 0.08;
     });
