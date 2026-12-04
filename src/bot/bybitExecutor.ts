@@ -417,7 +417,7 @@ export async function placeLimitMakerEntry(
   const notionalEst = actualNotional.toFixed(2);
   const entryStr = roundToStep(signal.entryPrice, instrument.tickSize);
   const slStr = roundToStep(signal.stopLoss, instrument.tickSize);
-  const tpStr = roundToStep(signal.takeProfit2, instrument.tickSize); // Target diubah ke TP2
+  const tpStr = roundToStep(signal.takeProfit1, instrument.tickSize); // Target diubah ke TP2
 
   if (!LIVE_EXECUTION_ENABLED) {
     return `🧪 [DRY-RUN] Limit GTC ${side} ${signal.pair} | Qty: ${qtyStr} (~$${notionalEst}) | Entry: ${entryStr} | SL: ${slStr} | TP3: ${tpStr} | Lev: ${lev}x`;
