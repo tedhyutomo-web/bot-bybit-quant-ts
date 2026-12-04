@@ -673,6 +673,7 @@ export class BybitMarketClient {
           spreadPct: Number(spreadPct.toFixed(4)),
           imbalanceRatio: Number(imbalanceRatio.toFixed(2)),
           imbalanceScore: Number(imbalanceScore.toFixed(1)),
+          domMbo: analyzeDomMbo(bids, asks, mid),
         };
         this.liveOrderBooks.set(symbol, snap);
         return snap;
