@@ -219,7 +219,7 @@ export async function getPerformanceStats(
   }
 
   const lastLossTime = consecutiveLosses > 0 ? Number(list[0]?.updatedTime || 0) : 0;
-  const coolingUntil = lastLossTime + 24 * 3600 * 1000;
+  const coolingUntil = lastLossTime + 6 * 3600 * 1000;
   const coolingOffActive = consecutiveLosses >= 3 && Date.now() < coolingUntil;
   const coolingOffHoursLeft = coolingOffActive ? (coolingUntil - Date.now()) / 3_600_000 : 0;
   const halfSizeActive = consecutiveLosses === 2;
