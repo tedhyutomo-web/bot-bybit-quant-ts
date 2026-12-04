@@ -220,11 +220,13 @@ async function main() {
   }
 
   const BOT_RISK_CONFIG = {
-    ...DEFAULT_RISK_CONFIG,
-    capitalIdr: Math.round(wallet.equityUsdt * 16_200),
-    idrPerUsd: 16_200,
-    maxConcurrentPositions: 2,
-  };
+  ...DEFAULT_RISK_CONFIG,
+  capitalIdr: 10_000_000, // Modal referensi untuk 10-Gate Filter
+  idrPerUsd: 16_200,
+  riskPerTradePct: 0.75,
+  maxConcurrentPositions: 2,
+  maxLeverage: 10,        // Selaras dengan Gate 8 (BALANCED)
+};
 
   // 3. Dynamic Screener: pilih Top 10 koin paling aktif & likuid (kecualikan yang sedang cooldown)
   const screenedSymbols = await bybitClient.getScreenedSymbols(
