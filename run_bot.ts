@@ -22,7 +22,7 @@ import type { Candle, Timeframe, TradingSignal } from './src/shared/types';
 
 const SCREENER_TOP_N = 10; // Scan otomatis 10 koin paling aktif & likuid di Bybit
 const COIN_COOLDOWN_HOURS = 8; // Blokir sementara koin yang baru saja kena SL (8 jam)
-const TIMEFRAMES: Timeframe[] = ['240', '60', '15', '5', '1'];
+const TIMEFRAMES: Timeframe[] = ['240', '60', '15', '5', '3', '1'];
 const INITIAL_CAPITAL_USDT = 11.7;
 const MIN_EXECUTION_SCORE = 80;
 
