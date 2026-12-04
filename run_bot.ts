@@ -266,18 +266,7 @@ async function main() {
   }
 
   const { actionable, rejectedOrBlocked } = rankSignals(signals);
-
-  // Urutkan sinyal layak dengan Relative Strength (RS) vs BTC sebagai pemecah seri
-  const btcChg24h = tickers.find((t) => t.symbol === 'BTCUSDT')?.priceChange24hPct ?? 0;
-  actionable.sort((a, b) => {
-    if (b.confidenceScore !== a.confidenceScore) return b.confidenceScore - a.confidenceScore;
-    const chgA = tickers.find((t) => t.symbol === a.pair)?.priceChange24hPct ?? 0;
-    const chgB = tickers.find((t) => t.symbol === b.pair)?.priceChange24hPct ?? 0;
-    const rsA = a.direction === 'LONG' ? chgA - btcChg24h : btcChg24h - chgA;
-    const rsB = b.direction === 'LONG' ? chgB - btcChg24h : btcChg24h - chgB;
-    return rsB - rsA;
-  });
-
+  
   const modeData = signals[0]?.dataMode ?? 'UNKNOWN';
 
   console.log(`\n📊 Hasil Scan (${modeData} MODE) | Posisi Aktif: ${openPositions.length} | Order Antre: ${openOrders.length}`);
