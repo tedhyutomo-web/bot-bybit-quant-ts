@@ -417,10 +417,10 @@ export async function placeLimitMakerEntry(
   const notionalEst = actualNotional.toFixed(2);
   const entryStr = roundToStep(signal.entryPrice, instrument.tickSize);
   const slStr = roundToStep(signal.stopLoss, instrument.tickSize);
-  const tp1Str = roundToStep(signal.takeProfit1, instrument.tickSize); // TP1 murni dari scalperV2Engine (1.65x SL)
+  const tpStr = roundToStep(signal.takeProfit2, instrument.tickSize); // Target diubah ke TP2
 
   if (!LIVE_EXECUTION_ENABLED) {
-    return `🧪 [DRY-RUN] Limit GTC ${side} ${signal.pair} | Qty: ${qtyStr} (~$${notionalEst}) | Entry: ${entryStr} | SL: ${slStr} | TP1: ${tp1Str} | Lev: ${lev}x`;
+    return `🧪 [DRY-RUN] Limit GTC ${side} ${signal.pair} | Qty: ${qtyStr} (~$${notionalEst}) | Entry: ${entryStr} | SL: ${slStr} | TP3: ${tpStr} | Lev: ${lev}x`;
   }
 
   await signedBybitRequest('POST', '/v5/account/set-margin-mode', {
@@ -443,12 +443,12 @@ export async function placeLimitMakerEntry(
     price: entryStr,
     timeInForce: 'PostOnly',
     stopLoss: slStr,
-    takeProfit: tp1Str,
+    takeProfit: tpStr,
     tpslMode: 'Full',
   });
 
   if (orderRes.ok) {
-    return `🚀 [LIVE ORDER #${orderRes.result?.orderId}] Limit PostOnly (Maker) ${side} ${signal.pair} @ ${entryStr} (Qty: ${qtyStr} / ~$${notionalEst}, Lev: ${lev}x, SL: ${slStr}, TP1: ${tp1Str})`;
+    return `🚀 [LIVE ORDER #${orderRes.result?.orderId}] Limit PostOnly (Maker) ${side} ${signal.pair} @ ${entryStr} (Qty: ${qtyStr} / ~$${notionalEst}, Lev: ${lev}x, SL: ${slStr}, TP3: ${tpStr})`;
   }
   return `⚠️ [ORDER GAGAL] ${signal.pair}: ${orderRes.retMsg} (code ${orderRes.retCode})`;
 }
