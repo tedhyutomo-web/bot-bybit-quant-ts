@@ -1,3 +1,4 @@
+import { analyzeDomMbo } from '../engines/domMbo';
 import WebSocket from 'ws';
 import {
   FundingRateCache,
@@ -89,6 +90,7 @@ const DEMO_PROFILES: Record<string, DemoProfile> = {
 
 const TF_MINUTES: Record<Timeframe, number> = {
   '1': 1,
+  '3': 3,
   '5': 5,
   '15': 15,
   '60': 60,
