@@ -6,7 +6,7 @@ const API_KEY = (process.env.BYBIT_API_KEY || '').trim();
 const API_SECRET = (process.env.BYBIT_API_SECRET || '').trim();
 const RECV_WINDOW = '10000';
 const MIN_ORDER_VALUE_USDT = 6.0; // Minimal $6 USDT agar lega di atas syarat $5 Bybit
-const MAX_SAFE_LEVERAGE = 15; // Pengaman atas agar koin mahal tidak lompat ke 50x-100x
+const MAX_SAFE_LEVERAGE = 10; // Pengaman atas agar koin mahal tidak lompat ke 50x-100x
 
 export const LIVE_EXECUTION_ENABLED =
   process.env.ENABLE_LIVE_EXECUTION === 'true' && Boolean(API_KEY && API_SECRET);
