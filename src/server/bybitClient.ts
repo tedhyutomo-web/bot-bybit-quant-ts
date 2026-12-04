@@ -647,7 +647,7 @@ export class BybitMarketClient {
 
     if (!this.forceDemoMode) {
       const res = await this.fetchWithRetry<BybitOrderBookResp>(
-        `${BYBIT_BASE}/v5/market/orderbook?category=linear&symbol=${encodeURIComponent(symbol)}&limit=25`,
+        `${BYBIT_BASE}/v5/market/orderbook?category=linear&symbol=${encodeURIComponent(symbol)}&limit=50`,
         `orderbook-${symbol}`,
         1
       );
@@ -1153,6 +1153,7 @@ export class BybitMarketClient {
       spreadPct: ticker.spreadPct,
       imbalanceRatio,
       imbalanceScore,
+      domMbo: analyzeDomMbo(bids, asks, mid),
     };
   }
 }
