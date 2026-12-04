@@ -2,6 +2,7 @@ import type { Candle, CandleIntegrityReport, Timeframe } from '../shared/types';
 
 export const TIMEFRAME_MS: Record<Timeframe, number> = {
   '1': 60_000,
+  '3': 3 * 60_000,
   '5': 5 * 60_000,
   '15': 15 * 60_000,
   '60': 60 * 60_000,
