@@ -213,6 +213,9 @@ export interface GenerateSignalInput {
   weights?: SignalWeights;
   copyTraderPosition?: CopyTraderPosition | null;
   currentOpenPositions: number;
+  lastEntryTimestampMs?: number | null; // Waktu entry posisi terakhir yang terbuka
+  entryCooldownMs?: number;             // Jeda minimal antar entry (default 60 menit)
+  maxConcurrentOrders?: number;         // Maksimal posisi aktif (default 2)
   todayRealizedLossPct: number;
   nowMs?: number;
   backtestMode?: boolean;
@@ -260,6 +263,48 @@ export function generateTradingSignal(input: GenerateSignalInput): TradingSignal
     nextReviewTime: now + 15 * 60 * 1000,
     nextReviewTimeWib: formatMakassarTime(now + 15 * 60 * 1000),
   };
+
+  const maxOrders = input.maxConcurrentOrders ?? 2;
+  const cooldownMs = input.entryCooldownMs ?? 45 * 60 * 1000; // Default jeda 45 menit
+
+  // GATE 0A: Batas Maksimal 2 Posisi Aktif
+  if (currentOpenPositions >= maxOrders) {
+    return buildStoppedSignal({
+      id: nextSignalId(ticker.symbol, now),
+      ticker,
+      mtf,
+      status: 'RISK_REJECTED',
+      reason: `Batas maksimal ${maxOrders} posisi aktif tercapai (${currentOpenPositions}/${maxOrders}).`,
+      timestamps: baseTimestamps,
+      weights,
+      riskConfig,
+      instrument,
+      validationDiagnostic: { valid: true, missingMetrics: [], invalidMetrics: [], validationReason: 'OK' },
+      historicalStats,
+    });
+  }
+
+  // GATE 0B: Jeda Antar-Order (Cegah 2 Koin Masuk di Cuaca Pasar yang Sama)
+  if (
+    currentOpenPositions > 0 &&
+    input.lastEntryTimestampMs &&
+    now - input.lastEntryTimestampMs < cooldownMs
+  ) {
+    const sisaMenit = Math.ceil((cooldownMs - (now - input.lastEntryTimestampMs)) / 60000);
+    return buildStoppedSignal({
+      id: nextSignalId(ticker.symbol, now),
+      ticker,
+      mtf,
+      status: 'RISK_REJECTED',
+      reason: `Jeda anti-korelasi aktif: tunggu ${sisaMenit} menit lagi sebelum membuka posisi kedua.`,
+      timestamps: baseTimestamps,
+      weights,
+      riskConfig,
+      instrument,
+      validationDiagnostic: { valid: true, missingMetrics: [], invalidMetrics: [], validationReason: 'OK' },
+      historicalStats,
+    });
+  }
 
   // STAGE 1: Strict Data Completeness Validation
   const validationDiagnostic = validateSignalMetrics({
