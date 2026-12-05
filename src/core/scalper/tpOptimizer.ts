@@ -91,7 +91,7 @@ export function computeSignalPricesAndTargets(params: {
 
   // S/R-Aware TP Optimization: front-run S/R kuat 15M pada TP1 maupun TP2 dengan menjaga net profit positif & hierarki TP1 < TP2 < TP3
   // Abaikan micro-swing noise (< max(0.95*ATR, 0.72*SL)) agar struktur kecil tidak memicu false veto
-  const minStructuralObstacleDist = Math.max(effectiveAtr * 0.55, slDist * 0.50);
+  const minStructuralObstacleDist = Math.max(effectiveAtr * 0.95, slDist * 0.72);
   if (direction === 'LONG') {
     const obstacles = [...structure15m.resistanceLevels]
       .filter((r) => Number.isFinite(r) && r > entryPrice + minStructuralObstacleDist)
