@@ -284,28 +284,6 @@ export function generateTradingSignal(input: GenerateSignalInput): TradingSignal
     });
   }
 
-  // GATE 0B: Jeda Antar-Order (Cegah 2 Koin Masuk di Cuaca Pasar yang Sama)
-  if (
-    currentOpenPositions > 0 &&
-    input.lastEntryTimestampMs &&
-    now - input.lastEntryTimestampMs < cooldownMs
-  ) {
-    const sisaMenit = Math.ceil((cooldownMs - (now - input.lastEntryTimestampMs)) / 60000);
-    return buildStoppedSignal({
-      id: nextSignalId(ticker.symbol, now),
-      ticker,
-      mtf,
-      status: 'RISK_REJECTED',
-      reason: `Jeda anti-korelasi aktif: tunggu ${sisaMenit} menit lagi sebelum membuka posisi kedua.`,
-      timestamps: baseTimestamps,
-      weights,
-      riskConfig,
-      instrument,
-      validationDiagnostic: { valid: true, missingMetrics: [], invalidMetrics: [], validationReason: 'OK' },
-      historicalStats,
-    });
-  }
-
   // STAGE 1: Strict Data Completeness Validation
   const validationDiagnostic = validateSignalMetrics({
     ticker,
