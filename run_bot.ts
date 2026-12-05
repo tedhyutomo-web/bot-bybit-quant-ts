@@ -299,7 +299,16 @@ async function main() {
   }
 
   const effectiveMinScore = perf.halfSizeActive ? 90 : MIN_EXECUTION_SCORE;
+  const effectiveMinScore = perf.halfSizeActive ? 90 : MIN_EXECUTION_SCORE;
   let activeCount = openPositions.length + openOrders.filter((o) => !o.reduceOnly).length;
+  let openedThisCycle = 0;
+  let firstEntryWasExcellent = false;
+
+  const isWithinStaggerCooldown =
+    lastEntryTimestampMs !== null && Date.now() - lastEntryTimestampMs < entryCooldownMs;
+  const sisaMenitCooldown = isWithinStaggerCooldown
+    ? Math.ceil((entryCooldownMs - (Date.now() - lastEntryTimestampMs!)) / 60000)
+    : 0;
 
   for (const s of actionable) {
     const isScoreQualified = s.confidenceScore >= effectiveMinScore;
@@ -321,6 +330,23 @@ async function main() {
       !alreadyInPair &&
       activeCount < BOT_RISK_CONFIG.maxConcurrentPositions
     ) {
+      const isExcellent = s.confidenceScore >= 90;
+
+      // Aturan Smart Stagger Lock: dilarang double order jika keduanya Very Good (< 90)
+      if (openedThisCycle > 0 && !firstEntryWasExcellent && !isExcellent) {
+        execLogs.push(
+          `🛡️ [SMART STAGGER] ${s.pair} (Skor ${s.confidenceScore}) ditahan: koin 1 & 2 sama-sama Very Good (< 90).`
+        );
+        break;
+      }
+
+      if (openedThisCycle === 0 && activeCount > 0 && isWithinStaggerCooldown && !isExcellent) {
+        execLogs.push(
+          `🛡️ [SMART STAGGER] ${s.pair} (Skor ${s.confidenceScore}) ditahan ${sisaMenitCooldown}m lagi (hanya Excellent ≥ 90 yang boleh bypass).`
+        );
+        continue;
+      }
+
       const msg = await placeLimitMakerEntry(
         s,
         bybitClient.getInstrument(s.pair),
@@ -332,8 +358,10 @@ async function main() {
       if (msg.startsWith('🚀') || msg.startsWith('🧪')) {
         hasRealAction = true;
         activeCount++;
-        execLogs.push(`🛡️ [STAGGER LOCK] 1 order dibuka pada siklus ini. Posisi berikutnya dijeda ${STAGGER_ENTRY_COOLDOWN_MIN} menit.`);
-        break; // Wajib berhenti agar tidak pernah buka 2 koin di waktu bersamaan
+        openedThisCycle++;
+        if (openedThisCycle === 1 && isExcellent) {
+          firstEntryWasExcellent = true;
+        }
       }
     }
   }
