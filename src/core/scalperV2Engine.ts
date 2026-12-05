@@ -246,8 +246,26 @@ export function generateTradingSignal(input: GenerateSignalInput): TradingSignal
   } = input;
 
   const now = nowMs ?? Date.now();
+  const tf15 = mtf.timeframes['15'];
+
+  const baseTimestamps = {
+    signalCreatedAt: now,
+    signalCreatedAtWib: formatMakassarTime(now),
+    marketDataTimestamp: ticker.timestamp,
+    marketDataTimestampWib: formatMakassarTime(ticker.timestamp),
+    lastValidationTimestamp: now,
+    lastValidationTimestampWib: formatMakassarTime(now),
+    entryValidUntil: now + 45 * 60 * 1000,
+    entryValidUntilWib: formatMakassarTime(now + 45 * 60 * 1000),
+    signalExpiration: now + 4 * 3600 * 1000,
+    signalExpirationWib: formatMakassarTime(now + 4 * 3600 * 1000),
+    estimatedHoldingDuration: 'Estimasi 2–8 jam (Intraday Swing / Mini-Swing; bukan jaminan waktu target)',
+    nextReviewTime: now + 15 * 60 * 1000,
+    nextReviewTimeWib: formatMakassarTime(now + 15 * 60 * 1000),
+  };
+
   const maxOrders = input.maxConcurrentOrders ?? 2;
-  const cooldownMs = input.entryCooldownMs ?? 60 * 60 * 1000; // Default jeda 60 menit (4 candle 15m)
+  const cooldownMs = input.entryCooldownMs ?? 45 * 60 * 1000; // Default jeda 45 menit
 
   // GATE 0A: Batas Maksimal 2 Posisi Aktif
   if (currentOpenPositions >= maxOrders) {
@@ -278,31 +296,15 @@ export function generateTradingSignal(input: GenerateSignalInput): TradingSignal
       ticker,
       mtf,
       status: 'RISK_REJECTED',
-      reason: `Jeda anti-korelasi aktif: tunggu ${sisaMenit} menit lagi sebelum membuka posisi kedua agar tidak terjebak di cuaca pasar yang sama.`,
+      reason: `Jeda anti-korelasi aktif: tunggu ${sisaMenit} menit lagi sebelum membuka posisi kedua.`,
       timestamps: baseTimestamps,
       weights,
       riskConfig,
       instrument,
       validationDiagnostic: { valid: true, missingMetrics: [], invalidMetrics: [], validationReason: 'OK' },
+      historicalStats,
     });
   }
-  const tf15 = mtf.timeframes['15'];
-
-  const baseTimestamps = {
-    signalCreatedAt: now,
-    signalCreatedAtWib: formatMakassarTime(now),
-    marketDataTimestamp: ticker.timestamp,
-    marketDataTimestampWib: formatMakassarTime(ticker.timestamp),
-    lastValidationTimestamp: now,
-    lastValidationTimestampWib: formatMakassarTime(now),
-    entryValidUntil: now + 45 * 60 * 1000,
-    entryValidUntilWib: formatMakassarTime(now + 45 * 60 * 1000),
-    signalExpiration: now + 4 * 3600 * 1000,
-    signalExpirationWib: formatMakassarTime(now + 4 * 3600 * 1000),
-    estimatedHoldingDuration: 'Estimasi 2–8 jam (Intraday Swing / Mini-Swing; bukan jaminan waktu target)',
-    nextReviewTime: now + 15 * 60 * 1000,
-    nextReviewTimeWib: formatMakassarTime(now + 15 * 60 * 1000),
-  };
 
   // STAGE 1: Strict Data Completeness Validation
   const validationDiagnostic = validateSignalMetrics({
@@ -433,31 +435,23 @@ export function generateTradingSignal(input: GenerateSignalInput): TradingSignal
     });
   }
 
-  // GATE ANTI-CHASE: Tolak jika RSI14 15M sudah terlalu jenuh (sisa tenaga)
-  const rsi15 = tf15.indicators.rsi14;
-  if (rsi15 !== null) {
-    if (algoDirection === 'SHORT' && rsi15 < 34) {
-      return buildStoppedSignal({
-        id: nextSignalId(ticker.symbol, now),
-        ticker,
-        mtf,
-        status: 'NO_TRADE',
-        reason: `Anti-Chase: RSI 15M (${rsi15.toFixed(1)}) sudah terlalu jenuh jual (< 34), rawan sisa tenaga.`,
-        timestamps: baseTimestamps,
-        weights,
-        riskConfig,
-        instrument,
-        validationDiagnostic,
-        historicalStats,
-      });
+  // GATE ANTI-CHASE (EMA14 EXTENSION): Tolak hanya jika harga melar > 1.3x ATR dari EMA14 15M
+  const candles15m = tf15.integrity.confirmedCandles;
+  const atr15 = tf15.indicators.atr14;
+  if (candles15m.length >= 14 && atr15 !== null && atr15 > 0) {
+    const k = 2 / (14 + 1);
+    let ema14 = candles15m[0].close;
+    for (let i = 1; i < candles15m.length; i++) {
+      ema14 = candles15m[i].close * k + ema14 * (1 - k);
     }
-    if (algoDirection === 'LONG' && rsi15 > 66) {
+    const extensionAtr = Math.abs(ticker.lastPrice - ema14) / atr15;
+    if (extensionAtr > 1.3) {
       return buildStoppedSignal({
         id: nextSignalId(ticker.symbol, now),
         ticker,
         mtf,
         status: 'NO_TRADE',
-        reason: `Anti-Chase: RSI 15M (${rsi15.toFixed(1)}) sudah terlalu jenuh beli (> 66), rawan sisa tenaga.`,
+        reason: `Anti-Chase (EMA14 Extension): Harga melar ${extensionAtr.toFixed(2)}x ATR dari EMA14 (> 1.30x), tunggu pullback.`,
         timestamps: baseTimestamps,
         weights,
         riskConfig,
@@ -561,6 +555,24 @@ export function generateTradingSignal(input: GenerateSignalInput): TradingSignal
     instrument,
     riskConfig,
   });
+
+  // VOLATILITY SHOCK FILTER: Tolak entry jika SL struktural melar > 2.5% (pasca-crash ekstrem)
+  const rawSlDistPct = entryPrice > 0 ? (Math.abs(entryPrice - stopLoss) / entryPrice) * 100 : 0;
+  if (rawSlDistPct > 2.5) {
+    return buildStoppedSignal({
+      id: nextSignalId(ticker.symbol, now),
+      ticker,
+      mtf,
+      status: 'RISK_REJECTED',
+      reason: `Volatility Shock Filter: Jarak SL struktural (${rawSlDistPct.toFixed(2)}%) melebihi batas aman 2.5%.`,
+      timestamps: baseTimestamps,
+      weights,
+      riskConfig,
+      instrument,
+      validationDiagnostic,
+      historicalStats,
+    });
+  }
 
   // Risk Management Veto Engine + 10-Gate Advanced Validation & Veto Engine (Highest Authority)
   const riskValidation = evaluateTradeRisk({
