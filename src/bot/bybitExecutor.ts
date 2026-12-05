@@ -22,6 +22,7 @@ export interface BybitPosition {
   takeProfit: number;
   trailingStop: number;
   createdTime: number;
+  updatedTime: number;
 }
 
 export interface BybitOpenOrder {
@@ -218,8 +219,6 @@ export async function getPerformanceStats(
     else break;
   }
 
-  const lastLossTime = consecutiveLosses > 0 ? Number(list[0]?.updatedTime || 0) : 0;
-  const coolingUntil = lastLossTime + 24 * 3600 * 1000;
   const coolingOffActive = false;
   const coolingOffHoursLeft = 0;
   const halfSizeActive = consecutiveLosses === 2;
@@ -298,7 +297,8 @@ export async function getOpenPositions(): Promise<BybitPosition[]> {
       stopLoss: Number(p.stopLoss || 0),
       takeProfit: Number(p.takeProfit || 0),
       trailingStop: Number(p.trailingStop || 0),
-      createdTime: Number(p.createdTime || p.updatedTime || Date.now()),
+      createdTime: Number(p.createdTime || 0),
+      updatedTime: Number(p.updatedTime || 0),
     }))
     .filter((p) => p.size > 0 && p.side !== 'None');
 }
@@ -319,7 +319,7 @@ export async function getOpenOrders(): Promise<BybitOpenOrder[]> {
     price: Number(o.price || 0),
     qty: Number(o.qty || 0),
     reduceOnly: Boolean(o.reduceOnly),
-    createdTime: Number(o.createdTime || Date.now()),
+    createdTime: Number(o.createdTime || 0),
   }));
 }
 
@@ -335,7 +335,7 @@ export async function cancelStaleOpenOrders(
 
   for (const o of openOrders) {
     if (o.reduceOnly) continue; // Jangan pernah batalkan order TP/SL
-    const ageMin = (now - o.createdTime) / 60_000;
+    const ageMin = o.createdTime > 0 ? (now - o.createdTime) / 60_000 : 0;
     const ticker = tickers.find((t) => t.symbol === o.symbol);
     const livePrice = ticker?.lastPrice || 0;
 
@@ -420,7 +420,7 @@ export async function placeLimitMakerEntry(
   const tpStr = roundToStep(signal.takeProfit1, instrument.tickSize);
 
   if (!LIVE_EXECUTION_ENABLED) {
-    return `🧪 [DRY-RUN] Limit GTC ${side} ${signal.pair} | Qty: ${qtyStr} (~$${notionalEst}) | Entry: ${entryStr} | SL: ${slStr} | TP3: ${tpStr} | Lev: ${lev}x`;
+    return `🧪 [DRY-RUN] Limit GTC ${side} ${signal.pair} | Qty: ${qtyStr} (~$${notionalEst}) | Entry: ${entryStr} | SL: ${slStr} | TP1: ${tpStr} | Lev: ${lev}x`;
   }
 
   await signedBybitRequest('POST', '/v5/account/set-margin-mode', {
@@ -448,7 +448,7 @@ export async function placeLimitMakerEntry(
   });
 
   if (orderRes.ok) {
-    return `🚀 [LIVE ORDER #${orderRes.result?.orderId}] Limit PostOnly (Maker) ${side} ${signal.pair} @ ${entryStr} (Qty: ${qtyStr} / ~$${notionalEst}, Lev: ${lev}x, SL: ${slStr}, TP3: ${tpStr})`;
+    return `🚀 [LIVE ORDER #${orderRes.result?.orderId}] Limit PostOnly (Maker) ${side} ${signal.pair} @ ${entryStr} (Qty: ${qtyStr} / ~$${notionalEst}, Lev: ${lev}x, SL: ${slStr}, TP1: ${tpStr})`;
   }
   return `⚠️ [ORDER GAGAL] ${signal.pair}: ${orderRes.retMsg} (code ${orderRes.retCode})`;
 }
