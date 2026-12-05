@@ -416,8 +416,24 @@ export async function placeLimitMakerEntry(
   const qtyStr = qtyNum.toFixed(decimals);
   const notionalEst = actualNotional.toFixed(2);
   const entryStr = roundToStep(signal.entryPrice, instrument.tickSize);
-  const slStr = roundToStep(signal.stopLoss, instrument.tickSize);
-  const tpStr = roundToStep(signal.takeProfit1, instrument.tickSize); // Target diubah ke TP2
+
+  // Buffer +15% pada jarak SL & TP1 secara proporsional (menjaga RRR tetap utuh)
+  const BUFFER_MULT = 1.15;
+  const slDist = Math.abs(signal.entryPrice - signal.stopLoss);
+  const tp1Dist = Math.abs(signal.takeProfit1 - signal.entryPrice);
+
+  const rawBufferedSl =
+    side === 'Buy'
+      ? signal.entryPrice - slDist * BUFFER_MULT
+      : signal.entryPrice + slDist * BUFFER_MULT;
+
+  const rawBufferedTp =
+    side === 'Buy'
+      ? Math.min(signal.entryPrice + tp1Dist * BUFFER_MULT, signal.takeProfit2)
+      : Math.max(signal.entryPrice - tp1Dist * BUFFER_MULT, signal.takeProfit2);
+
+  const slStr = roundToStep(rawBufferedSl, instrument.tickSize);
+  const tpStr = roundToStep(rawBufferedTp, instrument.tickSize);
 
   if (!LIVE_EXECUTION_ENABLED) {
     return `🧪 [DRY-RUN] Limit GTC ${side} ${signal.pair} | Qty: ${qtyStr} (~$${notionalEst}) | Entry: ${entryStr} | SL: ${slStr} | TP3: ${tpStr} | Lev: ${lev}x`;
