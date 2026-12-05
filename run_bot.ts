@@ -299,7 +299,6 @@ async function main() {
   }
 
   const effectiveMinScore = perf.halfSizeActive ? 90 : MIN_EXECUTION_SCORE;
-  const effectiveMinScore = perf.halfSizeActive ? 90 : MIN_EXECUTION_SCORE;
   let activeCount = openPositions.length + openOrders.filter((o) => !o.reduceOnly).length;
   let openedThisCycle = 0;
   let firstEntryWasExcellent = false;
