@@ -1,374 +1,199 @@
-import { appendFileSync } from 'fs';
-import {
-  cancelStaleOpenOrders,
-  getCoinCooldowns,
-  getOpenOrders,
-  getOpenPositions,
-  getPerformanceStats,
-  getUsdtBalance,
-  LIVE_EXECUTION_ENABLED,
-  manageActivePositions,
-  placeLimitMakerEntry,
-  type BybitPosition,
-  type PerformanceStats,
-  type WalletBalance,
-} from './src/bot/bybitExecutor';
-import { setupNonUsBybitProxy } from './src/bot/proxyFinder';
-import { analyzeMultiTimeframe, generateTradingSignal } from './src/core/scalperV2Engine';
-import { rankSignals } from './src/core/signalRanker';
-import { DEFAULT_RISK_CONFIG } from './src/engines/riskEngine';
-import { bybitClient } from './src/server/bybitClient';
-import type { Candle, Timeframe, TradingSignal } from './src/shared/types';
+import type {
+  InstrumentSpec,
+  MarketStructure,
+  MarketTicker,
+  RiskConfig,
+} from '../../shared/types';
+import { safeTickRound } from './constants';
 
-const SCREENER_TOP_N = 10; // Scan otomatis 10 koin paling aktif & likuid di Bybit
-const COIN_COOLDOWN_HOURS = 8; // Blokir sementara koin yang baru saja kena SL (8 jam)
-const TIMEFRAMES: Timeframe[] = ['240', '60', '15', '5', '3', '1'];
-const INITIAL_CAPITAL_USDT = 11.7;
-const MIN_EXECUTION_SCORE = 80;
-
-async function sendToGoogleSheets(payload: Record<string, unknown>) {
-  const webhook = process.env.GOOGLE_SHEETS_WEBHOOK_URL?.trim();
-  if (!webhook) return;
-  try {
-    const res = await fetch(webhook, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(10_000),
-    });
-    console.log('📤 Laporan Google Sheets:', await res.text());
-  } catch (err) {
-    console.error('⚠️ Gagal kirim ke Google Sheets:', err);
-  }
+export interface SignalTargetsResult {
+  entryPrice: number;
+  entryZoneMin: number;
+  entryZoneMax: number;
+  stopLoss: number;
+  takeProfit1: number;
+  takeProfit2: number;
+  takeProfit3: number;
+  nearestObstacleDistance: number | null;
 }
 
-function writeGitHubStepSummary(params: {
-  modeData: string;
-  screenedSymbols: string[];
-  cooldowns: Map<string, number>;
-  wallet: WalletBalance;
-  perf: PerformanceStats;
-  openPositions: BybitPosition[];
-  actionable: TradingSignal[];
-  rejectedOrBlocked: TradingSignal[];
-  execLogs: string[];
-}) {
-  const summaryPath = process.env.GITHUB_STEP_SUMMARY?.trim();
-  if (!summaryPath) return;
-
+export function computeSignalPricesAndTargets(params: {
+  direction: 'LONG' | 'SHORT';
+  ticker: MarketTicker;
+  atr: number;
+  structure15m: MarketStructure;
+  fundingRate: number | null;
+  instrument: InstrumentSpec;
+  riskConfig: RiskConfig;
+}): SignalTargetsResult {
   const {
-    modeData,
-    screenedSymbols,
-    cooldowns,
-    wallet,
-    perf,
-    openPositions,
-    actionable,
-    rejectedOrBlocked,
-    execLogs,
+    direction,
+    ticker,
+    atr,
+    structure15m,
+    fundingRate,
+    instrument,
+    riskConfig,
   } = params;
-  const waktuWib = new Date().toLocaleString('sv-SE', { timeZone: 'Asia/Jakarta' }) + ' WIB';
 
-  const perCoinStr =
-    perf.byCoin.length > 0
-      ? perf.byCoin
-          .map(
-            (c) =>
-              `${c.symbol}: ${c.wins}W/${c.losses}L (${c.winRatePct.toFixed(0)}%, ${c.netPnlUsdt >= 0 ? '+' : ''}$${c.netPnlUsdt.toFixed(2)})`
-          )
-          .join(' | ')
-      : 'Belum ada transaksi tertutup';
+  const price = ticker.lastPrice;
+  const safeTickSize =
+    Number.isFinite(instrument.tickSize) && instrument.tickSize > 0 ? instrument.tickSize : 0.01;
+  const tickRound = (val: number) => safeTickRound(val, safeTickSize);
 
-  const cooldownStr =
-    cooldowns.size > 0
-      ? Array.from(cooldowns.entries())
-          .map(([sym, hrs]) => `${sym} (${hrs.toFixed(1)}j)`)
-          .join(', ')
-      : 'Tidak ada';
+  const effectiveAtr = Math.max(atr, price * 0.0038);
+  const entryZoneHalf = effectiveAtr * 0.28;
+  const entryPrice = tickRound(price);
+  const entryZoneMin = tickRound(price - entryZoneHalf);
+  const entryZoneMax = tickRound(price + entryZoneHalf);
 
-  const posLines =
-    openPositions.length > 0
-      ? openPositions
-          .map(
-            (p) =>
-              `- **${p.symbol} (${p.side})**: Qty \`${p.size}\` | Entry \`${p.avgPrice}\` | Mark \`${p.markPrice}\` | PnL: \`$${p.unrealisedPnl.toFixed(2)}\` | SL \`${p.stopLoss}\` / TP1 \`${p.takeProfit}\``
-          )
-          .join('\n')
-      : '- Tidak ada posisi aktif (Cash is King)';
-
-  const radarLines = [
-    ...actionable.map(
-      (s) =>
-        `| ${s.pair} | ${s.direction} | ${s.confidenceScore}/100 (${s.signalQualityGrade}) | ${s.status} | ${s.confidenceScore >= MIN_EXECUTION_SCORE ? '✅ LOLOS' : `⏭️ Skor < ${MIN_EXECUTION_SCORE}`} |`
-    ),
-    ...rejectedOrBlocked.map((r) => {
-      const reason = r.stopConditionReason || r.riskValidation.vetoReasons[0] || 'Belum memenuhi syarat';
-      return `| ${r.pair} | ${r.direction} | ${r.confidenceScore}/100 | ${r.status} | ❌ ${reason} |`;
-    }),
-  ].join('\n');
-
-  const aksiLines = execLogs.length > 0 ? execLogs.map((l) => `- ${l}`).join('\n') : '- Tidak ada aksi eksekusi baru';
-
-  const md = [
-    `### 🤖 Ringkasan Patroli Bybit Quant Bot (${waktuWib})`,
-    `- **Mode:** \`${LIVE_EXECUTION_ENABLED ? 'LIVE REAL MONEY' : 'DRY-RUN'}\` (${modeData})`,
-    `- **Saldo:** \`$${wallet.equityUsdt.toFixed(2)}\` (Tersedia: \`$${wallet.availableUsdt.toFixed(2)}\`) | **Surplus:** \`${perf.surplusUsdt >= 0 ? '+' : ''}$${perf.surplusUsdt.toFixed(2)} (${perf.surplusPct >= 0 ? '+' : ''}${perf.surplusPct.toFixed(2)}%)\``,
-    `- **Performa (50 Trade):** \`${perf.wins}W / ${perf.losses}L\` | **Win Rate:** \`${perf.winRatePct.toFixed(1)}%\` | **Avg Win:** \`+$${perf.avgWinUsdt.toFixed(2)}\` | **Avg Loss:** \`$${perf.avgLossUsdt.toFixed(2)}\``,
-    `- **Win Rate Per Koin:** ${perCoinStr}`,
-    `- **Dynamic Screener (Top ${screenedSymbols.length}):** \`${screenedSymbols.join(', ')}\``,
-    `- **Cooldown Koin (Pasca-SL):** ${cooldownStr}`,
-    ``,
-    `#### 📌 Posisi Aktif`,
-    posLines,
-    ``,
-    `#### 📡 Radar Diagnosa Koin`,
-    `| Pair | Arah | Skor | Status | Diagnosa |`,
-    `| :--- | :---: | :---: | :---: | :--- |`,
-    radarLines,
-    ``,
-    `#### ⚡ Log Aksi`,
-    aksiLines,
-    `\n`,
-  ].join('\n');
-
-  try {
-    appendFileSync(summaryPath, md, 'utf-8');
-  } catch (err) {
-    console.error('⚠️ Gagal tulis GitHub Step Summary:', err);
+  let stopLoss: number;
+  if (direction === 'LONG') {
+    const structSupport = structure15m.supportLevels[0];
+    const atrStop = price - Math.max(effectiveAtr * 1.5, price * 0.0055);
+    stopLoss = tickRound(
+      structSupport &&
+        structSupport < price &&
+        price - structSupport < effectiveAtr * 2.8 &&
+        price - structSupport >= price * 0.0055
+        ? Math.min(atrStop, structSupport - effectiveAtr * 0.2)
+        : atrStop
+    );
+  } else {
+    const structResist = structure15m.resistanceLevels[0];
+    const atrStop = price + Math.max(effectiveAtr * 1.5, price * 0.0055);
+    stopLoss = tickRound(
+      structResist &&
+        structResist > price &&
+        structResist - price < effectiveAtr * 2.8 &&
+        structResist - price >= price * 0.0055
+        ? Math.max(atrStop, structResist + effectiveAtr * 0.2)
+        : atrStop
+    );
   }
-}
 
-async function main() {
-  console.log(
-    `🚀 Memulai Patroli Bybit Quant Bot | Eksekusi: ${LIVE_EXECUTION_ENABLED ? 'LIVE REAL MONEY' : 'DRY-RUN (AMAN)'}`
-  );
+  const slDist = Math.abs(entryPrice - stopLoss);
+  const nomTp1Dist = slDist * 1.95;
+  const nomTp2Dist = slDist * 3.25;
+  const nomTp3Dist = slDist * 4.5;
 
-  // 1. Atur jalur koneksi (Prioritas: Relay Vercel Singapura)
-  const bybitBase = process.env.BYBIT_API_BASE?.trim();
-  const relaySecret = process.env.RELAY_SECRET?.trim();
+  let tp1Target = direction === 'LONG' ? entryPrice + nomTp1Dist : entryPrice - nomTp1Dist;
+  let tp2Target = direction === 'LONG' ? entryPrice + nomTp2Dist : entryPrice - nomTp2Dist;
+  let tp3Target = direction === 'LONG' ? entryPrice + nomTp3Dist : entryPrice - nomTp3Dist;
+  let nearestObstacleDistance: number | null = null;
 
-  if (bybitBase) {
-    console.log('✅ Jalur Relay Vercel Singapura aktif.');
-    if (relaySecret) {
-      const originalFetch = globalThis.fetch;
-      globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
-        const urlStr = typeof input === 'string' ? input : input.toString();
-        if (urlStr.startsWith(bybitBase)) {
-          const headers = new Headers(init?.headers);
-          headers.set('x-relay-secret', relaySecret);
-          return originalFetch(input, { ...init, headers });
+  // Jarak minimal pergerakan harga agar TP1 tetap menghasilkan Net PnL positif setelah biaya
+  const fundingRateAbsPct = Math.abs(fundingRate ?? ticker.fundingRate ?? 0) * 100;
+  const minPositiveNetMove =
+    entryPrice *
+    ((riskConfig.takerFeePct * 2 + Math.max(0.02, ticker.spreadPct) * 2 + fundingRateAbsPct + 0.05) /
+      100);
+
+  // S/R-Aware TP Optimization: front-run S/R kuat 15M pada TP1 maupun TP2 dengan menjaga net profit positif & hierarki TP1 < TP2 < TP3
+  // Abaikan micro-swing noise (< max(0.95*ATR, 0.72*SL)) agar struktur kecil tidak memicu false veto
+  const minStructuralObstacleDist = Math.max(effectiveAtr * 0.55, slDist * 0.50);
+  if (direction === 'LONG') {
+    const obstacles = [...structure15m.resistanceLevels]
+      .filter((r) => Number.isFinite(r) && r > entryPrice + minStructuralObstacleDist)
+      .sort((a, b) => a - b);
+    const obs1 = obstacles[0];
+    if (obs1 !== undefined) {
+      nearestObstacleDistance = obs1 - entryPrice;
+      if (obs1 <= tp1Target + effectiveAtr * 0.1) {
+        const frontRunTp1 = obs1 - effectiveAtr * 0.15;
+        if (frontRunTp1 > entryPrice + minPositiveNetMove) {
+          tp1Target = frontRunTp1;
         }
-        return originalFetch(input, init);
-      }) as typeof fetch;
+        const obs2 = obstacles.find((r) => r > obs1 + effectiveAtr * 0.35);
+        if (obs2 !== undefined && obs2 <= tp2Target + effectiveAtr * 0.1) {
+          const frontRunTp2 = obs2 - effectiveAtr * 0.15;
+          if (frontRunTp2 > tp1Target + effectiveAtr * 0.25) {
+            tp2Target = frontRunTp2;
+            tp3Target = Math.max(obs2 + effectiveAtr * 0.8, tp3Target);
+          }
+        }
+        tp2Target = Math.max(tp2Target, tp1Target + Math.max(effectiveAtr * 0.4, slDist * 0.6));
+        tp3Target = Math.max(tp3Target, tp2Target + Math.max(effectiveAtr * 0.6, slDist * 0.8));
+      } else if (obs1 <= tp2Target + effectiveAtr * 0.1) {
+        const frontRunTp2 = obs1 - effectiveAtr * 0.15;
+        const minGapTp1ToTp2 = Math.max(safeTickSize * 2, effectiveAtr * 0.25, slDist * 0.35);
+        if (frontRunTp2 > entryPrice + minPositiveNetMove + minGapTp1ToTp2) {
+          tp2Target = frontRunTp2;
+          const adjTp2Dist = tp2Target - entryPrice;
+          tp1Target = Math.min(
+            tp2Target - minGapTp1ToTp2,
+            Math.max(entryPrice + minPositiveNetMove, Math.min(tp1Target, entryPrice + adjTp2Dist * 0.6))
+          );
+          tp3Target = Math.max(obs1 + effectiveAtr * 0.8, tp3Target);
+        }
+      }
     }
   } else {
-    const activeProxy = await setupNonUsBybitProxy();
-    if (activeProxy) {
-      const originalFetch = globalThis.fetch;
-      globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
-        const urlStr = typeof input === 'string' ? input : input.toString();
-        if (urlStr.includes('bybit.com')) {
-          return originalFetch(input, { ...init, proxy: activeProxy } as RequestInit);
+    const obstacles = [...structure15m.supportLevels]
+      .filter((s) => Number.isFinite(s) && s < entryPrice - minStructuralObstacleDist)
+      .sort((a, b) => b - a);
+    const obs1 = obstacles[0];
+    if (obs1 !== undefined) {
+      nearestObstacleDistance = entryPrice - obs1;
+      if (obs1 >= tp1Target - effectiveAtr * 0.1) {
+        const frontRunTp1 = obs1 + effectiveAtr * 0.15;
+        if (frontRunTp1 < entryPrice - minPositiveNetMove) {
+          tp1Target = frontRunTp1;
         }
-        return originalFetch(input, init);
-      }) as typeof fetch;
-    }
-  }
-
-  // 2. Refresh seluruh instrumen Bybit (dengan paginasi), cek saldo, cooldown, posisi & order
-  await bybitClient.refreshInstruments();
-  const [wallet, openPositions, rawOpenOrders, tickers, coinCooldowns] = await Promise.all([
-    getUsdtBalance(INITIAL_CAPITAL_USDT),
-    getOpenPositions(),
-    getOpenOrders(),
-    bybitClient.getTickers(),
-    getCoinCooldowns(COIN_COOLDOWN_HOURS),
-  ]);
-  const perf = await getPerformanceStats(INITIAL_CAPITAL_USDT, wallet.equityUsdt);
-
-  console.log(
-    `💰 Saldo Bybit: $${wallet.equityUsdt.toFixed(2)} (Tersedia: $${wallet.availableUsdt.toFixed(2)}) | ` +
-      `Surplus: ${perf.surplusUsdt >= 0 ? '+' : ''}$${perf.surplusUsdt.toFixed(2)} (${perf.surplusPct >= 0 ? '+' : ''}${perf.surplusPct.toFixed(2)}%)`
-  );
-  console.log(
-    `🏆 Performa (50 Trade): ${perf.wins}W/${perf.losses}L | Win Rate: ${perf.winRatePct.toFixed(1)}% | ` +
-      `Avg Win: +$${perf.avgWinUsdt.toFixed(2)} | Avg Loss: $${perf.avgLossUsdt.toFixed(2)}`
-  );
-
-  if (coinCooldowns.size > 0) {
-    const cdList = Array.from(coinCooldowns.entries())
-      .map(([s, h]) => `${s} (${h.toFixed(1)}j)`)
-      .join(', ');
-    console.log(`⏳ Cooldown Pasca-SL aktif: ${cdList}`);
-  }
-
-  const execLogs: string[] = [];
-  let hasRealAction = false;
-
-  // 2B. Bersihkan order antre PostOnly yang timeout (>= 30m) atau drift (>= 0.85%)
-  const { logs: cancelLogs, cancelledIds } = await cancelStaleOpenOrders(rawOpenOrders, tickers, 30, 0.0085);
-  if (cancelLogs.length > 0) {
-    execLogs.push(...cancelLogs);
-    if (cancelledIds.size > 0) hasRealAction = true;
-  }
-  const openOrders = rawOpenOrders.filter((o) => !cancelledIds.has(o.orderId));
-
-  // 2C. Pantau posisi aktif (TP1 & SL dijaga langsung oleh server Bybit)
-  if (openPositions.length > 0) {
-    const managed = await manageActivePositions(openPositions);
-    execLogs.push(...managed.logs);
-  }
-
-  const BOT_RISK_CONFIG = {
-  ...DEFAULT_RISK_CONFIG,
-  capitalIdr: 10_000_000, // Modal referensi untuk 10-Gate Filter
-  idrPerUsd: 16_200,
-  riskPerTradePct: 0.75,
-  maxConcurrentPositions: 2,
-  maxLeverage: 10,        // Selaras dengan Gate 8 (BALANCED)
-};
-
-  // 3. Dynamic Screener: pilih Top 10 koin paling aktif & likuid (kecualikan yang sedang cooldown)
-  const screenedSymbols = await bybitClient.getScreenedSymbols(
-    SCREENER_TOP_N,
-    new Set(coinCooldowns.keys())
-  );
-  console.log(`🔎 Dynamic Screener Top ${screenedSymbols.length}: ${screenedSymbols.join(', ')}`);
-
-  const signals: TradingSignal[] = [];
-  for (const symbol of screenedSymbols) {
-    const ticker = tickers.find((t) => t.symbol === symbol);
-    if (!ticker) continue;
-
-    const candlesByTf = {} as Record<Timeframe, Candle[]>;
-    let dataMode = ticker.dataMode;
-
-    for (const tf of TIMEFRAMES) {
-      const res = await bybitClient.getCandles(symbol, tf, 160);
-      candlesByTf[tf] = res.candles;
-      if (res.dataMode === 'DEMO') dataMode = 'DEMO';
-    }
-
-    const orderBook = await bybitClient.getOrderBook(symbol);
-    const derivatives = await bybitClient.getDerivativesMetrics(symbol, ticker, candlesByTf['15']);
-    const mtf = analyzeMultiTimeframe(symbol, candlesByTf, derivatives, orderBook, dataMode);
-
-    signals.push(
-      generateTradingSignal({
-        ticker,
-        instrument: bybitClient.getInstrument(symbol),
-        mtf,
-        riskConfig: BOT_RISK_CONFIG,
-        currentOpenPositions: openPositions.length,
-        todayRealizedLossPct: 0,
-      })
-    );
-  }
-
-  const { actionable, rejectedOrBlocked } = rankSignals(signals);
-  
-  const modeData = signals[0]?.dataMode ?? 'UNKNOWN';
-
-  console.log(`\n📊 Hasil Scan (${modeData} MODE) | Posisi Aktif: ${openPositions.length} | Order Antre: ${openOrders.length}`);
-  console.log(`- Sinyal Layak: ${actionable.length} | Ditolak/Menunggu: ${rejectedOrBlocked.length}`);
-
-  // 4. Eksekusi sinyal terbaik (LIVE, ENTRY_READY, skor >= 80 + Circuit Breaker)
-  if (perf.coolingOffActive) {
-    const cbMsg = `🧊 [CIRCUIT BREAKER AKTIF] 3x SL beruntun — Jeda entry baru tersisa ${perf.coolingOffHoursLeft.toFixed(1)} jam.`;
-    console.log(cbMsg);
-    execLogs.push(cbMsg);
-  } else if (perf.halfSizeActive) {
-    console.log(`⚠️ [CB HALF-SIZE AKTIF] 2x SL beruntun — Ukuran posisi dipotong 50% & hanya izinkan Excellent (>= 90).`);
-  }
-
-  const effectiveMinScore = perf.halfSizeActive ? 90 : MIN_EXECUTION_SCORE;
-  let activeCount = openPositions.length + openOrders.filter((o) => !o.reduceOnly).length;
-
-  for (const s of actionable) {
-    const isScoreQualified = s.confidenceScore >= effectiveMinScore;
-    console.log(
-      `${isScoreQualified ? '✅' : '⏭️'} [${s.status}] ${s.pair} ${s.direction} | Skor: ${s.confidenceScore}/100 (${s.signalQualityGrade}) | ` +
-        `Entry: ${s.entryPrice} | SL: ${s.stopLoss} | TP1: ${s.takeProfit1} | Net RRR: 1:${s.netRiskRewardRatio}` +
-        `${isScoreQualified ? '' : ` | Lewat (Skor < ${effectiveMinScore})`}`
-    );
-
-    const alreadyInPair =
-      openPositions.some((p) => p.symbol === s.pair) ||
-      openOrders.some((o) => o.symbol === s.pair && !o.reduceOnly);
-
-    if (
-      !perf.coolingOffActive &&
-      modeData === 'LIVE' &&
-      s.status === 'ENTRY_READY' &&
-      isScoreQualified &&
-      !alreadyInPair &&
-      activeCount < BOT_RISK_CONFIG.maxConcurrentPositions
-    ) {
-      const msg = await placeLimitMakerEntry(
-        s,
-        bybitClient.getInstrument(s.pair),
-        wallet.equityUsdt,
-        wallet.availableUsdt,
-        perf.halfSizeActive
-      );
-      execLogs.push(msg);
-      if (msg.startsWith('🚀') || msg.startsWith('🧪')) {
-        hasRealAction = true;
-        activeCount++;
+        const obs2 = obstacles.find((s) => s < obs1 - effectiveAtr * 0.35);
+        if (obs2 !== undefined && obs2 >= tp2Target - effectiveAtr * 0.1) {
+          const frontRunTp2 = obs2 + effectiveAtr * 0.15;
+          if (frontRunTp2 < tp1Target - effectiveAtr * 0.25) {
+            tp2Target = frontRunTp2;
+            tp3Target = Math.min(obs2 - effectiveAtr * 0.8, tp3Target);
+          }
+        }
+        tp2Target = Math.min(tp2Target, tp1Target - Math.max(effectiveAtr * 0.4, slDist * 0.6));
+        tp3Target = Math.min(tp3Target, tp2Target - Math.max(effectiveAtr * 0.6, slDist * 0.8));
+      } else if (obs1 >= tp2Target - effectiveAtr * 0.1) {
+        const frontRunTp2 = obs1 + effectiveAtr * 0.15;
+        const minGapTp1ToTp2 = Math.max(safeTickSize * 2, effectiveAtr * 0.25, slDist * 0.35);
+        if (frontRunTp2 < entryPrice - minPositiveNetMove - minGapTp1ToTp2) {
+          tp2Target = frontRunTp2;
+          const adjTp2Dist = entryPrice - tp2Target;
+          tp1Target = Math.max(
+            tp2Target + minGapTp1ToTp2,
+            Math.min(entryPrice - minPositiveNetMove, Math.max(tp1Target, entryPrice - adjTp2Dist * 0.6))
+          );
+          tp3Target = Math.min(obs1 - effectiveAtr * 0.8, tp3Target);
+        }
       }
     }
   }
 
-  for (const r of rejectedOrBlocked) {
-    const reason =
-      r.stopConditionReason || r.riskValidation.vetoReasons[0] || 'Belum memenuhi syarat MTF/SMC';
-    console.log(`⏳ [${r.status}] ${r.pair} (${r.direction}, Skor ${r.confidenceScore}) -> ${reason}`);
-  }
+  const takeProfit1 = tickRound(tp1Target);
+  let takeProfit2 = tickRound(tp2Target);
+  let takeProfit3 = tickRound(tp3Target);
 
-  for (const log of execLogs) console.log(log);
-
-  // 5. Tulis GitHub Step Summary
-  writeGitHubStepSummary({
-    modeData,
-    screenedSymbols,
-    cooldowns: coinCooldowns,
-    wallet,
-    perf,
-    openPositions,
-    actionable,
-    rejectedOrBlocked,
-    execLogs,
-  });
-
-  // 6. Anti-Spam Google Sheets: hanya kirim saat ada aksi nyata
-  if (hasRealAction) {
-    await sendToGoogleSheets({
-      tanggal: new Date().toLocaleString('sv-SE', { timeZone: 'Asia/Jakarta' }),
-      mode_data: modeData,
-      saldo_usdt: Number(wallet.equityUsdt.toFixed(2)),
-      surplus_usdt: Number(perf.surplusUsdt.toFixed(2)),
-      win_rate_pct: Number(perf.winRatePct.toFixed(1)),
-      menang_kalah: `${perf.wins}W/${perf.losses}L`,
-      aksi: execLogs.filter((l) => !l.startsWith('📌')).join(' | '),
-      sinyal_layak: actionable.length,
-      daftar_sinyal: actionable.map((s) => ({
-        pair: s.pair,
-        dir: s.direction,
-        status: s.status,
-        skor: s.confidenceScore,
-        entry: s.entryPrice,
-        sl: s.stopLoss,
-        tp1: s.takeProfit1,
-        tp2: s.takeProfit2,
-        netRRR: s.netRiskRewardRatio,
-      })),
-    });
+  if (direction === 'LONG') {
+    if (takeProfit2 <= takeProfit1) {
+      takeProfit2 = tickRound(takeProfit1 + Math.max(safeTickSize * 2, slDist * 0.5));
+    }
+    if (takeProfit3 <= takeProfit2) {
+      takeProfit3 = tickRound(takeProfit2 + Math.max(safeTickSize * 2, slDist * 0.75));
+    }
   } else {
-    console.log('ℹ️ [SHEETS SKIP] Tidak ada aksi eksekusi baru pada siklus ini (Anti-Spam).');
+    if (takeProfit2 >= takeProfit1) {
+      takeProfit2 = tickRound(takeProfit1 - Math.max(safeTickSize * 2, slDist * 0.5));
+    }
+    if (takeProfit3 >= takeProfit2) {
+      takeProfit3 = tickRound(takeProfit2 - Math.max(safeTickSize * 2, slDist * 0.75));
+    }
   }
-}
 
-main().catch((err) => {
-  console.error('❌ Fatal Error:', err);
-  process.exit(1);
-});
+  return {
+    entryPrice,
+    entryZoneMin,
+    entryZoneMax,
+    stopLoss,
+    takeProfit1,
+    takeProfit2,
+    takeProfit3,
+    nearestObstacleDistance,
+  };
+}
