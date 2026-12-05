@@ -213,9 +213,6 @@ export interface GenerateSignalInput {
   weights?: SignalWeights;
   copyTraderPosition?: CopyTraderPosition | null;
   currentOpenPositions: number;
-  lastEntryTimestampMs?: number | null; // Waktu entry posisi terakhir yang terbuka
-  entryCooldownMs?: number;             // Jeda minimal antar entry (default 60 menit)
-  maxConcurrentOrders?: number;         // Maksimal posisi aktif (default 2)
   todayRealizedLossPct: number;
   nowMs?: number;
   backtestMode?: boolean;
@@ -263,48 +260,6 @@ export function generateTradingSignal(input: GenerateSignalInput): TradingSignal
     nextReviewTime: now + 15 * 60 * 1000,
     nextReviewTimeWib: formatMakassarTime(now + 15 * 60 * 1000),
   };
-
-  const maxOrders = input.maxConcurrentOrders ?? 2;
-  const cooldownMs = input.entryCooldownMs ?? 45 * 60 * 1000; // Default jeda 45 menit
-
-  // GATE 0A: Batas Maksimal 2 Posisi Aktif
-  if (currentOpenPositions >= maxOrders) {
-    return buildStoppedSignal({
-      id: nextSignalId(ticker.symbol, now),
-      ticker,
-      mtf,
-      status: 'RISK_REJECTED',
-      reason: `Batas maksimal ${maxOrders} posisi aktif tercapai (${currentOpenPositions}/${maxOrders}).`,
-      timestamps: baseTimestamps,
-      weights,
-      riskConfig,
-      instrument,
-      validationDiagnostic: { valid: true, missingMetrics: [], invalidMetrics: [], validationReason: 'OK' },
-      historicalStats,
-    });
-  }
-
-  // GATE 0B: Jeda Antar-Order (Cegah 2 Koin Masuk di Cuaca Pasar yang Sama)
-  if (
-    currentOpenPositions > 0 &&
-    input.lastEntryTimestampMs &&
-    now - input.lastEntryTimestampMs < cooldownMs
-  ) {
-    const sisaMenit = Math.ceil((cooldownMs - (now - input.lastEntryTimestampMs)) / 60000);
-    return buildStoppedSignal({
-      id: nextSignalId(ticker.symbol, now),
-      ticker,
-      mtf,
-      status: 'RISK_REJECTED',
-      reason: `Jeda anti-korelasi aktif: tunggu ${sisaMenit} menit lagi sebelum membuka posisi kedua.`,
-      timestamps: baseTimestamps,
-      weights,
-      riskConfig,
-      instrument,
-      validationDiagnostic: { valid: true, missingMetrics: [], invalidMetrics: [], validationReason: 'OK' },
-      historicalStats,
-    });
-  }
 
   // STAGE 1: Strict Data Completeness Validation
   const validationDiagnostic = validateSignalMetrics({
@@ -435,33 +390,6 @@ export function generateTradingSignal(input: GenerateSignalInput): TradingSignal
     });
   }
 
-  // GATE ANTI-CHASE (EMA14 EXTENSION): Tolak hanya jika harga melar > 1.3x ATR dari EMA14 15M
-  const candles15m = tf15.integrity.confirmedCandles;
-  const atr15 = tf15.indicators.atr14;
-  if (candles15m.length >= 14 && atr15 !== null && atr15 > 0) {
-    const k = 2 / (14 + 1);
-    let ema14 = candles15m[0].close;
-    for (let i = 1; i < candles15m.length; i++) {
-      ema14 = candles15m[i].close * k + ema14 * (1 - k);
-    }
-    const extensionAtr = Math.abs(ticker.lastPrice - ema14) / atr15;
-    if (extensionAtr > 1.3) {
-      return buildStoppedSignal({
-        id: nextSignalId(ticker.symbol, now),
-        ticker,
-        mtf,
-        status: 'NO_TRADE',
-        reason: `Anti-Chase (EMA14 Extension): Harga melar ${extensionAtr.toFixed(2)}x ATR dari EMA14 (> 1.30x), tunggu pullback.`,
-        timestamps: baseTimestamps,
-        weights,
-        riskConfig,
-        instrument,
-        validationDiagnostic,
-        historicalStats,
-      });
-    }
-  }
-
   // STAGE 2: Quantitative Scoring (NO AI, NO placeholders)
   const rawBreakdown = scoreQuantitativeComponents({
     mtf,
@@ -555,24 +483,6 @@ export function generateTradingSignal(input: GenerateSignalInput): TradingSignal
     instrument,
     riskConfig,
   });
-
-  // VOLATILITY SHOCK FILTER: Tolak entry jika SL struktural melar > 2.5% (pasca-crash ekstrem)
-  const rawSlDistPct = entryPrice > 0 ? (Math.abs(entryPrice - stopLoss) / entryPrice) * 100 : 0;
-  if (rawSlDistPct > 2.5) {
-    return buildStoppedSignal({
-      id: nextSignalId(ticker.symbol, now),
-      ticker,
-      mtf,
-      status: 'RISK_REJECTED',
-      reason: `Volatility Shock Filter: Jarak SL struktural (${rawSlDistPct.toFixed(2)}%) melebihi batas aman 2.5%.`,
-      timestamps: baseTimestamps,
-      weights,
-      riskConfig,
-      instrument,
-      validationDiagnostic,
-      historicalStats,
-    });
-  }
 
   // Risk Management Veto Engine + 10-Gate Advanced Validation & Veto Engine (Highest Authority)
   const riskValidation = evaluateTradeRisk({
