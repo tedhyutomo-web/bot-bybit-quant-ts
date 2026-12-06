@@ -105,8 +105,7 @@ function writeGitHubStepSummary(params: {
     rejectedOrBlocked,
     execLogs,
   } = params;
-  const waktuWib = new Date().toLocaleString('sv-SE', { timeZone: 'Asia/Jakarta' }) + ' WIB';
-
+  const waktuWita = new Date().toLocaleString('sv-SE', { timeZone: 'Asia/Makassar' }) + ' WITA';
   const perCoinStr =
     perf.byCoin.length > 0
       ? perf.byCoin
@@ -148,7 +147,7 @@ function writeGitHubStepSummary(params: {
   const aksiLines = execLogs.length > 0 ? execLogs.map((l) => `- ${l}`).join('\n') : '- Tidak ada aksi eksekusi baru';
 
   const md = [
-    `### 🤖 Ringkasan Patroli Bybit Quant Bot (${waktuWib})`,
+    `### 🤖 Ringkasan Patroli Bybit Quant Bot (${waktuWita})`,
     `- **Mode:** \`${LIVE_EXECUTION_ENABLED ? 'LIVE REAL MONEY' : 'DRY-RUN'}\` (${modeData})`,
     `- **Saldo:** \`$${wallet.equityUsdt.toFixed(2)}\` (Tersedia: \`$${wallet.availableUsdt.toFixed(2)}\`) | **Surplus:** \`${perf.surplusUsdt >= 0 ? '+' : ''}$${perf.surplusUsdt.toFixed(2)} (${perf.surplusPct >= 0 ? '+' : ''}${perf.surplusPct.toFixed(2)}%)\``,
     `- **Performa (50 Trade):** \`${perf.wins}W / ${perf.losses}L\` | **Win Rate:** \`${perf.winRatePct.toFixed(1)}%\` | **Avg Win:** \`+$${perf.avgWinUsdt.toFixed(2)}\` | **Avg Loss:** \`$${perf.avgLossUsdt.toFixed(2)}\``,
@@ -382,7 +381,7 @@ async function main() {
   // 6. Anti-Spam Google Sheets: hanya kirim saat ada aksi nyata
   if (hasRealAction) {
     await sendToGoogleSheets({
-      tanggal: new Date().toLocaleString('sv-SE', { timeZone: 'Asia/Jakarta' }),
+      tanggal: new Date().toLocaleString('sv-SE', { timeZone: 'Asia/Makassar' }) + ' WITA',
       mode_data: modeData,
       saldo_usdt: Number(wallet.equityUsdt.toFixed(2)),
       surplus_usdt: Number(perf.surplusUsdt.toFixed(2)),
