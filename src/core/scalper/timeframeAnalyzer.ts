@@ -298,7 +298,7 @@ export function analyzeMultiTimeframe(
 
   // Reversal proofs allow early counter-trend transitions when lagging 4H hasn't flipped yet
   const targetDir = setupDirection15M !== 'NEUTRAL' ? setupDirection15M : primaryTrend1H;
-  const reversalDir = primaryTrend1H !== 'NEUTRAL' ? primaryTrend1H : setupDirection15M;
+  const reversalDir = setupDirection15M !== 'NEUTRAL' ? setupDirection15M : primaryTrend1H;
   const hasReversalProof15M =
     (reversalDir !== 'NEUTRAL' && tf15.structure.lastCHoCH?.direction === reversalDir) ||
     (reversalDir === 'BULLISH' && tf15.structure.liquiditySweep?.type === 'SELL_SIDE_SWEEP') ||
