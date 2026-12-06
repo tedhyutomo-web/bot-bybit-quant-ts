@@ -332,6 +332,27 @@ async function main() {
   }
 
   const { actionable, rejectedOrBlocked } = rankSignals(signals);
+
+  // Urutan profesional: 1. Skor -> 2. Net RRR -> 3. Turnover/Likuiditas 24 Jam (USDT)
+  const liquidityMap = new Map<string, number>();
+  for (const t of tickers) {
+    const raw = t as unknown as { turnover24h?: number | string; volume24h?: number | string };
+    liquidityMap.set(t.symbol, Number(raw.turnover24h ?? raw.volume24h ?? 0));
+  }
+
+  actionable.sort((a, b) => {
+    // 1. Confidence Score tertinggi
+    if (b.confidenceScore !== a.confidenceScore) {
+      return b.confidenceScore - a.confidenceScore;
+    }
+    // 2. Net RRR tertinggi (dibulatkan 1 desimal agar beda tipis dianggap seri)
+    const rrrDiff = Number(b.netRiskRewardRatio.toFixed(1)) - Number(a.netRiskRewardRatio.toFixed(1));
+    if (rrrDiff !== 0) return rrrDiff;
+
+    // 3. Likuiditas / Turnover 24 Jam terbesar (USDT)
+    return (liquidityMap.get(b.pair) ?? 0) - (liquidityMap.get(a.pair) ?? 0);
+  });
+
   const modeData = signals[0]?.dataMode ?? 'UNKNOWN';
 
   console.log(`\n📊 Hasil Scan (${modeData} MODE) | Posisi Aktif: ${openPositions.length} | Order Antre: ${openOrders.length}`);
