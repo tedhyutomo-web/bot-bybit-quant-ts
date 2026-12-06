@@ -22,7 +22,6 @@ import type { Candle, Timeframe, TradingSignal } from './src/shared/types';
 
 const SCREENER_TOP_N = 10; // Scan otomatis 10 koin paling aktif & likuid di Bybit
 const COIN_COOLDOWN_HOURS = 8; // Blokir sementara koin yang baru saja kena SL (8 jam)
-const STAGGER_ENTRY_COOLDOWN_MIN = 45; // Jeda minimal 45 menit antara posisi 1 & posisi 2
 const TIMEFRAMES: Timeframe[] = ['240', '60', '15', '5', '3', '1'];
 const INITIAL_CAPITAL_USDT = 11.7;
 const MIN_EXECUTION_SCORE = 80;
@@ -259,27 +258,13 @@ async function main() {
   }
 
   const BOT_RISK_CONFIG = {
-  ...DEFAULT_RISK_CONFIG,
-  capitalIdr: 10_000_000, // Modal referensi untuk 10-Gate Filter
-  idrPerUsd: 16_200,
-  riskPerTradePct: 0.75,
-  maxConcurrentPositions: 2,
-  maxLeverage: 10,        // Selaras dengan Gate 8 (BALANCED)
-};
-
-  // Ambil timestamp posisi/order terakhir yang masih aktif
-  const activeTimestamps = [
-    ...openPositions.map((p) =>
-      Number((p as { updatedTime?: string | number; createdTime?: string | number }).createdTime ??
-        (p as { updatedTime?: string | number }).updatedTime ?? 0)
-    ),
-    ...openOrders
-      .filter((o) => !o.reduceOnly)
-      .map((o) => Number((o as { createdTime?: string | number }).createdTime ?? 0)),
-  ].filter((t) => Number.isFinite(t) && t > 0);
-
-  const lastEntryTimestampMs = activeTimestamps.length > 0 ? Math.max(...activeTimestamps) : null;
-  const entryCooldownMs = STAGGER_ENTRY_COOLDOWN_MIN * 60 * 1000;
+    ...DEFAULT_RISK_CONFIG,
+    capitalIdr: 10_000_000, // Modal referensi untuk 10-Gate Filter
+    idrPerUsd: 16_200,
+    riskPerTradePct: 0.75,
+    maxConcurrentPositions: 2,
+    maxLeverage: 10, // Selaras dengan Gate 8 (BALANCED)
+  };
 
   // 2D. Sinkronisasi & ambil daftar koin yang sedang dikandangkan (Google Sheets)
   await syncKandangToSheets(perf.byCoin);
@@ -297,9 +282,6 @@ async function main() {
     ...kandangMap.keys(),
   ]);
   const screenedSymbols = await bybitClient.getScreenedSymbols(SCREENER_TOP_N, excludedSymbols);
-    SCREENER_TOP_N,
-    new Set(coinCooldowns.keys())
-  );
   console.log(`🔎 Dynamic Screener Top ${screenedSymbols.length}: ${screenedSymbols.join(', ')}`);
 
   const signals: TradingSignal[] = [];
@@ -327,32 +309,20 @@ async function main() {
         mtf,
         riskConfig: BOT_RISK_CONFIG,
         currentOpenPositions: openPositions.length + openOrders.filter((o) => !o.reduceOnly).length,
-        lastEntryTimestampMs,
-        entryCooldownMs,
         todayRealizedLossPct: 0,
       })
     );
   }
 
   const { actionable, rejectedOrBlocked } = rankSignals(signals);
-  
   const modeData = signals[0]?.dataMode ?? 'UNKNOWN';
 
   console.log(`\n📊 Hasil Scan (${modeData} MODE) | Posisi Aktif: ${openPositions.length} | Order Antre: ${openOrders.length}`);
   console.log(`- Sinyal Layak: ${actionable.length} | Ditolak/Menunggu: ${rejectedOrBlocked.length}`);
 
-  // 4. Eksekusi sinyal terbaik (LIVE, ENTRY_READY, skor >= 80 + Circuit Breaker)
-
+  // 4. Eksekusi sinyal terbaik (LIVE, ENTRY_READY, skor >= 80, maks 2 posisi aktif)
   const effectiveMinScore = MIN_EXECUTION_SCORE;
   let activeCount = openPositions.length + openOrders.filter((o) => !o.reduceOnly).length;
-  let openedThisCycle = 0;
-  let firstEntryWasExcellent = false;
-
-  const isWithinStaggerCooldown =
-    lastEntryTimestampMs !== null && Date.now() - lastEntryTimestampMs < entryCooldownMs;
-  const sisaMenitCooldown = isWithinStaggerCooldown
-    ? Math.ceil((entryCooldownMs - (Date.now() - lastEntryTimestampMs!)) / 60000)
-    : 0;
 
   for (const s of actionable) {
     const isScoreQualified = s.confidenceScore >= effectiveMinScore;
@@ -373,23 +343,6 @@ async function main() {
       !alreadyInPair &&
       activeCount < BOT_RISK_CONFIG.maxConcurrentPositions
     ) {
-      const isExcellent = s.confidenceScore >= 90;
-
-      // Aturan Smart Stagger Lock: dilarang double order jika keduanya Very Good (< 90)
-      if (openedThisCycle > 0 && !firstEntryWasExcellent && !isExcellent) {
-        execLogs.push(
-          `🛡️ [SMART STAGGER] ${s.pair} (Skor ${s.confidenceScore}) ditahan: koin 1 & 2 sama-sama Very Good (< 90).`
-        );
-        break;
-      }
-
-      if (openedThisCycle === 0 && activeCount > 0 && isWithinStaggerCooldown && !isExcellent) {
-        execLogs.push(
-          `🛡️ [SMART STAGGER] ${s.pair} (Skor ${s.confidenceScore}) ditahan ${sisaMenitCooldown}m lagi (hanya Excellent ≥ 90 yang boleh bypass).`
-        );
-        continue;
-      }
-
       const msg = await placeLimitMakerEntry(
         s,
         bybitClient.getInstrument(s.pair),
@@ -401,10 +354,6 @@ async function main() {
       if (msg.startsWith('🚀') || msg.startsWith('🧪')) {
         hasRealAction = true;
         activeCount++;
-        openedThisCycle++;
-        if (openedThisCycle === 1 && isExcellent) {
-          firstEntryWasExcellent = true;
-        }
       }
     }
   }
