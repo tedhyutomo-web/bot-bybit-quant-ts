@@ -42,7 +42,7 @@ async function sendToGoogleSheets(payload: Record<string, unknown>) {
   }
 }
 
-async function fetchKandangFromSheets(): Promise> {
+async function fetchKandangFromSheets() {
   const result = new Map<string, { level: number; sisaHari: number }>();
   const webhook = process.env.GOOGLE_SHEETS_WEBHOOK_URL?.trim();
   if (!webhook) return result;
