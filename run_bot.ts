@@ -80,6 +80,23 @@ async function syncKandangToSheets(byCoin: PerformanceStats['byCoin']) {
   }
 }
 
+async function syncTradesToSheets(trades: PerformanceStats['recentTrades']) {
+  const webhook = process.env.GOOGLE_SHEETS_WEBHOOK_URL?.trim();
+  if (!webhook || trades.length === 0) return;
+  try {
+    const res = await fetch(webhook, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'SYNC_TRADES', trades }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    const text = await res.text();
+    console.log('📒 Sync Riwayat_Trade:', text);
+  } catch (err) {
+    console.error('⚠️ Gagal sync Riwayat_Trade:', err);
+  }
+}
+
 function writeGitHubStepSummary(params: {
   modeData: string;
   screenedSymbols: string[];
@@ -266,6 +283,7 @@ async function main() {
   };
 
   // 2D. Sinkronisasi & ambil daftar koin yang sedang dikandangkan (Google Sheets)
+  await syncTradesToSheets(perf.recentTrades);
   await syncKandangToSheets(perf.byCoin);
   const kandangMap = await fetchKandangFromSheets();
   if (kandangMap.size > 0) {
