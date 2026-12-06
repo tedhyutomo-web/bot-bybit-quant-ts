@@ -290,15 +290,8 @@ async function main() {
   console.log(`- Sinyal Layak: ${actionable.length} | Ditolak/Menunggu: ${rejectedOrBlocked.length}`);
 
   // 4. Eksekusi sinyal terbaik (LIVE, ENTRY_READY, skor >= 80 + Circuit Breaker)
-  if (perf.coolingOffActive) {
-    const cbMsg = `🧊 [CIRCUIT BREAKER AKTIF] 3x SL beruntun — Jeda entry baru tersisa ${perf.coolingOffHoursLeft.toFixed(1)} jam.`;
-    console.log(cbMsg);
-    execLogs.push(cbMsg);
-  } else if (perf.halfSizeActive) {
-    console.log(`⚠️ [CB HALF-SIZE AKTIF] 2x SL beruntun — Ukuran posisi dipotong 50% & hanya izinkan Excellent (>= 90).`);
-  }
 
-  const effectiveMinScore = perf.halfSizeActive ? 90 : MIN_EXECUTION_SCORE;
+  const effectiveMinScore = MIN_EXECUTION_SCORE;
   let activeCount = openPositions.length + openOrders.filter((o) => !o.reduceOnly).length;
   let openedThisCycle = 0;
   let firstEntryWasExcellent = false;
@@ -320,15 +313,7 @@ async function main() {
     const alreadyInPair =
       openPositions.some((p) => p.symbol === s.pair) ||
       openOrders.some((o) => o.symbol === s.pair && !o.reduceOnly);
-
-    if (
-      !perf.coolingOffActive &&
-      modeData === 'LIVE' &&
-      s.status === 'ENTRY_READY' &&
-      isScoreQualified &&
-      !alreadyInPair &&
-      activeCount < BOT_RISK_CONFIG.maxConcurrentPositions
-    ) {
+    
       const isExcellent = s.confidenceScore >= 90;
 
       // Aturan Smart Stagger Lock: dilarang double order jika keduanya Very Good (< 90)
@@ -351,7 +336,7 @@ async function main() {
         bybitClient.getInstrument(s.pair),
         wallet.equityUsdt,
         wallet.availableUsdt,
-        perf.halfSizeActive
+        false
       );
       execLogs.push(msg);
       if (msg.startsWith('🚀') || msg.startsWith('🧪')) {
