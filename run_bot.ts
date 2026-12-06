@@ -43,6 +43,44 @@ async function sendToGoogleSheets(payload: Record<string, unknown>) {
   }
 }
 
+async function fetchKandangFromSheets(): Promise> {
+  const result = new Map<string, { level: number; sisaHari: number }>();
+  const webhook = process.env.GOOGLE_SHEETS_WEBHOOK_URL?.trim();
+  if (!webhook) return result;
+  try {
+    const res = await fetch(webhook, { method: 'GET', signal: AbortSignal.timeout(10_000) });
+    const json = (await res.json()) as {
+      ok?: boolean;
+      activeKandang?: Array<{ symbol: string; level: number; sisaHari: number }>;
+    };
+    if (json.ok && Array.isArray(json.activeKandang)) {
+      for (const item of json.activeKandang) {
+        result.set(item.symbol, { level: item.level, sisaHari: item.sisaHari });
+      }
+    }
+  } catch (err) {
+    console.error('⚠️ Gagal baca Kandang_Koin (lanjut tanpa blokir kandang):', err);
+  }
+  return result;
+}
+
+async function syncKandangToSheets(byCoin: PerformanceStats['byCoin']) {
+  const webhook = process.env.GOOGLE_SHEETS_WEBHOOK_URL?.trim();
+  if (!webhook || byCoin.length === 0) return;
+  try {
+    const res = await fetch(webhook, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'SYNC_KANDANG', byCoin }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    const text = await res.text();
+    console.log('🔒 Sync Kandang_Koin:', text);
+  } catch (err) {
+    console.error('⚠️ Gagal sync Kandang_Koin:', err);
+  }
+}
+
 function writeGitHubStepSummary(params: {
   modeData: string;
   screenedSymbols: string[];
@@ -243,8 +281,22 @@ async function main() {
   const lastEntryTimestampMs = activeTimestamps.length > 0 ? Math.max(...activeTimestamps) : null;
   const entryCooldownMs = STAGGER_ENTRY_COOLDOWN_MIN * 60 * 1000;
 
-  // 3. Dynamic Screener: pilih Top 10 koin paling aktif & likuid (kecualikan yang sedang cooldown)
-  const screenedSymbols = await bybitClient.getScreenedSymbols(
+  // 2D. Sinkronisasi & ambil daftar koin yang sedang dikandangkan (Google Sheets)
+  await syncKandangToSheets(perf.byCoin);
+  const kandangMap = await fetchKandangFromSheets();
+  if (kandangMap.size > 0) {
+    const kList = Array.from(kandangMap.entries())
+      .map(([sym, info]) => `${sym} (Lv.${info.level}, sisa ${info.sisaHari}h)`)
+      .join(', ');
+    console.log(`🔒 Koin di Kandang (diblokir dari Screener): ${kList}`);
+  }
+
+  // 3. Dynamic Screener: kecualikan koin cooldown 8 jam + koin di Kandang
+  const excludedSymbols = new Set<string>([
+    ...coinCooldowns.keys(),
+    ...kandangMap.keys(),
+  ]);
+  const screenedSymbols = await bybitClient.getScreenedSymbols(SCREENER_TOP_N, excludedSymbols);
     SCREENER_TOP_N,
     new Set(coinCooldowns.keys())
   );
