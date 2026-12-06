@@ -313,7 +313,14 @@ async function main() {
     const alreadyInPair =
       openPositions.some((p) => p.symbol === s.pair) ||
       openOrders.some((o) => o.symbol === s.pair && !o.reduceOnly);
-    
+
+    if (
+      modeData === 'LIVE' &&
+      s.status === 'ENTRY_READY' &&
+      isScoreQualified &&
+      !alreadyInPair &&
+      activeCount < BOT_RISK_CONFIG.maxConcurrentPositions
+    ) {
       const isExcellent = s.confidenceScore >= 90;
 
       // Aturan Smart Stagger Lock: dilarang double order jika keduanya Very Good (< 90)
