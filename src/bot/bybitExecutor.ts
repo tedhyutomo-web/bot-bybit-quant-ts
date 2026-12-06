@@ -48,6 +48,18 @@ export interface CoinStat {
   netPnlUsdt: number;
 }
 
+export interface ClosedTradeRecord {
+  tradeId: string;
+  timestampMs: number;
+  symbol: string;
+  side: string;
+  status: 'TP' | 'SL' | 'BE';
+  entryPrice: number;
+  exitPrice: number;
+  qty: number;
+  closedPnl: number;
+}
+
 export interface PerformanceStats {
   totalTrades: number;
   wins: number;
@@ -59,6 +71,7 @@ export interface PerformanceStats {
   surplusUsdt: number;
   surplusPct: number;
   byCoin: CoinStat[];
+  recentTrades: ClosedTradeRecord[];
   consecutiveLosses: number;
   halfSizeActive: boolean;
   coolingOffActive: boolean;
@@ -200,6 +213,7 @@ export async function getPerformanceStats(
       surplusUsdt,
       surplusPct,
       byCoin: [],
+      recentTrades: [],
       consecutiveLosses: 0,
       halfSizeActive: false,
       coolingOffActive: false,
@@ -208,7 +222,18 @@ export async function getPerformanceStats(
   }
 
   const res = await signedBybitRequest<{
-    list?: Array<{ symbol?: string; closedPnl?: string; updatedTime?: string }>;
+    list?: Array<{
+      orderId?: string;
+      symbol?: string;
+      side?: string;
+      qty?: string;
+      closedSize?: string;
+      avgEntryPrice?: string;
+      avgExitPrice?: string;
+      closedPnl?: string;
+      updatedTime?: string;
+      createdTime?: string;
+    }>;
   }>('GET', '/v5/position/closed-pnl', { category: 'linear', limit: 50 });
 
   const list = res.ok && res.result?.list ? res.result.list : [];
@@ -229,11 +254,29 @@ export async function getPerformanceStats(
   let sumLoss = 0;
   let realizedPnlUsdt = 0;
   const coinMap = new Map<string, { wins: number; losses: number; netPnlUsdt: number }>();
+  const recentTrades: ClosedTradeRecord[] = [];
 
   for (const item of list) {
     const sym = item.symbol || 'UNKNOWN';
     const pnl = Number(item.closedPnl || 0);
+    const ts = Number(item.updatedTime || item.createdTime || Date.now());
     realizedPnlUsdt += pnl;
+
+    // Di Bybit closed-pnl, side 'Sell' berarti menutup posisi LONG, 'Buy' menutup SHORT
+    const arah = item.side === 'Sell' ? 'LONG' : item.side === 'Buy' ? 'SHORT' : item.side || '';
+    const tradeId = item.orderId || `${sym}_${ts}_${pnl.toFixed(4)}`;
+
+    recentTrades.push({
+      tradeId,
+      timestampMs: ts,
+      symbol: sym,
+      side: arah,
+      status: pnl > 0 ? 'TP' : pnl < 0 ? 'SL' : 'BE',
+      entryPrice: Number(item.avgEntryPrice || 0),
+      exitPrice: Number(item.avgExitPrice || 0),
+      qty: Number(item.closedSize || item.qty || 0),
+      closedPnl: pnl,
+    });
 
     const entry = coinMap.get(sym) || { wins: 0, losses: 0, netPnlUsdt: 0 };
     entry.netPnlUsdt += pnl;
@@ -248,6 +291,9 @@ export async function getPerformanceStats(
     }
     coinMap.set(sym, entry);
   }
+
+  // Balik urutan agar yang terlama dicatat lebih dulu (kronologis dari atas ke bawah di Sheets)
+  recentTrades.reverse();
 
   const totalTrades = list.length;
   const winRatePct = totalTrades > 0 ? (wins / totalTrades) * 100 : 0;
@@ -270,6 +316,7 @@ export async function getPerformanceStats(
     surplusUsdt,
     surplusPct,
     byCoin,
+    recentTrades,
     consecutiveLosses,
     halfSizeActive,
     coolingOffActive,
