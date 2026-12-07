@@ -516,6 +516,43 @@ export function generateTradingSignal(input: GenerateSignalInput): TradingSignal
     Math.min(100, rawBreakdown.weightedTotal + copyScoreModifier + pullbackBonus)
   );
 
+  const confidenceBreakdown = {
+    ...rawBreakdown,
+    weightedTotal: adjustedTotalScore,
+  };
+
+  const eligibility = evaluateFinalEligibility(confidenceBreakdown.weightedTotal);
+
+  const algoOpinion: SourceOpinion = {
+    source: 'QUANTITATIVE ALGORITHM',
+    direction: algoDirection,
+    confidence: confidenceBreakdown.weightedTotal,
+    available: true,
+    reasoning: `${mtf.independentConfirmations} kelompok indikator independen selaras (${mtf.confirmationDetails.slice(0, 3).join('; ')})${copyModifierNote}${pullbackNote}.`,
+    timestamp: now,
+  };
+
+  const sourceComparison: SourceOpinion[] = [algoOpinion, copyOpinion];
+
+  const {
+    entryPrice,
+    entryZoneMin,
+    entryZoneMax,
+    stopLoss,
+    takeProfit1,
+    takeProfit2,
+    takeProfit3,
+    nearestObstacleDistance,
+  } = computeSignalPricesAndTargets({
+    direction: algoDirection,
+    ticker,
+    atr: tf15.indicators.atr14!,
+    structure15m: tf15.structure,
+    fundingRate: mtf.derivatives.fundingRate,
+    instrument,
+    riskConfig,
+  });
+
   // Risk Management Veto Engine + 10-Gate Advanced Validation & Veto Engine (Highest Authority)
   const riskValidation = evaluateTradeRisk({
     direction: algoDirection,
