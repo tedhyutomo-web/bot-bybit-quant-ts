@@ -458,16 +458,13 @@ export async function placeLimitMakerEntry(
 ): Promise<string> {
   const side = signal.direction === 'LONG' ? 'Buy' : 'Sell';
 
-  // 0. Anti-Instant-Cancel PostOnly: tarik harga live segar 1ms sebelum kirim order (minimal 2 tick aman dari harga live)
+  // 0. Top-of-Book PostOnly (Maker): langsung antre 1 tick di belakang harga live agar cepat terisi & anti-batal instan
   const freshLivePrice = await getFreshLastPrice(signal.pair, livePrice);
   let safeEntryPrice = signal.entryPrice;
   if (freshLivePrice > 0 && instrument.tickSize > 0) {
-    const buffer = instrument.tickSize * 2;
-    if (signal.direction === 'LONG' && safeEntryPrice >= freshLivePrice) {
-      safeEntryPrice = freshLivePrice - buffer;
-    } else if (signal.direction === 'SHORT' && safeEntryPrice <= freshLivePrice) {
-      safeEntryPrice = freshLivePrice + buffer;
-    }
+    const buffer = instrument.tickSize * 1;
+    safeEntryPrice =
+      signal.direction === 'LONG' ? freshLivePrice - buffer : freshLivePrice + buffer;
   }
 
   // Pastikan harga yang digeser tidak menabrak SL atau TP1
