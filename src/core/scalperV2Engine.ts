@@ -466,9 +466,36 @@ export function generateTradingSignal(input: GenerateSignalInput): TradingSignal
     }
   }
 
+  // Trend-Continuation Pullback Bonus (Standar Quant: 3-TF Sejajar + ADX >= 22 + Zona EMA7/14 + RSI Sehat + Trigger 5M)
+  let pullbackBonus = 0;
+  let pullbackNote = '';
+  const isLongDir = algoDirection === 'LONG';
+  const expectedBias = isLongDir ? 'BULLISH' : 'BEARISH';
+  const allTfAligned =
+    mtf.macroTrend4H === expectedBias &&
+    mtf.primaryTrend1H === expectedBias &&
+    mtf.setupDirection15M === expectedBias &&
+    mtf.entryTrigger5M === expectedBias;
+
+  const adx15 = tf15.indicators.adx14 ?? 0;
+  const rsi15 = tf15.indicators.rsi14 ?? 50;
+  const atr15 = tf15.indicators.atr14 ?? 0;
+  const ind15 = tf15.indicators as unknown as Record<string, number | null | undefined>;
+  const fastEma = ind15.ema14 ?? ind15.ema9 ?? ind15.ema20 ?? ind15.ema21 ?? null;
+  const nearFastEma =
+    fastEma !== null && atr15 > 0
+      ? Math.abs(ticker.lastPrice - fastEma) <= atr15 * 0.65
+      : mtf.entryType === 'PULLBACK';
+  const healthyRsi = isLongDir ? rsi15 >= 48 && rsi15 <= 68 : rsi15 >= 32 && rsi15 <= 52;
+
+  if (allTfAligned && adx15 >= 22 && nearFastEma && healthyRsi) {
+    pullbackBonus = 12;
+    pullbackNote = ` · Bonus Pullback Tren Kuat EMA/ADX ${adx15.toFixed(0)} (+12 poin)`;
+  }
+
   const adjustedTotalScore = Math.max(
     0,
-    Math.min(100, rawBreakdown.weightedTotal + copyScoreModifier)
+    Math.min(100, rawBreakdown.weightedTotal + copyScoreModifier + pullbackBonus)
   );
   const confidenceBreakdown = {
     ...rawBreakdown,
@@ -482,7 +509,7 @@ export function generateTradingSignal(input: GenerateSignalInput): TradingSignal
     direction: algoDirection,
     confidence: confidenceBreakdown.weightedTotal,
     available: true,
-    reasoning: `${mtf.independentConfirmations} kelompok indikator independen selaras (${mtf.confirmationDetails.slice(0, 3).join('; ')})${copyModifierNote}.`,
+    reasoning: `${mtf.independentConfirmations} kelompok indikator independen selaras (${mtf.confirmationDetails.slice(0, 3).join('; ')})${copyModifierNote}${pullbackNote}.`,
     timestamp: now,
   };
 
