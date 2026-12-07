@@ -352,6 +352,7 @@ async function main() {
       (sym) => bybitClient.getInstrument(sym).tickSize
     );
     execLogs.push(...managed.logs);
+    if (managed.hasAction) hasRealAction = true;
   }
 
   const BOT_RISK_CONFIG = {
