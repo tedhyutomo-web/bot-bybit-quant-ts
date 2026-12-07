@@ -82,6 +82,35 @@ function getPriorityRank(tier: CoinTier, score: number): number {
   return 8;
 }
 
+const POST_TP_EMA_LEN = 7; // Ubah ke 14 jika ingin wajib koreksi sampai EMA14 15m
+const POST_TP_LOOKBACK_MS = 6 * 3_600_000; // Cek syarat pullback untuk TP dalam 6 jam terakhir
+
+function hasPostTpPullback(
+  candles15m: Candle[],
+  tpTimeMs: number,
+  direction: 'LONG' | 'SHORT',
+  emaLen = POST_TP_EMA_LEN
+): boolean {
+  if (candles15m.length < emaLen) return true;
+  const k = 2 / (emaLen + 1);
+  let ema = candles15m[0].close;
+
+  for (let i = 0; i < candles15m.length; i++) {
+    const c = candles15m[i];
+    if (i > 0) ema = c.close * k + ema * (1 - k);
+
+    // Cek hanya candle 15m yang berjalan/terbentuk setelah waktu TP
+    const cTime = Number((c as unknown as { timestamp?: number; time?: number; startTime?: number }).timestamp ??
+      (c as unknown as { time?: number }).time ??
+      (c as unknown as { startTime?: number }).startTime ?? 0);
+    if (cTime >= tpTimeMs - 15 * 60_000) {
+      if (direction === 'LONG' && c.low <= ema) return true;
+      if (direction === 'SHORT' && c.high >= ema) return true;
+    }
+  }
+  return false;
+}
+
 async function sendToGoogleSheets(payload: Record<string, unknown>) {
   const webhook = process.env.GOOGLE_SHEETS_WEBHOOK_URL?.trim();
   if (!webhook) return;
