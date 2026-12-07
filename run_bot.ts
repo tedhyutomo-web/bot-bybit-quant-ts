@@ -441,6 +441,7 @@ async function main() {
     const ticker = tickers.find((t) => t.symbol === symbol);
     if (!ticker) continue;
 
+    const candles15mMap = new Map<string, Candle[]>();
     const candlesByTf = {} as Record<Timeframe, Candle[]>;
     let dataMode = ticker.dataMode;
 
@@ -450,6 +451,7 @@ async function main() {
       if (res.dataMode === 'DEMO') dataMode = 'DEMO';
     }
 
+    candles15mMap.set(symbol, candlesByTf['15'] ?? []);
     const orderBook = await bybitClient.getOrderBook(symbol);
     const derivatives = await bybitClient.getDerivativesMetrics(symbol, ticker, candlesByTf['15']);
     const mtf = analyzeMultiTimeframe(symbol, candlesByTf, derivatives, orderBook, dataMode);
@@ -527,6 +529,24 @@ async function main() {
     );
 
     if (modeData === 'LIVE' && s.status === 'ENTRY_READY' && isTierQualified && !hasOpenPosition) {
+
+      // Post-TP Pullback Reset: jika trade terakhir koin ini adalah TP di arah yang sama (< 6 jam), wajib sentuh EMA7/14 15m dulu
+      const lastTrade = [...perf.recentTrades].reverse().find((t) => t.symbol === s.pair);
+      if (
+        lastTrade &&
+        lastTrade.status === 'TP' &&
+        lastTrade.side === s.direction &&
+        Date.now() - lastTrade.timestampMs < POST_TP_LOOKBACK_MS
+      ) {
+        const c15 = candles15mMap.get(s.pair) ?? [];
+        if (!hasPostTpPullback(c15, lastTrade.timestampMs, s.direction)) {
+          execLogs.push(
+            `⏳ [WAIT PULLBACK POST-TP] ${s.pair} ${s.direction} baru TP, menunggu koreksi ke EMA${POST_TP_EMA_LEN} 15m dulu`
+          );
+          continue;
+        }
+      }
+      
       // Dynamic Re-Quote: jika ada order antre lama di arah sama & harga bergeser >= 0.15%, batalkan dulu
       let readyToPlace = !existingOrder;
       if (existingOrder) {
