@@ -433,6 +433,21 @@ export async function cancelOrderById(symbol: string, orderId: string): Promise<
   return res.ok;
 }
 
+async function getFreshLastPrice(symbol: string, fallbackPrice: number): Promise<number> {
+  try {
+    const url = `${BYBIT_BASE}/v5/market/tickers?category=linear&symbol=${symbol}`;
+    const res = await fetch(url, { signal: AbortSignal.timeout(5_000) });
+    const json = (await res.json()) as {
+      retCode?: number;
+      result?: { list?: Array<{ lastPrice?: string }> };
+    };
+    const fresh = Number(json.result?.list?.[0]?.lastPrice || 0);
+    return fresh > 0 ? fresh : fallbackPrice;
+  } catch {
+    return fallbackPrice;
+  }
+}
+
 export async function placeLimitMakerEntry(
   signal: TradingSignal,
   instrument: InstrumentSpec,
@@ -443,14 +458,15 @@ export async function placeLimitMakerEntry(
 ): Promise<string> {
   const side = signal.direction === 'LONG' ? 'Buy' : 'Sell';
 
-  // 0. Anti-Instant-Cancel PostOnly: pastikan harga Limit selalu di sisi Maker (minimal 2 tick aman dari harga live)
+  // 0. Anti-Instant-Cancel PostOnly: tarik harga live segar 1ms sebelum kirim order (minimal 2 tick aman dari harga live)
+  const freshLivePrice = await getFreshLastPrice(signal.pair, livePrice);
   let safeEntryPrice = signal.entryPrice;
-  if (livePrice > 0 && instrument.tickSize > 0) {
+  if (freshLivePrice > 0 && instrument.tickSize > 0) {
     const buffer = instrument.tickSize * 2;
-    if (signal.direction === 'LONG' && safeEntryPrice >= livePrice) {
-      safeEntryPrice = livePrice - buffer;
-    } else if (signal.direction === 'SHORT' && safeEntryPrice <= livePrice) {
-      safeEntryPrice = livePrice + buffer;
+    if (signal.direction === 'LONG' && safeEntryPrice >= freshLivePrice) {
+      safeEntryPrice = freshLivePrice - buffer;
+    } else if (signal.direction === 'SHORT' && safeEntryPrice <= freshLivePrice) {
+      safeEntryPrice = freshLivePrice + buffer;
     }
   }
 
