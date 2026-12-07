@@ -466,7 +466,7 @@ export function generateTradingSignal(input: GenerateSignalInput): TradingSignal
     }
   }
 
-  // Trend-Continuation Pullback Bonus (Standar Quant: 3-TF Sejajar + ADX >= 22 + Zona EMA7/14 + RSI Sehat + Trigger 5M)
+  // Trend-Continuation Pullback Bonus (Hard: MTF + Zona EMA | Soft Bertingkat: ADX + RSI, Maks +12 poin)
   let pullbackBonus = 0;
   let pullbackNote = '';
   const isLongDir = algoDirection === 'LONG';
@@ -486,53 +486,35 @@ export function generateTradingSignal(input: GenerateSignalInput): TradingSignal
     fastEma !== null && atr15 > 0
       ? Math.abs(ticker.lastPrice - fastEma) <= atr15 * 0.65
       : mtf.entryType === 'PULLBACK';
-  const healthyRsi = isLongDir ? rsi15 >= 48 && rsi15 <= 68 : rsi15 >= 32 && rsi15 <= 52;
 
-  if (allTfAligned && adx15 >= 22 && nearFastEma && healthyRsi) {
-    pullbackBonus = 12;
-    pullbackNote = ` · Bonus Pullback Tren Kuat EMA/ADX ${adx15.toFixed(0)} (+12 poin)`;
+  // Syarat HARD wajib terpenuhi (MTF searah + benar-benar di zona EMA)
+  if (allTfAligned && nearFastEma && adx15 >= 18) {
+    // Syarat SOFT 1: Kekuatan Tren (ADX)
+    const adxPoints = adx15 >= 22 ? 6 : adx15 >= 18 ? 3 : 0;
+
+    // Syarat SOFT 2: Kesehatan Momentum (RSI Cardwell)
+    const rsiPoints = isLongDir
+      ? rsi15 >= 48 && rsi15 <= 68
+        ? 6
+        : rsi15 > 68 && rsi15 <= 73
+          ? 3
+          : 0
+      : rsi15 >= 32 && rsi15 <= 52
+        ? 6
+        : rsi15 >= 27 && rsi15 < 32
+          ? 3
+          : 0;
+
+    pullbackBonus = adxPoints + rsiPoints;
+    if (pullbackBonus > 0) {
+      pullbackNote = ` · Bonus Pullback EMA (ADX ${adx15.toFixed(0)} [+${adxPoints}], RSI ${rsi15.toFixed(0)} [+${rsiPoints}])`;
+    }
   }
 
   const adjustedTotalScore = Math.max(
     0,
     Math.min(100, rawBreakdown.weightedTotal + copyScoreModifier + pullbackBonus)
   );
-  const confidenceBreakdown = {
-    ...rawBreakdown,
-    weightedTotal: adjustedTotalScore,
-  };
-
-  const eligibility = evaluateFinalEligibility(confidenceBreakdown.weightedTotal);
-
-  const algoOpinion: SourceOpinion = {
-    source: 'QUANTITATIVE ALGORITHM',
-    direction: algoDirection,
-    confidence: confidenceBreakdown.weightedTotal,
-    available: true,
-    reasoning: `${mtf.independentConfirmations} kelompok indikator independen selaras (${mtf.confirmationDetails.slice(0, 3).join('; ')})${copyModifierNote}${pullbackNote}.`,
-    timestamp: now,
-  };
-
-  const sourceComparison: SourceOpinion[] = [algoOpinion, copyOpinion];
-
-  const {
-    entryPrice,
-    entryZoneMin,
-    entryZoneMax,
-    stopLoss,
-    takeProfit1,
-    takeProfit2,
-    takeProfit3,
-    nearestObstacleDistance,
-  } = computeSignalPricesAndTargets({
-    direction: algoDirection,
-    ticker,
-    atr: tf15.indicators.atr14!,
-    structure15m: tf15.structure,
-    fundingRate: mtf.derivatives.fundingRate,
-    instrument,
-    riskConfig,
-  });
 
   // Risk Management Veto Engine + 10-Gate Advanced Validation & Veto Engine (Highest Authority)
   const riskValidation = evaluateTradeRisk({
