@@ -624,7 +624,7 @@ def analyze_coin_v3(symbol, ticker, btc_1h_c, last_trade):
     o5, h5, l5, c5 = k5["o"][:-1], k5["h"][:-1], k5["l"][:-1], k5["c"][:-1]
 
     # --- LAPISAN 1: DETEKSI REZIM 4H & 1H ---
-    ema50_4h = ema_series(c4, 50)[-1]
+    ema50_4h = ema_series(c4, 20)[-1]
     ema50_1h = ema_series(c1, 50)[-1]
     adx_1h, pdi_1h, mdi_1h = calc_adx_di(h1, l1, c1, 14)
     chop_1h = calc_chop(h1, l1, c1, 14)
