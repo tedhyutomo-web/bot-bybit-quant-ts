@@ -264,6 +264,19 @@ def fetch_instruments_map():
         }
     return out
 
+def fetch_spot_symbols():
+    res = bybit_public_get("/v5/market/instruments-info", {"category": "spot", "limit": 1000})
+    return {
+        it.get("symbol", "")
+        for it in res.get("list", [])
+        if it.get("status") == "Trading" and it.get("quoteCoin") == "USDT"
+    }
+
+def is_crypto_spot_backed(sym, spot_set):
+    if not spot_set:
+        return True
+    return (sym in spot_set) or (sym.startswith("1000") and sym[4:] in spot_set)
+
 def fetch_tickers_map():
     res = bybit_public_get("/v5/market/tickers", {"category": "linear"})
     out = {}
@@ -772,6 +785,7 @@ def place_entry_v3(sig, inst, equity, available, half_size):
 def main():
     print(f"🚀 APEX QUANT FUTURES V3 | Mode: {'LIVE' if LIVE_EXECUTION else 'DRY-RUN'} | {now_wita_str()}")
     instruments = fetch_instruments_map()
+    spot_symbols = fetch_spot_symbols()
     tickers = fetch_tickers_map()
     wallet = get_wallet()
     perf = get_performance_and_cb(wallet["equity"])
@@ -811,7 +825,12 @@ def main():
     
     excluded = set(perf["slCooldowns"].keys()) | set(active_kandang.keys())
     candidates_raw = sorted(
-        [t for t in tickers.values() if t["turnover24h"] >= 20_000_000 and t["symbol"] not in excluded],
+        [
+            t for t in tickers.values()
+            if t["turnover24h"] >= 20_000_000
+            and t["symbol"] not in excluded
+            and is_crypto_spot_backed(t["symbol"], spot_symbols)
+        ],
         key=lambda x: x["turnover24h"], reverse=True,
     )[:SCREENER_TOP_N]
 
