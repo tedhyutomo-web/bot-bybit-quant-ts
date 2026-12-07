@@ -1,5 +1,6 @@
 import { appendFileSync } from 'fs';
 import {
+  cancelOrderById,
   cancelStaleOpenOrders,
   getCoinCooldowns,
   getOpenOrders,
@@ -490,28 +491,49 @@ async function main() {
         `Skor: ${s.confidenceScore}/100 (${s.signalQualityGrade}) | Entry: ${s.entryPrice} | SL: ${s.stopLoss} | TP1: ${s.takeProfit1} | Net RRR: 1:${s.netRiskRewardRatio}`
     );
 
-    const alreadyInPair =
-      openPositions.some((p) => p.symbol === s.pair) ||
-      openOrders.some((o) => o.symbol === s.pair && !o.reduceOnly);
+    const hasOpenPosition = openPositions.some((p) => p.symbol === s.pair);
+    const existingOrder = openOrders.find(
+      (o) => o.symbol === s.pair && !o.reduceOnly && !cancelledIds.has(o.orderId)
+    );
 
-    if (
-      modeData === 'LIVE' &&
-      s.status === 'ENTRY_READY' &&
-      isTierQualified &&
-      !alreadyInPair &&
-      activeCount < BOT_RISK_CONFIG.maxConcurrentPositions
-    ) {
-      const msg = await placeLimitMakerEntry(
-        s,
-        bybitClient.getInstrument(s.pair),
-        wallet.equityUsdt,
-        wallet.availableUsdt,
-        false
-      );
-      execLogs.push(msg);
-      if (msg.startsWith('🚀') || msg.startsWith('🧪')) {
-        hasRealAction = true;
-        activeCount++;
+    if (modeData === 'LIVE' && s.status === 'ENTRY_READY' && isTierQualified && !hasOpenPosition) {
+      // Dynamic Re-Quote: jika ada order antre lama di arah sama & harga bergeser >= 0.15%, batalkan dulu
+      let readyToPlace = !existingOrder;
+      if (existingOrder) {
+        const sameDirection =
+          (existingOrder.side === 'Buy' && s.direction === 'LONG') ||
+          (existingOrder.side === 'Sell' && s.direction === 'SHORT');
+        const diffPct = Math.abs(s.entryPrice - existingOrder.price) / existingOrder.price;
+
+        if (sameDirection && diffPct >= 0.0015) {
+          const ok = await cancelOrderById(s.pair, existingOrder.orderId);
+          if (ok) {
+            cancelledIds.add(existingOrder.orderId);
+            activeCount = Math.max(0, activeCount - 1);
+            readyToPlace = true;
+            hasRealAction = true;
+            execLogs.push(
+              `🔄 [DYNAMIC RE-QUOTE] ${s.pair} order lama @ ${existingOrder.price} dibatalkan (geser ${(diffPct * 100).toFixed(2)}%), update ke @ ${s.entryPrice}`
+            );
+          }
+        }
+      }
+
+      if (readyToPlace && activeCount < BOT_RISK_CONFIG.maxConcurrentPositions) {
+        const livePrice = tickers.find((t) => t.symbol === s.pair)?.lastPrice || 0;
+        const msg = await placeLimitMakerEntry(
+          s,
+          bybitClient.getInstrument(s.pair),
+          wallet.equityUsdt,
+          wallet.availableUsdt,
+          false,
+          livePrice
+        );
+        execLogs.push(msg);
+        if (msg.startsWith('🚀') || msg.startsWith('🧪')) {
+          hasRealAction = true;
+          activeCount++;
+        }
       }
     }
   }
