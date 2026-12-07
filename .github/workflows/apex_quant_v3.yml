@@ -1,0 +1,30 @@
+name: APEX Quant Futures V3 (24/7)
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: apex-quant-v3-live
+  cancel-in-progress: false
+
+jobs:
+  run-bot:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Jalankan APEX Quant Futures V3
+        env:
+          BYBIT_API_KEY: ${{ secrets.BYBIT_API_KEY }}
+          BYBIT_API_SECRET: ${{ secrets.BYBIT_API_SECRET }}
+          BYBIT_API_BASE: ${{ secrets.BYBIT_API_BASE }}
+          RELAY_SECRET: ${{ secrets.RELAY_SECRET }}
+          GOOGLE_SHEETS_WEBHOOK_URL: ${{ secrets.GOOGLE_SHEETS_WEBHOOK_URL }}
+          ENABLE_LIVE_EXECUTION: "false" # Ubah ke "true" jika sudah siap eksekusi uang asli
+        run: python apex_quant_v3.py
