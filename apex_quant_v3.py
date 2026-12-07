@@ -2,7 +2,7 @@
 # APEX QUANT FUTURES V3 — BYBIT LINEAR PERPETUAL (100% DETERMINISTIK)
 # ==============================================================================
 # Arsitektur Asli 4 Lapisan (Zero Filter Stacking, Zero RelVol Hard-Gate):
-# 1. KOMPAS & REZIM (4H + 1H Closed Candle): EMA Sejati, Wilder ADX/ATR/RSI,
+# 1. KOMPAS & REZIM (4H EMA20 + 1H EMA50 Live Check): EMA Sejati, Wilder ADX/ATR/RSI,
 #    Choppiness Index (CHOP14), & Kaufman Efficiency Ratio (ER10).
 #    -> BULL_TREND (Hanya LONG + Relative Strength > BTC)
 #    -> BEAR_TREND (Hanya SHORT + Relative Weakness < BTC)
@@ -10,9 +10,9 @@
 # 2. ENTRY 2-ARAH SIMETRIS: 4 Hard Gate (Rezim, Value Zone <= 0.85*ATR,
 #    Anti-Falling Knife 15M/5M, Net RRR >= 1.5) + Soft Scoring 0-100 (Min 75).
 # 3. PROTEKSI MODAL: Anti-Distorsi Min-Order (Skip jika risiko SL > 3% ekuitas),
-#    Circuit Breaker (2 SL = Half-Size, 3 SL / Daily -4% = Jeda 12 Jam),
+#    Circuit Breaker (2 SL = Half-Size, 3 SL / Daily -4% = Jeda 8 Jam),
 #    Cooldown SL 8 Jam, & Post-TP EMA7 Pullback Reset.
-# 4. EKSEKUSI & EXIT WR > 50%: Top-of-Book PostOnly (1 tick dr fresh price),
+# 4. EKSEKUSI & EXIT WR > 50%: Top-of-Book PostOnly (bid1/ask1 + 1x retry),
 #    SL 1.3x ATR15M (0.8%-1.8%), TP1 1.65R, & Profit Lock MFE 2-Tahap.
 # ==============================================================================
 
@@ -41,11 +41,13 @@ MAX_CONCURRENT_POSITIONS = 2
 MIN_ORDER_VALUE_USDT = 6.0
 MAX_SAFE_LEVERAGE = 10
 MAX_RISK_PER_TRADE_PCT = 0.03      # Skip koin jika min-order SL > 3% ekuitas
-DAILY_LOSS_LIMIT_PCT = -0.04       # Rugi harian <= -4% -> Circuit Breaker 12 jam
+DAILY_LOSS_LIMIT_PCT = -0.04       # Rugi harian <= -4% -> Circuit Breaker 8 jam
 COOLING_OFF_HOURS = 8.0
 SL_COOLDOWN_HOURS = 8.0
 MIN_SCORE_ENTRY = 75.0
+EXCELLENT_SCORE = 88.0
 SCREENER_TOP_N = 10
+KETINGGALAN_KERETA_PCT = 0.006    # Batal order antre jika harga lari >= 0.60%
 
 # ==============================================================================
 # UTILITAS WAKTU & API BYBIT V5
@@ -122,7 +124,7 @@ def round_step(value, step):
     if step <= 0:
         return str(value)
     dec = max(0, int(round(-math.log10(step))))
-    val = math.floor(value / step) * step
+    val = math.floor(value / step + 1e-9) * step
     return f"{val:.{dec}f}"
 
 # ==============================================================================
@@ -284,9 +286,9 @@ def fetch_tickers_map():
         sym = t.get("symbol", "")
         if not sym.endswith("USDT"):
             continue
-        bid = float(t.get("bid1Price") or t.get("lastPrice") or 0)
-        ask = float(t.get("ask1Price") or t.get("lastPrice") or 0)
         last = float(t.get("lastPrice") or 0)
+        bid = float(t.get("bid1Price") or last or 0)
+        ask = float(t.get("ask1Price") or last or 0)
         spread = (ask - bid) / bid if bid > 0 else 1.0
         out[sym] = {
             "symbol": sym,
@@ -299,14 +301,26 @@ def fetch_tickers_map():
         }
     return out
 
-def get_fresh_price(symbol, fallback):
+def get_fresh_tob(symbol, fallback_last, fallback_bid=0.0, fallback_ask=0.0):
     res = bybit_public_get("/v5/market/tickers", {"category": "linear", "symbol": symbol})
     lst = res.get("list", [])
     if lst:
-        p = float(lst[0].get("lastPrice") or 0)
-        if p > 0:
-            return p
-    return fallback
+        row = lst[0]
+        last = float(row.get("lastPrice") or fallback_last or 0)
+        bid = float(row.get("bid1Price") or last or fallback_bid or 0)
+        ask = float(row.get("ask1Price") or last or fallback_ask or 0)
+        if last > 0:
+            return {
+                "last": last,
+                "bid": bid if bid > 0 else last,
+                "ask": ask if ask > 0 else last,
+            }
+    last = fallback_last or 0.0
+    return {
+        "last": last,
+        "bid": fallback_bid if fallback_bid > 0 else last,
+        "ask": fallback_ask if fallback_ask > 0 else last,
+    }
 
 # ==============================================================================
 # AKUN, PERFORMA, CIRCUIT BREAKER & MANAJEMEN POSISI
@@ -320,8 +334,6 @@ def get_wallet(fallback=INITIAL_CAPITAL_USDT):
     eq = float(usdt.get("equity") or usdt.get("walletBalance") or fallback)
     av = float(acct.get("totalAvailableBalance") or eq)
     return {"equity": eq if eq > 0 else fallback, "available": max(0.0, av)}
-
-EXCELLENT_SCORE = 88.0
 
 def classify_coin_tier(symbol, stat, released_kandang):
     wins = stat["wins"] if stat else 0
@@ -615,7 +627,7 @@ def analyze_coin_v3(symbol, ticker, btc_1h_c, last_trade):
     k15 = fetch_klines(symbol, 15, 100)
     k5 = fetch_klines(symbol, 5, 60)
     if not (k4h and k1h and k15 and k5):
-        return {"symbol": symbol, "status": "NO_DATA", "reason": "Data OHLC tidak lengkap", "score": 0}
+        return {"symbol": symbol, "direction": "-", "status": "NO_DATA", "reason": "Data OHLC tidak lengkap", "score": 0}
 
     # Gunakan CLOSED CANDLE ([:-1]) untuk seluruh perhitungan struktur
     c4, h4, l4 = k4h["c"][:-1], k4h["h"][:-1], k4h["l"][:-1]
@@ -624,28 +636,28 @@ def analyze_coin_v3(symbol, ticker, btc_1h_c, last_trade):
     o5, h5, l5, c5 = k5["o"][:-1], k5["h"][:-1], k5["l"][:-1], k5["c"][:-1]
 
     # --- LAPISAN 1: DETEKSI REZIM 4H & 1H ---
-    ema50_4h = ema_series(c4, 20)[-1]
+    ema20_4h = ema_series(c4, 20)[-1]
     ema50_1h = ema_series(c1, 50)[-1]
     adx_1h, pdi_1h, mdi_1h = calc_adx_di(h1, l1, c1, 14)
     chop_1h = calc_chop(h1, l1, c1, 14)
     er_1h = calc_er(c1, 10)
 
     if adx_1h < 18 or chop_1h > 55 or er_1h < 0.25:
-        return {"symbol": symbol, "status": "CHOPPY", "reason": f"Pasar 1H choppy (ADX:{adx_1h}, CHOP:{chop_1h}, ER:{er_1h})", "score": 0}
+        return {"symbol": symbol, "direction": "-", "status": "CHOPPY", "reason": f"Pasar 1H choppy (ADX:{adx_1h}, CHOP:{chop_1h}, ER:{er_1h})", "score": 0}
 
     price = ticker["lastPrice"]
-    if price > ema50_4h and price > ema50_1h and pdi_1h > mdi_1h:
+    if price > ema20_4h and price > ema50_1h and pdi_1h > mdi_1h:
         direction = "LONG"
-    elif price < ema50_4h and price < ema50_1h and mdi_1h > pdi_1h:
+    elif price < ema20_4h and price < ema50_1h and mdi_1h > pdi_1h:
         direction = "SHORT"
     else:
-        return {"symbol": symbol, "status": "NO_TREND", "reason": "4H & 1H tidak searah", "score": 0}
+        return {"symbol": symbol, "direction": "-", "status": "NO_TREND", "reason": "4H & 1H tidak searah", "score": 0}
 
     # Cek Post-TP EMA7 Pullback Reset (< 6 jam)
     if last_trade and last_trade["status"] == "TP" and last_trade["side"] == direction:
         if (time.time() * 1000 - last_trade["ts"]) < 6 * 3_600_000:
             if not has_post_tp_ema7_pullback(k15, last_trade["ts"], direction):
-                return {"symbol": symbol, "status": "WAIT_PULLBACK", "reason": "Baru TP arah sama, tunggu sentuh EMA7 15m", "score": 0}
+                return {"symbol": symbol, "direction": direction, "status": "WAIT_PULLBACK", "reason": "Baru TP arah sama, tunggu sentuh EMA7 15m", "score": 0}
 
     # --- LAPISAN 2: HARD GATE VALUE ZONE & ANTI-FALLING KNIFE ---
     ema7_15 = ema_series(c15, 7)[-1]
@@ -658,7 +670,7 @@ def analyze_coin_v3(symbol, ticker, btc_1h_c, last_trade):
     # Hard Gate 2: Value Zone (Anti-Pucuk <= 0.85 * ATR dari EMA14/20 15M)
     dist_ema = min(abs(price - ema14_15), abs(price - ema20_15))
     if dist_ema > atr_15 * 0.85:
-        return {"symbol": symbol, "status": "OVEREXTENDED", "reason": f"Jauh dari Value Zone EMA14/20 ({dist_ema/atr_15:.2f}x ATR)", "score": 0}
+        return {"symbol": symbol, "direction": direction, "status": "OVEREXTENDED", "reason": f"Jauh dari Value Zone EMA14/20 ({dist_ema/atr_15:.2f}x ATR)", "score": 0}
 
     # Hard Gate 3: Sensor Anti-Falling Knife (15M atau 5M wajib struktur + body >= 60% + reclaim EMA7)
     def strong_candle(o, h, l, c, d):
@@ -669,7 +681,7 @@ def analyze_coin_v3(symbol, ticker, btc_1h_c, last_trade):
 
     reclaim_ok = (c15[-1] >= ema7_15) if direction == "LONG" else (c15[-1] <= ema7_15)
     if not ((strong_candle(o15, h15, l15, c15, direction) or strong_candle(o5, h5, l5, c5, direction)) and reclaim_ok):
-        return {"symbol": symbol, "status": "WAIT_TRIGGER", "reason": "Belum ada pantulan body >= 60% & reclaim EMA7", "score": 0}
+        return {"symbol": symbol, "direction": direction, "status": "WAIT_TRIGGER", "reason": "Belum ada pantulan body >= 60% & reclaim EMA7", "score": 0}
 
     # --- SOFT SCORING (0 - 100 POIN, ZERO FILTER STACKING) ---
     score = 0.0
@@ -712,6 +724,8 @@ def analyze_coin_v3(symbol, ticker, btc_1h_c, last_trade):
         "status": status,
         "score": round(score, 1),
         "entry": price,
+        "bid": ticker.get("bid", price),
+        "ask": ticker.get("ask", price),
         "sl": sl_price,
         "tp1": tp1_price,
         "slPct": sl_pct,
@@ -721,31 +735,39 @@ def analyze_coin_v3(symbol, ticker, btc_1h_c, last_trade):
 # ==============================================================================
 # EKSEKUSI TOP-OF-BOOK POSTONLY + GUARD ANTI-DISTORSI RISIKO
 # ==============================================================================
+def _compute_tob_entry(tob, direction, tick, fallback_offset_ticks=0):
+    if direction == "LONG":
+        anchor = tob["bid"] if tob["bid"] > 0 else tob["last"]
+        return anchor - (tick * fallback_offset_ticks)
+    anchor = tob["ask"] if tob["ask"] > 0 else tob["last"]
+    return anchor + (tick * fallback_offset_ticks)
+
 def place_entry_v3(sig, inst, equity, available, half_size):
     sym = sig["symbol"]
-    side = "Buy" if sig["direction"] == "LONG" else "Sell"
+    is_long = sig["direction"] == "LONG"
+    side = "Buy" if is_long else "Sell"
     tick = inst["tickSize"]
     qty_step = inst["qtyStep"]
 
-    fresh = get_fresh_price(sym, sig["entry"])
-    entry = (fresh - tick) if sig["direction"] == "LONG" else (fresh + tick)
+    tob = get_fresh_tob(sym, sig["entry"], sig.get("bid", 0.0), sig.get("ask", 0.0))
+    entry = _compute_tob_entry(tob, sig["direction"], tick, fallback_offset_ticks=0)
     sl, tp1 = sig["sl"], sig["tp1"]
 
-    if (sig["direction"] == "LONG" and not (sl < entry < tp1)) or (sig["direction"] == "SHORT" and not (tp1 < entry < sl)):
-        return f"⏭️ [SKIP BRACKET] {sym} harga live terlalu dekat SL/TP1"
+    if (is_long and not (sl < entry < tp1)) or ((not is_long) and not (tp1 < entry < sl)):
+        return f"⏭️ [SKIP BRACKET] {sym} harga Top-of-Book terlalu dekat SL/TP1"
 
-    alloc = (0.35 if sig["score"] >= 88 else 0.25) * (0.5 if half_size else 1.0)
+    alloc = (0.35 if sig["score"] >= EXCELLENT_SCORE else 0.25) * (0.5 if half_size else 1.0)
     target_margin = min(equity * alloc, available * 0.90)
 
-    min_qty_usd = math.ceil(MIN_ORDER_VALUE_USDT / entry / qty_step) * qty_step
+    min_qty_usd = math.ceil(MIN_ORDER_VALUE_USDT / entry / qty_step - 1e-9) * qty_step
     min_req_qty = max(inst["minOrderQty"], min_qty_usd)
     min_notional = min_req_qty * entry
 
-    raw_lev = math.ceil(min_notional / target_margin) if target_margin > 0 else 1
+    raw_lev = math.ceil(min_notional / target_margin - 1e-9) if target_margin > 0 else 1
     lev = max(1, min(raw_lev, int(inst["maxLeverage"]), MAX_SAFE_LEVERAGE))
 
     notional = max(min_notional, target_margin * lev)
-    qty = max(min_req_qty, math.floor(notional / entry / qty_step) * qty_step)
+    qty = max(min_req_qty, math.floor(notional / entry / qty_step + 1e-9) * qty_step)
     actual_notional = qty * entry
     req_margin = actual_notional / lev
 
@@ -764,19 +786,35 @@ def place_entry_v3(sig, inst, equity, available, half_size):
     tp_str = round_step(tp1, tick)
 
     if not LIVE_EXECUTION:
-        return f"🧪 [DRY-RUN V3] {side} {sym} @ {entry_str} | Qty:{qty_str} (~${actual_notional:.2f}, {lev}x) | SL:{sl_str} TP1:{tp_str}"
+        return f"🧪 [DRY-RUN V3 TOB] {side} {sym} @ {entry_str} (Bid:{tob['bid']}/Ask:{tob['ask']}) | Qty:{qty_str} (~${actual_notional:.2f}, {lev}x) | SL:{sl_str} TP1:{tp_str}"
 
     bybit_signed_req("POST", "/v5/account/set-margin-mode", {"setMarginMode": "ISOLATED_MARGIN"})
     bybit_signed_req("POST", "/v5/position/set-leverage", {
         "category": "linear", "symbol": sym, "buyLeverage": str(lev), "sellLeverage": str(lev)
     })
-    res = bybit_signed_req("POST", "/v5/order/create", {
+
+    order_payload = {
         "category": "linear", "symbol": sym, "side": side, "orderType": "Limit",
         "qty": qty_str, "price": entry_str, "timeInForce": "PostOnly",
         "stopLoss": sl_str, "takeProfit": tp_str, "tpslMode": "Full",
-    })
+    }
+    res = bybit_signed_req("POST", "/v5/order/create", order_payload)
     if res["ok"]:
-        return f"🚀 [LIVE V3 #{res['result'].get('orderId')}] {side} {sym} @ {entry_str} (Qty:{qty_str}, {lev}x, SL:{sl_str}, TP1:{tp_str})"
+        return f"🚀 [LIVE V3 TOB #{res['result'].get('orderId')}] {side} {sym} @ {entry_str} (Qty:{qty_str}, {lev}x, SL:{sl_str}, TP1:{tp_str})"
+
+    # 1x Auto-Retry Top-of-Book (1 tick di belakang) jika PostOnly tertolak pergerakan cepat
+    msg_low = str(res.get("retMsg", "")).lower()
+    if "postonly" in msg_low or "post only" in msg_low or "would cross" in msg_low or "170193" in msg_low:
+        tob2 = get_fresh_tob(sym, sig["entry"], tob["bid"], tob["ask"])
+        entry2 = _compute_tob_entry(tob2, sig["direction"], tick, fallback_offset_ticks=1)
+        if (is_long and sl < entry2 < tp1) or ((not is_long) and tp1 < entry2 < sl):
+            entry2_str = round_step(entry2, tick)
+            order_payload["price"] = entry2_str
+            res2 = bybit_signed_req("POST", "/v5/order/create", order_payload)
+            if res2["ok"]:
+                return f"🚀 [LIVE V3 TOB-RETRY #{res2['result'].get('orderId')}] {side} {sym} @ {entry2_str} (Qty:{qty_str}, {lev}x, SL:{sl_str}, TP1:{tp_str})"
+            return f"⚠️ [GAGAL ORDER RETRY] {sym}: {res2['retMsg']}"
+
     return f"⚠️ [GAGAL ORDER] {sym}: {res['retMsg']}"
 
 # ==============================================================================
@@ -793,16 +831,22 @@ def main():
     open_orders = get_open_orders()
 
     exec_logs = []
-    # 1. Bersihkan order antre > 20 menit
+    # 1. Bersihkan order antre > 20 menit atau sudah ketinggalan kereta (>= 0.60%)
     now_ms = int(time.time() * 1000)
     active_pending = []
     for o in open_orders:
         if o["reduceOnly"]:
             continue
         age_m = (now_ms - o["createdTime"]) / 60_000 if o["createdTime"] > 0 else 0
-        if age_m >= 20:
+        cur_p = tickers.get(o["symbol"], {}).get("lastPrice", 0)
+        away_pct = 0.0
+        if cur_p > 0 and o["price"] > 0:
+            away_pct = ((cur_p - o["price"]) / o["price"]) if o["side"] == "Buy" else ((o["price"] - cur_p) / o["price"])
+
+        if age_m >= 20 or away_pct >= KETINGGALAN_KERETA_PCT:
+            alasan = f"TIMEOUT {age_m:.0f}m" if age_m >= 20 else f"KETINGGALAN KERETA {away_pct*100:.2f}%"
             if cancel_order(o["symbol"], o["orderId"]):
-                exec_logs.append(f"🧹 [BATAL TIMEOUT] {o['symbol']} #{o['orderId']} ({age_m:.0f}m)")
+                exec_logs.append(f"🧹 [BATAL {alasan}] {o['symbol']} #{o['orderId']}")
                 continue
         active_pending.append(o)
 
@@ -821,8 +865,7 @@ def main():
     coin_tier_map = {s: classify_coin_tier(s, coin_stat_map.get(s), released_kandang) for s in set(coin_stat_map) | released_kandang}
     vip_symbols = [s for s, t in coin_tier_map.items() if t == "VIP"]
 
-    # 3. Screener Top 10 Likuid (bebas cooldown SL)
-    
+    # 3. Screener Top 10 Likuid Kripto Murni (bebas cooldown SL & Kandang aktif)
     excluded = set(perf["slCooldowns"].keys()) | set(active_kandang.keys())
     candidates_raw = sorted(
         [
@@ -853,12 +896,13 @@ def main():
 
     ready = sorted([r for r in results if r["status"] == "ENTRY_READY"], key=lambda x: x["score"], reverse=True)
 
-    # 4. Eksekusi (Patuhi Circuit Breaker & Slot Preemption)
+    # 4. Eksekusi (Patuhi Circuit Breaker, Kasta & Slot Preemption)
     ready.sort(key=lambda r: (get_priority_rank(coin_tier_map.get(r["symbol"], "NORMAL"), r["score"]), -r["score"]))
     if perf["coolingActive"]:
         exec_logs.append(f"🧊 [CIRCUIT BREAKER] Jeda {perf['coolingHoursLeft']:.1f}j (ConsecSL:{perf['consecLosses']}, Today:${perf['todayPnl']:.2f})")
     else:
         active_cnt = len(positions) + len(active_pending)
+        free_avail = wallet["available"]
         for sig in ready:
             sym = sig["symbol"]
             tier = coin_tier_map.get(sym, "NORMAL")
@@ -866,7 +910,11 @@ def main():
                 (sig["score"] >= EXCELLENT_SCORE and len(ready) == 1) if tier == "EX_KANDANG"
                 else (sig["score"] >= EXCELLENT_SCORE if tier == "PRE_KANDANG" else True)
             )
-            if not is_tier_ok or any(p["symbol"] == sym for p in positions):
+            if (
+                not is_tier_ok
+                or any(p["symbol"] == sym for p in positions)
+                or any(o["symbol"] == sym for o in active_pending)
+            ):
                 continue
             if active_cnt >= MAX_CONCURRENT_POSITIONS and active_pending:
                 old = active_pending.pop(0)
@@ -875,16 +923,18 @@ def main():
                     has_real_action = True
                     exec_logs.append(f"♻️ [SLOT PREEMPTION] Batal {old['symbol']} demi {sym} ({sig['score']}/100)")
             if active_cnt < MAX_CONCURRENT_POSITIONS:
-                msg = place_entry_v3(sig, instruments[sym], wallet["equity"], wallet["available"], perf["halfSize"])
+                msg = place_entry_v3(sig, instruments[sym], wallet["equity"], free_avail, perf["halfSize"])
                 exec_logs.append(msg)
                 if msg.startswith(("🚀", "🧪")):
                     active_cnt += 1
                     has_real_action = True
+                    alloc_used = (0.35 if sig["score"] >= EXCELLENT_SCORE else 0.25) * (0.5 if perf["halfSize"] else 1.0)
+                    free_avail = max(0.0, free_avail - (wallet["equity"] * alloc_used))
 
     # 5. Output Log & GitHub Step Summary
     print(f"💰 Saldo: ${wallet['equity']:.2f} (Free: ${wallet['available']:.2f}) | WR: {perf['wr']:.1f}% ({perf['wins']}W/{perf['losses']}L)")
     for r in results:
-        print(f"  - {r['symbol']}: [{r['status']}] Skor {r['score']} | {r['reason']}")
+        print(f"  - {r['symbol']} ({r.get('direction', '-')}): [{r['status']}] Skor {r['score']} | {r['reason']}")
     for l in exec_logs:
         print(" ", l)
 
@@ -894,8 +944,11 @@ def main():
             f"### 🤖 APEX QUANT FUTURES V3 ({now_wita_str()})",
             f"- **Saldo:** `${wallet['equity']:.2f}` (Free: `${wallet['available']:.2f}`) | **WR (50 Trade):** `{perf['wr']:.1f}%` (`{perf['wins']}W/{perf['losses']}L`)",
             f"- **Today PnL:** `${perf['todayPnl']:+.2f}` | **CB:** `{'COOLING ' + str(round(perf['coolingHoursLeft'],1)) + 'j' if perf['coolingActive'] else 'AMAN'}`",
-            "", "| Pair | Kasta | Status | Skor | Diagnosa |", "| :--- | :---: | :---: | :---: | :--- |",
-            *[f"| {r['symbol']} | {get_tier_badge(coin_tier_map.get(r['symbol'], 'NORMAL'))} | {r['status']} | {r['score']} | {r['reason']} |" for r in results],
+            "", "| Pair | Kasta | Arah | Status | Skor | Diagnosa |", "| :--- | :---: | :---: | :---: | :---: | :--- |",
+            *[
+                f"| {r['symbol']} | {get_tier_badge(coin_tier_map.get(r['symbol'], 'NORMAL'))} | {r.get('direction', '-')} | {r['status']} | {r['score']} | {r['reason']} |"
+                for r in results
+            ],
             "", "#### ⚡ Log Aksi", *[f"- {l}" for l in (exec_logs or ["Tidak ada aksi baru"])], "\n",
         ]
         with open(summary_path, "a", encoding="utf-8") as f:
@@ -912,10 +965,12 @@ def main():
             "aksi": " | ".join([l for l in exec_logs if not l.startswith("📌")]),
             "sinyal_layak": len(ready),
             "daftar_sinyal": [
-                {"pair": r["symbol"], "dir": r["direction"], "status": r["status"], "skor": r["score"],
-                 "entry": r["entry"], "sl": r["sl"], "tp1": r["tp1"],
-                 "tp2": r["entry"] * (1 + r["slPct"] * 2.65) if r["direction"] == "LONG" else r["entry"] * (1 - r["slPct"] * 2.65),
-                 "netRRR": 1.65}
+                {
+                    "pair": r["symbol"], "dir": r["direction"], "status": r["status"], "skor": r["score"],
+                    "entry": r["entry"], "sl": r["sl"], "tp1": r["tp1"],
+                    "tp2": r["entry"] * (1 + r["slPct"] * 2.65) if r["direction"] == "LONG" else r["entry"] * (1 - r["slPct"] * 2.65),
+                    "netRRR": 1.65,
+                }
                 for r in ready
             ],
         })
