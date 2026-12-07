@@ -875,8 +875,8 @@ def main():
             f"### 🤖 APEX QUANT FUTURES V3 ({now_wita_str()})",
             f"- **Saldo:** `${wallet['equity']:.2f}` (Free: `${wallet['available']:.2f}`) | **WR (50 Trade):** `{perf['wr']:.1f}%` (`{perf['wins']}W/{perf['losses']}L`)",
             f"- **Today PnL:** `${perf['todayPnl']:+.2f}` | **CB:** `{'COOLING ' + str(round(perf['coolingHoursLeft'],1)) + 'j' if perf['coolingActive'] else 'AMAN'}`",
-            "", "| Pair | Status | Skor | Diagnosa |", "| :--- | :---: | :---: | :--- |",
-            *[f"| {r['symbol']} | {r['status']} | {r['score']} | {r['reason']} |" for r in results],
+            "", "| Pair | Kasta | Status | Skor | Diagnosa |", "| :--- | :---: | :---: | :---: | :--- |",
+            *[f"| {r['symbol']} | {get_tier_badge(coin_tier_map.get(r['symbol'], 'NORMAL'))} | {r['status']} | {r['score']} | {r['reason']} |" for r in results],
             "", "#### ⚡ Log Aksi", *[f"- {l}" for l in (exec_logs or ["Tidak ada aksi baru"])], "\n",
         ]
         with open(summary_path, "a", encoding="utf-8") as f:
