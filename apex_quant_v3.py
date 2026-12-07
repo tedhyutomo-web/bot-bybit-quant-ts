@@ -93,7 +93,7 @@ def bybit_signed_req(method, path, params=None):
         body = None
         extra_h = {}
     else:
-        payload = json.dumps(params)
+        payload = json.dumps(params, separators=(",", ":"))
         url = f"{BYBIT_BASE}{path}"
         body = payload.encode("utf-8")
         extra_h = {"Content-Type": "application/json"}
