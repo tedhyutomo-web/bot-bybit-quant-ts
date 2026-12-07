@@ -462,7 +462,7 @@ async function main() {
         instrument: bybitClient.getInstrument(symbol),
         mtf,
         riskConfig: BOT_RISK_CONFIG,
-        currentOpenPositions: openPositions.length + openOrders.filter((o) => !o.reduceOnly).length,
+        currentOpenPositions: openPositions.length,
         todayRealizedLossPct: 0,
       })
     );
@@ -569,6 +569,24 @@ async function main() {
         }
       }
 
+      // Slot Preemption: jika slot penuh karena order antre koin lain, batalkan antrean lama demi sinyal baru yang ENTRY_READY
+      if (readyToPlace && activeCount >= BOT_RISK_CONFIG.maxConcurrentPositions) {
+        const otherPendingOrder = openOrders.find(
+          (o) => o.symbol !== s.pair && !o.reduceOnly && !cancelledIds.has(o.orderId)
+        );
+        if (otherPendingOrder) {
+          const ok = await cancelOrderById(otherPendingOrder.symbol, otherPendingOrder.orderId);
+          if (ok) {
+            cancelledIds.add(otherPendingOrder.orderId);
+            activeCount = Math.max(0, activeCount - 1);
+            hasRealAction = true;
+            execLogs.push(
+              `♻️ [SLOT PREEMPTION] Batalkan antrean lama ${otherPendingOrder.symbol} @ ${otherPendingOrder.price} demi sinyal baru ${s.pair} (${s.confidenceScore}/100)`
+            );
+          }
+        }
+      }
+      
       if (readyToPlace && activeCount < BOT_RISK_CONFIG.maxConcurrentPositions) {
         const livePrice = tickers.find((t) => t.symbol === s.pair)?.lastPrice || 0;
         const msg = await placeLimitMakerEntry(
