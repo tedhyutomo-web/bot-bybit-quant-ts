@@ -26,6 +26,61 @@ const TIMEFRAMES: Timeframe[] = ['240', '60', '15', '5', '3', '1'];
 const INITIAL_CAPITAL_USDT = 11.7;
 const MIN_EXECUTION_SCORE = 80;
 
+const EXCELLENT_SCORE = 90;
+
+type CoinTier = 'VIP' | 'PRE_VIP' | 'NORMAL' | 'PRE_KANDANG' | 'EX_KANDANG';
+type CoinStat = PerformanceStats['byCoin'][number];
+
+function classifyCoinTier(
+  symbol: string,
+  stat: CoinStat | undefined,
+  releasedKandang: Set<string>
+): CoinTier {
+  const wins = stat?.wins ?? 0;
+  const losses = stat?.losses ?? 0;
+  const winRatePct = stat?.winRatePct ?? 0;
+  const netPnl = stat?.netPnlUsdt ?? 0;
+  const netWin = wins - losses;
+  const netLoss = losses - wins;
+
+  // 1. Koin yang pernah masuk Kandang & masa tahanannya sudah habis
+  if (releasedKandang.has(symbol)) {
+    if (netLoss >= 2) return 'EX_KANDANG';
+    if (netLoss === 1) return 'PRE_KANDANG';
+    // Jika netLoss <= 0 (sudah seimbang/positif), status Ex-Kandang otomatis tereset ke bawah
+  }
+
+  // 2. VIP: Net Win >= 3, WR >= 70%, Net PnL > 0
+  if (netWin >= 3 && winRatePct >= 70 && netPnl > 0) return 'VIP';
+
+  // 3. Pre-VIP: Net Win >= 2, WR >= 60%, Net PnL > 0
+  if (netWin >= 2 && winRatePct >= 60 && netPnl > 0) return 'PRE_VIP';
+
+  // 4. Pre-Kandang awal: khusus koin yang memulai karir dengan 0W/1L
+  if (wins === 0 && losses === 1) return 'PRE_KANDANG';
+
+  return 'NORMAL';
+}
+
+function getTierBadge(tier: CoinTier): string {
+  if (tier === 'VIP') return '👑 VIP';
+  if (tier === 'PRE_VIP') return '⭐ Pre-VIP';
+  if (tier === 'PRE_KANDANG') return '⚠️ Pre-Kandang';
+  if (tier === 'EX_KANDANG') return '🔓 Ex-Kandang';
+  return 'Normal';
+}
+
+function getPriorityRank(tier: CoinTier, score: number): number {
+  if (tier === 'VIP' && score >= MIN_EXECUTION_SCORE) return 1;
+  if (tier === 'PRE_VIP' && score >= EXCELLENT_SCORE) return 2;
+  if (tier === 'NORMAL' && score >= EXCELLENT_SCORE) return 3;
+  if (tier === 'PRE_VIP' && score >= MIN_EXECUTION_SCORE) return 4;
+  if (tier === 'NORMAL' && score >= MIN_EXECUTION_SCORE) return 5;
+  if (tier === 'PRE_KANDANG' && score >= EXCELLENT_SCORE) return 6;
+  if (tier === 'EX_KANDANG' && score >= EXCELLENT_SCORE) return 7;
+  return 8;
+}
+
 async function sendToGoogleSheets(payload: Record<string, unknown>) {
   const webhook = process.env.GOOGLE_SHEETS_WEBHOOK_URL?.trim();
   if (!webhook) return;
@@ -43,24 +98,33 @@ async function sendToGoogleSheets(payload: Record<string, unknown>) {
 }
 
 async function fetchKandangFromSheets() {
-  const result = new Map<string, { level: number; sisaHari: number }>();
+  const activeKandang = new Map<string, { level: number; sisaHari: number }>();
+  const releasedKandang = new Set<string>();
   const webhook = process.env.GOOGLE_SHEETS_WEBHOOK_URL?.trim();
-  if (!webhook) return result;
+  if (!webhook) return { activeKandang, releasedKandang };
   try {
     const res = await fetch(webhook, { method: 'GET', signal: AbortSignal.timeout(10_000) });
     const json = (await res.json()) as {
       ok?: boolean;
       activeKandang?: Array<{ symbol: string; level: number; sisaHari: number }>;
+      releasedKandang?: string[];
     };
-    if (json.ok && Array.isArray(json.activeKandang)) {
-      for (const item of json.activeKandang) {
-        result.set(item.symbol, { level: item.level, sisaHari: item.sisaHari });
+    if (json.ok) {
+      if (Array.isArray(json.activeKandang)) {
+        for (const item of json.activeKandang) {
+          activeKandang.set(item.symbol, { level: item.level, sisaHari: item.sisaHari });
+        }
+      }
+      if (Array.isArray(json.releasedKandang)) {
+        for (const sym of json.releasedKandang) {
+          releasedKandang.add(sym);
+        }
       }
     }
   } catch (err) {
     console.error('⚠️ Gagal baca Kandang_Koin (lanjut tanpa blokir kandang):', err);
   }
-  return result;
+  return { activeKandang, releasedKandang };
 }
 
 async function syncKandangToSheets(byCoin: PerformanceStats['byCoin']) {
@@ -107,6 +171,8 @@ function writeGitHubStepSummary(params: {
   actionable: TradingSignal[];
   rejectedOrBlocked: TradingSignal[];
   execLogs: string[];
+  coinTierMap: Map<string, CoinTier>;
+  totalEntryReadyCount: number;
 }) {
   const summaryPath = process.env.GITHUB_STEP_SUMMARY?.trim();
   if (!summaryPath) return;
@@ -121,6 +187,8 @@ function writeGitHubStepSummary(params: {
     actionable,
     rejectedOrBlocked,
     execLogs,
+    coinTierMap,
+    totalEntryReadyCount,
   } = params;
   const waktuWita = new Date().toLocaleString('sv-SE', { timeZone: 'Asia/Makassar' }) + ' WITA';
   const perCoinStr =
@@ -151,13 +219,22 @@ function writeGitHubStepSummary(params: {
       : '- Tidak ada posisi aktif (Cash is King)';
 
   const radarLines = [
-    ...actionable.map(
-      (s) =>
-        `| ${s.pair} | ${s.direction} | ${s.confidenceScore}/100 (${s.signalQualityGrade}) | ${s.status} | ${s.confidenceScore >= MIN_EXECUTION_SCORE ? '✅ LOLOS' : `⏭️ Skor < ${MIN_EXECUTION_SCORE}`} |`
-    ),
+    ...actionable.map((s) => {
+      const tier = coinTierMap.get(s.pair) ?? 'NORMAL';
+      let diag = '✅ LOLOS';
+      if (s.confidenceScore < MIN_EXECUTION_SCORE) {
+        diag = `⏭️ Skor < ${MIN_EXECUTION_SCORE}`;
+      } else if (tier === 'PRE_KANDANG' && s.confidenceScore < EXCELLENT_SCORE) {
+        diag = `⛔ Pre-Kandang wajib ≥ ${EXCELLENT_SCORE}`;
+      } else if (tier === 'EX_KANDANG' && (s.confidenceScore < EXCELLENT_SCORE || totalEntryReadyCount !== 1)) {
+        diag = `⛔ Ex-Kandang wajib ≥ ${EXCELLENT_SCORE} & satu-satunya siap`;
+      }
+      return `| ${s.pair} | ${getTierBadge(tier)} | ${s.direction} | ${s.confidenceScore}/100 (${s.signalQualityGrade}) | ${s.status} | ${diag} |`;
+    }),
     ...rejectedOrBlocked.map((r) => {
+      const tier = coinTierMap.get(r.pair) ?? 'NORMAL';
       const reason = r.stopConditionReason || r.riskValidation.vetoReasons[0] || 'Belum memenuhi syarat';
-      return `| ${r.pair} | ${r.direction} | ${r.confidenceScore}/100 | ${r.status} | ❌ ${reason} |`;
+      return `| ${r.pair} | ${getTierBadge(tier)} | ${r.direction} | ${r.confidenceScore}/100 | ${r.status} | ❌ ${reason} |`;
     }),
   ].join('\n');
 
@@ -176,8 +253,8 @@ function writeGitHubStepSummary(params: {
     posLines,
     ``,
     `#### 📡 Radar Diagnosa Koin`,
-    `| Pair | Arah | Skor | Status | Diagnosa |`,
-    `| :--- | :---: | :---: | :---: | :--- |`,
+    `| Pair | Kasta | Arah | Skor | Status | Diagnosa |`,
+    `| :--- | :---: | :---: | :---: | :---: | :--- |`,
     radarLines,
     ``,
     `#### ⚡ Log Aksi`,
@@ -282,10 +359,10 @@ async function main() {
     maxLeverage: 10, // Selaras dengan Gate 8 (BALANCED)
   };
 
-  // 2D. Sinkronisasi & ambil daftar koin yang sedang dikandangkan (Google Sheets)
+  // 2D. Sinkronisasi & ambil daftar koin Kandang + Ex-Kandang (Google Sheets)
   await syncTradesToSheets(perf.recentTrades);
   await syncKandangToSheets(perf.byCoin);
-  const kandangMap = await fetchKandangFromSheets();
+  const { activeKandang: kandangMap, releasedKandang } = await fetchKandangFromSheets();
   if (kandangMap.size > 0) {
     const kList = Array.from(kandangMap.entries())
       .map(([sym, info]) => `${sym} (Lv.${info.level}, sisa ${info.sisaHari}h)`)
@@ -293,13 +370,37 @@ async function main() {
     console.log(`🔒 Koin di Kandang (diblokir dari Screener): ${kList}`);
   }
 
-  // 3. Dynamic Screener: kecualikan koin cooldown 8 jam + koin di Kandang
+  // Petakan statistik & Kasta tiap koin secara deterministik
+  const coinStatMap = new Map<string, CoinStat>();
+  const coinTierMap = new Map<string, CoinTier>();
+  const vipSymbols: string[] = [];
+
+  for (const c of perf.byCoin) {
+    coinStatMap.set(c.symbol, c);
+    const tier = classifyCoinTier(c.symbol, c, releasedKandang);
+    coinTierMap.set(c.symbol, tier);
+    if (tier === 'VIP') vipSymbols.push(c.symbol);
+  }
+  for (const sym of releasedKandang) {
+    if (!coinTierMap.has(sym)) {
+      coinTierMap.set(sym, classifyCoinTier(sym, coinStatMap.get(sym), releasedKandang));
+    }
+  }
+
+  // 3. Dynamic Screener (Top 10) + Koin VIP selalu ikut di-scan (kecuali cooldown/kandang)
   const excludedSymbols = new Set<string>([
     ...coinCooldowns.keys(),
     ...kandangMap.keys(),
   ]);
-  const screenedSymbols = await bybitClient.getScreenedSymbols(SCREENER_TOP_N, excludedSymbols);
-  console.log(`🔎 Dynamic Screener Top ${screenedSymbols.length}: ${screenedSymbols.join(', ')}`);
+  const baseScreened = await bybitClient.getScreenedSymbols(SCREENER_TOP_N, excludedSymbols);
+  const screenedSet = new Set<string>(baseScreened);
+  for (const vip of vipSymbols) {
+    if (!excludedSymbols.has(vip)) screenedSet.add(vip);
+  }
+  const screenedSymbols = Array.from(screenedSet);
+  console.log(
+    `🔎 Dynamic Screener (${screenedSymbols.length} koin${vipSymbols.length > 0 ? ` termasuk VIP: ${vipSymbols.join(', ')}` : ''}): ${screenedSymbols.join(', ')}`
+  );
 
   const signals: TradingSignal[] = [];
   for (const symbol of screenedSymbols) {
@@ -333,7 +434,7 @@ async function main() {
 
   const { actionable, rejectedOrBlocked } = rankSignals(signals);
 
-  // Urutan profesional: 1. Skor -> 2. Net RRR -> 3. Turnover/Likuiditas 24 Jam (USDT)
+  // Urutan 7 Lapis Kasta -> Skor -> Net RRR -> Win Rate (VIP) -> Turnover 24 Jam (USDT)
   const liquidityMap = new Map<string, number>();
   for (const t of tickers) {
     const raw = t as unknown as { turnover24h?: number | string; volume24h?: number | string };
@@ -341,33 +442,49 @@ async function main() {
   }
 
   actionable.sort((a, b) => {
-    // 1. Confidence Score tertinggi
+    const tierA = coinTierMap.get(a.pair) ?? 'NORMAL';
+    const tierB = coinTierMap.get(b.pair) ?? 'NORMAL';
+    const rankA = getPriorityRank(tierA, a.confidenceScore);
+    const rankB = getPriorityRank(tierB, b.confidenceScore);
+    if (rankA !== rankB) return rankA - rankB;
+
     if (b.confidenceScore !== a.confidenceScore) {
       return b.confidenceScore - a.confidenceScore;
     }
-    // 2. Net RRR tertinggi (dibulatkan 1 desimal agar beda tipis dianggap seri)
     const rrrDiff = Number(b.netRiskRewardRatio.toFixed(1)) - Number(a.netRiskRewardRatio.toFixed(1));
     if (rrrDiff !== 0) return rrrDiff;
 
-    // 3. Likuiditas / Turnover 24 Jam terbesar (USDT)
+    if (tierA === 'VIP' && tierB === 'VIP') {
+      const wrDiff = (coinStatMap.get(b.pair)?.winRatePct ?? 0) - (coinStatMap.get(a.pair)?.winRatePct ?? 0);
+      if (wrDiff !== 0) return wrDiff;
+    }
+
     return (liquidityMap.get(b.pair) ?? 0) - (liquidityMap.get(a.pair) ?? 0);
   });
 
   const modeData = signals[0]?.dataMode ?? 'UNKNOWN';
+  const totalEntryReadyCount = actionable.filter(
+    (s) => s.status === 'ENTRY_READY' && s.confidenceScore >= MIN_EXECUTION_SCORE
+  ).length;
 
   console.log(`\n📊 Hasil Scan (${modeData} MODE) | Posisi Aktif: ${openPositions.length} | Order Antre: ${openOrders.length}`);
-  console.log(`- Sinyal Layak: ${actionable.length} | Ditolak/Menunggu: ${rejectedOrBlocked.length}`);
+  console.log(`- Sinyal Layak: ${actionable.length} | Siap Entry: ${totalEntryReadyCount} | Ditolak/Menunggu: ${rejectedOrBlocked.length}`);
 
-  // 4. Eksekusi sinyal terbaik (LIVE, ENTRY_READY, skor >= 80, maks 2 posisi aktif)
-  const effectiveMinScore = MIN_EXECUTION_SCORE;
+  // 4. Eksekusi sinyal terbaik sesuai aturan kasta (maks 2 posisi aktif)
   let activeCount = openPositions.length + openOrders.filter((o) => !o.reduceOnly).length;
 
   for (const s of actionable) {
-    const isScoreQualified = s.confidenceScore >= effectiveMinScore;
+    const tier = coinTierMap.get(s.pair) ?? 'NORMAL';
+    const isTierQualified =
+      tier === 'EX_KANDANG'
+        ? s.confidenceScore >= EXCELLENT_SCORE && totalEntryReadyCount === 1
+        : tier === 'PRE_KANDANG'
+          ? s.confidenceScore >= EXCELLENT_SCORE
+          : s.confidenceScore >= MIN_EXECUTION_SCORE;
+
     console.log(
-      `${isScoreQualified ? '✅' : '⏭️'} [${s.status}] ${s.pair} ${s.direction} | Skor: ${s.confidenceScore}/100 (${s.signalQualityGrade}) | ` +
-        `Entry: ${s.entryPrice} | SL: ${s.stopLoss} | TP1: ${s.takeProfit1} | Net RRR: 1:${s.netRiskRewardRatio}` +
-        `${isScoreQualified ? '' : ` | Lewat (Skor < ${effectiveMinScore})`}`
+      `${isTierQualified ? '✅' : '⏭️'} [${s.status}] ${s.pair} (${getTierBadge(tier)}) ${s.direction} | ` +
+        `Skor: ${s.confidenceScore}/100 (${s.signalQualityGrade}) | Entry: ${s.entryPrice} | SL: ${s.stopLoss} | TP1: ${s.takeProfit1} | Net RRR: 1:${s.netRiskRewardRatio}`
     );
 
     const alreadyInPair =
@@ -377,7 +494,7 @@ async function main() {
     if (
       modeData === 'LIVE' &&
       s.status === 'ENTRY_READY' &&
-      isScoreQualified &&
+      isTierQualified &&
       !alreadyInPair &&
       activeCount < BOT_RISK_CONFIG.maxConcurrentPositions
     ) {
@@ -415,6 +532,8 @@ async function main() {
     actionable,
     rejectedOrBlocked,
     execLogs,
+    coinTierMap,
+    totalEntryReadyCount,
   });
 
   // 6. Anti-Spam Google Sheets: hanya kirim saat ada aksi nyata
