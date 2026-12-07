@@ -633,9 +633,10 @@ def analyze_coin_v3(symbol, ticker, btc_1h_c, last_trade):
     if adx_1h < 18 or chop_1h > 55 or er_1h < 0.25:
         return {"symbol": symbol, "status": "CHOPPY", "reason": f"Pasar 1H choppy (ADX:{adx_1h}, CHOP:{chop_1h}, ER:{er_1h})", "score": 0}
 
-    if c4[-1] > ema50_4h and c1[-1] > ema50_1h and pdi_1h > mdi_1h:
+    price = ticker["lastPrice"]
+    if price > ema50_4h and price > ema50_1h and pdi_1h > mdi_1h:
         direction = "LONG"
-    elif c4[-1] < ema50_4h and c1[-1] < ema50_1h and mdi_1h > pdi_1h:
+    elif price < ema50_4h and price < ema50_1h and mdi_1h > pdi_1h:
         direction = "SHORT"
     else:
         return {"symbol": symbol, "status": "NO_TREND", "reason": "4H & 1H tidak searah", "score": 0}
@@ -647,7 +648,6 @@ def analyze_coin_v3(symbol, ticker, btc_1h_c, last_trade):
                 return {"symbol": symbol, "status": "WAIT_PULLBACK", "reason": "Baru TP arah sama, tunggu sentuh EMA7 15m", "score": 0}
 
     # --- LAPISAN 2: HARD GATE VALUE ZONE & ANTI-FALLING KNIFE ---
-    price = ticker["lastPrice"]
     ema7_15 = ema_series(c15, 7)[-1]
     ema14_15 = ema_series(c15, 14)[-1]
     ema20_15 = ema_series(c15, 20)[-1]
