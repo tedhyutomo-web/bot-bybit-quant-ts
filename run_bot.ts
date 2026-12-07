@@ -346,7 +346,10 @@ async function main() {
 
   // 2C. Pantau posisi aktif (TP1 & SL dijaga langsung oleh server Bybit)
   if (openPositions.length > 0) {
-    const managed = await manageActivePositions(openPositions);
+    const managed = await manageActivePositions(
+      openPositions,
+      (sym) => bybitClient.getInstrument(sym).tickSize
+    );
     execLogs.push(...managed.logs);
   }
 
