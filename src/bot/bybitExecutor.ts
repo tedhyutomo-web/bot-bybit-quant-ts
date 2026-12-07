@@ -531,6 +531,34 @@ export async function placeLimitMakerEntry(
   return `⚠️ [ORDER GAGAL] ${signal.pair}: ${orderRes.retMsg} (code ${orderRes.retCode})`;
 }
 
+async function getPeakPriceSinceEntry(
+  symbol: string,
+  isLong: boolean,
+  createdTimeMs: number,
+  currentMarkPrice: number
+): Promise<number> {
+  if (createdTimeMs <= 0) return currentMarkPrice;
+  try {
+    const url = `${BYBIT_BASE}/v5/market/kline?category=linear&symbol=${symbol}&interval=5&limit=120`;
+    const res = await fetch(url, { signal: AbortSignal.timeout(8_000) });
+    const json = (await res.json()) as { retCode?: number; result?: { list?: string[][] } };
+    const list = json.retCode === 0 && json.result?.list ? json.result.list : [];
+
+    let peak = currentMarkPrice;
+    for (const k of list) {
+      const startTime = Number(k[0] || 0);
+      if (startTime < createdTimeMs) continue; // Abaikan candle sebelum posisi dibuka
+      const high = Number(k[2] || 0);
+      const low = Number(k[3] || 0);
+      if (isLong && high > peak) peak = high;
+      if (!isLong && low > 0 && low < peak) peak = low;
+    }
+    return peak;
+  } catch {
+    return currentMarkPrice;
+  }
+}
+
 export async function manageActivePositions(
   positions: BybitPosition[],
   getTickSize?: (symbol: string) => number
@@ -552,7 +580,8 @@ export async function manageActivePositions(
     // Wajib ada SL & TP aktif agar bisa menghitung R dan progres ke TP
     if (pos.stopLoss <= 0 || pos.takeProfit <= 0) continue;
 
-    const profitDist = isLong ? pos.markPrice - pos.avgPrice : pos.avgPrice - pos.markPrice;
+    const peakPrice = await getPeakPriceSinceEntry(pos.symbol, isLong, pos.createdTime, pos.markPrice);
+    const profitDist = isLong ? peakPrice - pos.avgPrice : pos.avgPrice - peakPrice;
     if (profitDist <= 0) continue;
 
     const tpDist = Math.abs(pos.takeProfit - pos.avgPrice);
