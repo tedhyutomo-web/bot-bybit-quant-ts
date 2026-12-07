@@ -42,7 +42,7 @@ MIN_ORDER_VALUE_USDT = 6.0
 MAX_SAFE_LEVERAGE = 10
 MAX_RISK_PER_TRADE_PCT = 0.03      # Skip koin jika min-order SL > 3% ekuitas
 DAILY_LOSS_LIMIT_PCT = -0.04       # Rugi harian <= -4% -> Circuit Breaker 12 jam
-COOLING_OFF_HOURS = 12.0
+COOLING_OFF_HOURS = 8.0
 SL_COOLDOWN_HOURS = 8.0
 MIN_SCORE_ENTRY = 75.0
 SCREENER_TOP_N = 10
