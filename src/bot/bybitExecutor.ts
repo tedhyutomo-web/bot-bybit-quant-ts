@@ -423,14 +423,45 @@ export async function cancelStaleOpenOrders(
   return { logs, cancelledIds };
 }
 
+export async function cancelOrderById(symbol: string, orderId: string): Promise<boolean> {
+  if (!LIVE_EXECUTION_ENABLED) return true;
+  const res = await signedBybitRequest('POST', '/v5/order/cancel', {
+    category: 'linear',
+    symbol,
+    orderId,
+  });
+  return res.ok;
+}
+
 export async function placeLimitMakerEntry(
   signal: TradingSignal,
   instrument: InstrumentSpec,
   equityUsdt: number,
   availableUsdt: number,
-  halfSize = false
+  halfSize = false,
+  livePrice = 0
 ): Promise<string> {
   const side = signal.direction === 'LONG' ? 'Buy' : 'Sell';
+
+  // 0. Anti-Instant-Cancel PostOnly: pastikan harga Limit selalu di sisi Maker (minimal 2 tick aman dari harga live)
+  let safeEntryPrice = signal.entryPrice;
+  if (livePrice > 0 && instrument.tickSize > 0) {
+    const buffer = instrument.tickSize * 2;
+    if (signal.direction === 'LONG' && safeEntryPrice >= livePrice) {
+      safeEntryPrice = livePrice - buffer;
+    } else if (signal.direction === 'SHORT' && safeEntryPrice <= livePrice) {
+      safeEntryPrice = livePrice + buffer;
+    }
+  }
+
+  // Pastikan harga yang digeser tidak menabrak SL atau TP1
+  const validBracket =
+    signal.direction === 'LONG'
+      ? safeEntryPrice > signal.stopLoss && safeEntryPrice < signal.takeProfit1
+      : safeEntryPrice < signal.stopLoss && safeEntryPrice > signal.takeProfit1;
+  if (!validBracket) {
+    return `⏭️ [SKIP POSTONLY] ${signal.pair} harga live terlalu dekat dengan SL/TP1`;
+  }
 
   // 1. Jatah margin sesuai skor (40% Excellent, 25% Very Good, dibagi 2 jika CB Half-Size)
   const baseAllocPct = signal.confidenceScore >= 90 ? 0.4 : 0.25;
@@ -440,9 +471,9 @@ export async function placeLimitMakerEntry(
   // 2. Nilai posisi minimal yang sah di Bybit (mana lebih besar: $6 atau minOrderQty * harga)
   const decimals = Math.max(0, Math.round(-Math.log10(instrument.qtyStep)));
   const minQtyByUsd =
-    Math.ceil(MIN_ORDER_VALUE_USDT / signal.entryPrice / instrument.qtyStep) * instrument.qtyStep;
+    Math.ceil(MIN_ORDER_VALUE_USDT / safeEntryPrice / instrument.qtyStep) * instrument.qtyStep;
   const minRequiredQty = Math.max(instrument.minOrderQty, minQtyByUsd);
-  const minRequiredNotional = minRequiredQty * signal.entryPrice;
+  const minRequiredNotional = minRequiredQty * safeEntryPrice;
 
   // 3. Ambil leverage terendah yang sanggup membuka posisi minimal menggunakan jatah margin tersebut
   const rawMinLev = targetMarginUsdt > 0 ? Math.ceil(minRequiredNotional / targetMarginUsdt) : 1;
@@ -451,10 +482,10 @@ export async function placeLimitMakerEntry(
   // 4. Hitung kuantitas final & pastikan saldo tersedia mencukupi
   const targetNotionalUsdt = Math.max(minRequiredNotional, targetMarginUsdt * lev);
   let qtyNum =
-    Math.floor(targetNotionalUsdt / signal.entryPrice / instrument.qtyStep) * instrument.qtyStep;
+    Math.floor(targetNotionalUsdt / safeEntryPrice / instrument.qtyStep) * instrument.qtyStep;
   qtyNum = Math.max(qtyNum, minRequiredQty);
 
-  const actualNotional = qtyNum * signal.entryPrice;
+  const actualNotional = qtyNum * safeEntryPrice;
   const requiredMargin = actualNotional / lev;
   if (requiredMargin > availableUsdt * 0.95) {
     return `⏭️ [SKIP MODAL KURANG] ${signal.pair} butuh margin ~$${requiredMargin.toFixed(2)} (Lev ${lev}x), tersedia $${availableUsdt.toFixed(2)}`;
@@ -462,7 +493,7 @@ export async function placeLimitMakerEntry(
 
   const qtyStr = qtyNum.toFixed(decimals);
   const notionalEst = actualNotional.toFixed(2);
-  const entryStr = roundToStep(signal.entryPrice, instrument.tickSize);
+  const entryStr = roundToStep(safeEntryPrice, instrument.tickSize);
   const slStr = roundToStep(signal.stopLoss, instrument.tickSize);
   const tpStr = roundToStep(signal.takeProfit1, instrument.tickSize);
 
