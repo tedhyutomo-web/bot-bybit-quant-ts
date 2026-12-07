@@ -501,9 +501,11 @@ export async function placeLimitMakerEntry(
 }
 
 export async function manageActivePositions(
-  positions: BybitPosition[]
+  positions: BybitPosition[],
+  getTickSize?: (symbol: string) => number
 ): Promise<{ logs: string[]; hasAction: boolean }> {
   const logs: string[] = [];
+  let hasAction = false;
 
   for (const pos of positions) {
     if (pos.avgPrice <= 0 || pos.markPrice <= 0) continue;
@@ -515,7 +517,64 @@ export async function manageActivePositions(
     logs.push(
       `📌 [POSISI AKTIF] ${pos.symbol} ${pos.side} | Qty: ${pos.size} | PnL Harga: ${pnlPct >= 0 ? '+' : ''}${pnlPct.toFixed(2)}% ($${pos.unrealisedPnl.toFixed(2)}) | SL: ${pos.stopLoss} | TP1: ${pos.takeProfit}`
     );
+
+    // Wajib ada SL & TP aktif agar bisa menghitung R dan progres ke TP
+    if (pos.stopLoss <= 0 || pos.takeProfit <= 0) continue;
+
+    const profitDist = isLong ? pos.markPrice - pos.avgPrice : pos.avgPrice - pos.markPrice;
+    if (profitDist <= 0) continue;
+
+    const tpDist = Math.abs(pos.takeProfit - pos.avgPrice);
+    const slStillInLoss = isLong ? pos.stopLoss < pos.avgPrice : pos.stopLoss > pos.avgPrice;
+    const initialRiskDist = slStillInLoss ? Math.abs(pos.avgPrice - pos.stopLoss) : 0;
+
+    let targetNewSl: number | null = null;
+    let tierLabel = '';
+
+    // Tahap 2 (Prioritas jika harga langsung melesat >= 70% menuju TP1 / ~+1.35R) -> Kunci di 35% TP1 (~+0.65R)
+    if (tpDist > 0 && profitDist >= tpDist * 0.7) {
+      targetNewSl = isLong ? pos.avgPrice + tpDist * 0.35 : pos.avgPrice - tpDist * 0.35;
+      tierLabel = 'Tahap 2 (Lock +35% TP / ~0.65R)';
+    }
+    // Tahap 1 (SL masih di zona rugi & profit >= +0.95R) -> Geser ke BE + 0.15R (min +0.15% tutup fee)
+    else if (slStillInLoss && initialRiskDist > 0 && profitDist >= initialRiskDist * 0.90) {
+      const lockDist = Math.max(initialRiskDist * 0.15, pos.avgPrice * 0.0015);
+      targetNewSl = isLong ? pos.avgPrice + lockDist : pos.avgPrice - lockDist;
+      tierLabel = 'Tahap 1 (BE+ Lock +0.15R)';
+    }
+
+    if (targetNewSl === null) continue;
+
+    // Pastikan SL baru hanya bergerak ke arah yang lebih menguntungkan & aman dari harga pasar saat ini
+    const isStrictlyBetter = isLong
+      ? targetNewSl > pos.stopLoss && targetNewSl < pos.markPrice
+      : targetNewSl < pos.stopLoss && targetNewSl > pos.markPrice;
+    if (!isStrictlyBetter) continue;
+
+    const tickSize = getTickSize ? getTickSize(pos.symbol) : 0;
+    const newSlStr = tickSize > 0 ? roundToStep(targetNewSl, tickSize) : targetNewSl.toPrecision(6);
+
+    if (!LIVE_EXECUTION_ENABLED) {
+      logs.push(`🧪 [DRY-RUN PROFIT LOCK] ${pos.symbol} ${tierLabel} | SL: ${pos.stopLoss} -> ${newSlStr}`);
+      hasAction = true;
+      continue;
+    }
+
+    const res = await signedBybitRequest('POST', '/v5/position/trading-stop', {
+      category: 'linear',
+      symbol: pos.symbol,
+      stopLoss: newSlStr,
+      tpslMode: 'Full',
+      positionIdx: 0,
+    });
+
+    if (res.ok) {
+      logs.push(`🛡️ [PROFIT LOCK AKTIF] ${pos.symbol} ${tierLabel} | SL digeser: ${pos.stopLoss} -> ${newSlStr}`);
+      hasAction = true;
+    } else {
+      logs.push(`⚠️ [GAGAL GESER SL] ${pos.symbol}: ${res.retMsg} (code ${res.retCode})`);
+    }
   }
 
-  return { logs, hasAction: false };
+  return { logs, hasAction };
 }
