@@ -641,9 +641,10 @@ def analyze_coin_v3(symbol, ticker, btc_1h_c, last_trade):
     adx_1h, pdi_1h, mdi_1h = calc_adx_di(h1, l1, c1, 14)
     chop_1h = calc_chop(h1, l1, c1, 14)
     er_1h = calc_er(c1, 10)
+    quant_power = round((adx_1h * er_1h) / max(chop_1h, 1.0) * 100.0, 2)
 
     if adx_1h < 18 or chop_1h > 55 or er_1h < 0.25:
-        return {"symbol": symbol, "direction": "-", "status": "CHOPPY", "reason": f"Pasar 1H choppy (ADX:{adx_1h}, CHOP:{chop_1h}, ER:{er_1h})", "score": 0}
+        return {"symbol": symbol, "direction": "-", "status": "CHOPPY", "reason": f"Pasar 1H choppy (ADX:{adx_1h}, CHOP:{chop_1h}, ER:{er_1h})", "score": 0, "quant": quant_power}
 
     price = ticker["lastPrice"]
     if price > ema20_4h and price > ema50_1h and pdi_1h > mdi_1h:
@@ -651,13 +652,13 @@ def analyze_coin_v3(symbol, ticker, btc_1h_c, last_trade):
     elif price < ema20_4h and price < ema50_1h and mdi_1h > pdi_1h:
         direction = "SHORT"
     else:
-        return {"symbol": symbol, "direction": "-", "status": "NO_TREND", "reason": "4H & 1H tidak searah", "score": 0}
+        return {"symbol": symbol, "direction": "-", "status": "NO_TREND", "reason": "4H & 1H tidak searah", "score": 0, "quant": quant_power}
 
     # Cek Post-TP EMA7 Pullback Reset (< 6 jam)
     if last_trade and last_trade["status"] == "TP" and last_trade["side"] == direction:
         if (time.time() * 1000 - last_trade["ts"]) < 6 * 3_600_000:
             if not has_post_tp_ema7_pullback(k15, last_trade["ts"], direction):
-                return {"symbol": symbol, "direction": direction, "status": "WAIT_PULLBACK", "reason": "Baru TP arah sama, tunggu sentuh EMA7 15m", "score": 0}
+                return {"symbol": symbol, "direction": direction, "status": "WAIT_PULLBACK", "reason": "Baru TP arah sama, tunggu sentuh EMA7 15m", "score": 0, "quant": quant_power}
 
     # --- LAPISAN 2: HARD GATE VALUE ZONE & ANTI-FALLING KNIFE ---
     ema7_15 = ema_series(c15, 7)[-1]
@@ -670,7 +671,7 @@ def analyze_coin_v3(symbol, ticker, btc_1h_c, last_trade):
     # Hard Gate 2: Value Zone (Anti-Pucuk <= 0.85 * ATR dari EMA14/20 15M)
     dist_ema = min(abs(price - ema14_15), abs(price - ema20_15))
     if dist_ema > atr_15 * 0.85:
-        return {"symbol": symbol, "direction": direction, "status": "OVEREXTENDED", "reason": f"Jauh dari Value Zone EMA14/20 ({dist_ema/atr_15:.2f}x ATR)", "score": 0}
+        return {"symbol": symbol, "direction": direction, "status": "OVEREXTENDED", "reason": f"Jauh dari Value Zone EMA14/20 ({dist_ema/atr_15:.2f}x ATR)", "score": 0, "quant": quant_power}
 
     # Hard Gate 3: Sensor Anti-Falling Knife (15M atau 5M wajib struktur + body >= 60% + reclaim EMA7)
     def strong_candle(o, h, l, c, d):
@@ -681,7 +682,7 @@ def analyze_coin_v3(symbol, ticker, btc_1h_c, last_trade):
 
     reclaim_ok = (c15[-1] >= ema7_15) if direction == "LONG" else (c15[-1] <= ema7_15)
     if not ((strong_candle(o15, h15, l15, c15, direction) or strong_candle(o5, h5, l5, c5, direction)) and reclaim_ok):
-        return {"symbol": symbol, "direction": direction, "status": "WAIT_TRIGGER", "reason": "Belum ada pantulan body >= 60% & reclaim EMA7", "score": 0}
+        return {"symbol": symbol, "direction": direction, "status": "WAIT_TRIGGER", "reason": "Belum ada pantulan body >= 60% & reclaim EMA7", "score": 0, "quant": quant_power}
 
     # --- SOFT SCORING (0 - 100 POIN, ZERO FILTER STACKING) ---
     score = 0.0
@@ -897,7 +898,13 @@ def main():
     ready = sorted([r for r in results if r["status"] == "ENTRY_READY"], key=lambda x: x["score"], reverse=True)
 
     # 4. Eksekusi (Patuhi Circuit Breaker, Kasta & Slot Preemption)
-    ready.sort(key=lambda r: (get_priority_rank(coin_tier_map.get(r["symbol"], "NORMAL"), r["score"]), -r["score"]))
+    ready.sort(
+        key=lambda r: (
+            get_priority_rank(coin_tier_map.get(r["symbol"], "NORMAL"), r["score"]),
+            -r["score"],
+            -r.get("quant", 0.0),
+        )
+    )
     if perf["coolingActive"]:
         exec_logs.append(f"🧊 [CIRCUIT BREAKER] Jeda {perf['coolingHoursLeft']:.1f}j (ConsecSL:{perf['consecLosses']}, Today:${perf['todayPnl']:.2f})")
     else:
@@ -938,6 +945,7 @@ def main():
             get_priority_rank(coin_tier_map.get(r["symbol"], "NORMAL"), r["score"]),
             -r["score"],
             tier_order.get(coin_tier_map.get(r["symbol"], "NORMAL"), 3),
+            -r.get("quant", 0.0),
         )
     )
 
