@@ -724,6 +724,7 @@ def analyze_coin_v3(symbol, ticker, btc_1h_c, last_trade):
         "direction": direction,
         "status": status,
         "score": round(score, 1),
+        "quant": quant_power,
         "entry": price,
         "bid": ticker.get("bid", price),
         "ask": ticker.get("ask", price),
@@ -948,8 +949,6 @@ def main():
             -r.get("quant", 0.0),
         )
     )
-
-    print(f"💰 Saldo: ${wallet['equity']:.2f} (Free: ${wallet['available']:.2f}) | WR: {perf['wr']:.1f}% ({perf['wins']}W/{perf['losses']}L)")
     
     print(f"💰 Saldo: ${wallet['equity']:.2f} (Free: ${wallet['available']:.2f}) | WR: {perf['wr']:.1f}% ({perf['wins']}W/{perf['losses']}L)")
     for r in results:
