@@ -563,6 +563,69 @@ def manage_positions_mfe(positions, instruments):
 
         if sl <= 0 or tp <= 0:
             continue
+
+        # --- QUANT STRUCTURAL & REGIME EXIT (Pengganti Time-Stop 4 Jam) ---
+        # Aktif jika Profit Lock belum kena, DAN 2 closed candle 15m patah EMA14
+        # disertai rusaknya momentum (RSI 15m) atau rezim 1H (CHOP > 58 / ER < 0.20)
+        sl_in_loss = (sl < avg) if is_long else (sl > avg)
+        if sl_in_loss:
+            k15_pos = fetch_klines(sym, 15, 40)
+            k1h_pos = fetch_klines(sym, 60, 60)
+            if k15_pos and k1h_pos:
+                c15_p = k15_pos["c"][:-1]
+                ema14_15p = ema_series(c15_p, 14)
+                rsi_15p = calc_rsi(c15_p, 14)
+
+                h1_p, l1_p, c1_p = k1h_pos["h"][:-1], k1h_pos["l"][:-1], k1h_pos["c"][:-1]
+                chop_1hp = calc_chop(h1_p, l1_p, c1_p, 14)
+                er_1hp = calc_er(c1_p, 10)
+
+                if len(ema14_15p) >= 2 and ema14_15p[-1] is not None and ema14_15p[-2] is not None:
+                    # 1. Patah Mikro-Struktur: 2 closed candle 15m berturut-turut tembus EMA14
+                    if is_long:
+                        broken_15m = (c15_p[-1] < ema14_15p[-1]) and (c15_p[-2] < ema14_15p[-2])
+                        mom_dead = rsi_15p < 45.0
+                    else:
+                        broken_15m = (c15_p[-1] > ema14_15p[-1]) and (c15_p[-2] > ema14_15p[-2])
+                        mom_dead = rsi_15p > 55.0
+
+                    # 2. Rezim 1H rusak (choppy / tidak efisien)
+                    regime_dead = (chop_1hp > 58.0) or (er_1hp < 0.20)
+
+                    if broken_15m and (mom_dead or regime_dead):
+                        tick_p = instruments.get(sym, {}).get("tickSize", 0.01)
+                        be_price = avg * (1.0015 if is_long else 0.9985)
+                        be_str = round_step(be_price, tick_p)
+                        in_be_profit = (mark >= be_price) if is_long else (mark <= be_price)
+                        alasan_q = f"RSI15:{rsi_15p:.0f} CHOP1H:{chop_1hp} ER1H:{er_1hp}"
+
+                        if in_be_profit:
+                            if not LIVE_EXECUTION:
+                                logs.append(f"🧪 [DRY-RUN QUANT SL->BE] {sym} ({alasan_q}) | SL -> {be_str}")
+                                has_action = True
+                                continue
+                            r_ts = bybit_signed_req("POST", "/v5/position/trading-stop", {
+                                "category": "linear", "symbol": sym, "stopLoss": be_str, "tpslMode": "Full", "positionIdx": 0
+                            })
+                            if r_ts["ok"]:
+                                logs.append(f"🛡️ [QUANT EXIT SL->BE] {sym} ({alasan_q}) | SL -> {be_str}")
+                                has_action = True
+                                continue
+                        else:
+                            need_tp_be = (tp > be_price * 1.0005) if is_long else (tp < be_price * 0.9995)
+                            if need_tp_be:
+                                if not LIVE_EXECUTION:
+                                    logs.append(f"🧪 [DRY-RUN QUANT TP->BE] {sym} ({alasan_q}) | TP -> {be_str}")
+                                    has_action = True
+                                    continue
+                                r_ts = bybit_signed_req("POST", "/v5/position/trading-stop", {
+                                    "category": "linear", "symbol": sym, "takeProfit": be_str, "tpslMode": "Full", "positionIdx": 0
+                                })
+                                if r_ts["ok"]:
+                                    logs.append(f"🛡️ [QUANT EXIT TP->BE] {sym} ({alasan_q}) | TP -> {be_str}")
+                                    has_action = True
+                                    continue
+
         peak = get_peak_since_entry(sym, is_long, pos["createdTime"], mark)
         profit_dist = (peak - avg) if is_long else (avg - peak)
         if profit_dist <= 0:
@@ -614,14 +677,14 @@ def has_post_tp_ema7_pullback(k15, tp_ts_ms, direction):
     for i in range(len(c)):
         if ema7[i] is None:
             continue
-        if k15["t"][i] >= tp_ts_ms - 15 * 60_000:
+        if k15["t"][i] > tp_ts_ms:
             if direction == "LONG" and k15["l"][i] <= ema7[i]:
                 return True
             if direction == "SHORT" and k15["h"][i] >= ema7[i]:
                 return True
     return False
 
-def analyze_coin_v3(symbol, ticker, btc_1h_c, last_trade):
+def analyze_coin_v3(symbol, ticker, btc_1h_c, btc_15m, last_trade):
     k4h = fetch_klines(symbol, 240, 100)
     k1h = fetch_klines(symbol, 60, 100)
     k15 = fetch_klines(symbol, 15, 100)
@@ -684,6 +747,13 @@ def analyze_coin_v3(symbol, ticker, btc_1h_c, last_trade):
     if not ((strong_candle(o15, h15, l15, c15, direction) or strong_candle(o5, h5, l5, c5, direction)) and reclaim_ok):
         return {"symbol": symbol, "direction": direction, "status": "WAIT_TRIGGER", "reason": "Belum ada pantulan body >= 60% & reclaim EMA7", "score": 0, "quant": quant_power}
 
+    # Hard Gate 4: Wajib warna candle 15m searah (LONG = hijau, SHORT = merah)
+    candle_15_ok = (c15[-1] > o15[-1]) if direction == "LONG" else (c15[-1] < o15[-1])
+    if not candle_15_ok:
+        return {"symbol": symbol, "direction": direction, "status": "WAIT_CANDLE15", "reason": "Candle 15m belum searah posisi", "score": 0, "quant": quant_power}
+
+    rs = calc_rs_vs_btc(c1, btc_1h_c)
+
     # --- SOFT SCORING (0 - 100 POIN, ZERO FILTER STACKING) ---
     score = 0.0
     # 1. Kekuatan Tren ADX (Maks 20)
@@ -696,7 +766,6 @@ def analyze_coin_v3(symbol, ticker, btc_1h_c, last_trade):
     ema_pts = 10 if dist_ema <= atr_15 * 0.45 else 5
     score += rsi_pts + ema_pts
     # 3. Relative Strength / Weakness vs BTC (Maks 20)
-    rs = calc_rs_vs_btc(c1, btc_1h_c)
     rs_aligned = rs["above_ema20"] if direction == "LONG" else (not rs["above_ema20"])
     if rs_aligned:
         score += 20 if abs(rs["roc20"]) >= 0.01 else 14
@@ -718,7 +787,45 @@ def analyze_coin_v3(symbol, ticker, btc_1h_c, last_trade):
     sl_price = price * (1.0 - sl_pct) if direction == "LONG" else price * (1.0 + sl_pct)
     tp1_price = price * (1.0 + sl_pct * 1.65) if direction == "LONG" else price * (1.0 - sl_pct * 1.65)
 
-    status = "ENTRY_READY" if score >= MIN_SCORE_ENTRY else "WATCHLIST"
+    # --- 3 JALUR REZIM BTC 15M (DYNAMIC THRESHOLDING) ---
+    btc_tag = "BTC:NO_DATA"
+    if btc_15m and len(btc_15m["c"]) >= 35:
+        bh, bl, bc = btc_15m["h"][:-1], btc_15m["l"][:-1], btc_15m["c"][:-1]
+        btc_ema7 = ema_series(bc, 7)[-1]
+        btc_ema14 = ema_series(bc, 14)[-1]
+        btc_adx15, _, _ = calc_adx_di(bh, bl, bc, 14)
+        btc_chop15 = calc_chop(bh, bl, bc, 14)
+
+        btc_bull = (bc[-1] > btc_ema14) and (btc_ema7 >= btc_ema14)
+        btc_bear = (bc[-1] < btc_ema14) and (btc_ema7 <= btc_ema14)
+        btc_sideways = (btc_adx15 < 20.0) or (btc_chop15 > 55.0) or (not btc_bull and not btc_bear)
+        searah_btc = (not btc_sideways) and (btc_bull if direction == "LONG" else btc_bear)
+
+        if searah_btc:
+            # Jalur 1: Searah BTC (Tailwind) -> Standar APEX Longgar (Min 75)
+            status = "ENTRY_READY" if score >= MIN_SCORE_ENTRY else "WATCHLIST"
+            btc_tag = "BTC:SEARAH"
+        elif btc_sideways:
+            # Jalur 2: BTC Sideways -> Jalur Independen (ADX1H>=25, ER1H>=0.35, |RS|>=1%, Skor>=82)
+            rs_ind_ok = (rs["roc20"] >= 0.01) if direction == "LONG" else (rs["roc20"] <= -0.01)
+            if adx_1h >= 25.0 and er_1h >= 0.35 and rs_ind_ok and score >= 82.0:
+                status = "ENTRY_READY"
+                btc_tag = "BTC:SIDEWAYS-IND"
+            else:
+                status = "BTC_SIDEWAYS"
+                btc_tag = f"BTC:SIDEWAYS(ADX1H:{adx_1h}/ER:{er_1h})"
+        else:
+            # Jalur 3: Melawan BTC (Headwind) -> Counter-BTC Ekstrem (|RS|>=3%, ADX1H>=30, Skor>=85)
+            rs_ext_ok = (rs["roc20"] >= 0.03) if direction == "LONG" else (rs["roc20"] <= -0.03)
+            if rs_ext_ok and adx_1h >= 30.0 and score >= 85.0:
+                status = "ENTRY_READY"
+                btc_tag = "BTC:COUNTER-KUAT"
+            else:
+                status = "COUNTER_BTC"
+                btc_tag = "BTC:LAWAN"
+    else:
+        status = "ENTRY_READY" if score >= MIN_SCORE_ENTRY else "WATCHLIST"
+
     return {
         "symbol": symbol,
         "direction": direction,
@@ -731,7 +838,7 @@ def analyze_coin_v3(symbol, ticker, btc_1h_c, last_trade):
         "sl": sl_price,
         "tp1": tp1_price,
         "slPct": sl_pct,
-        "reason": f"ADX1H:{adx_1h} CHOP:{chop_1h} RSI15:{rsi_15:.0f} RelVol:{rel_vol:.2f}x RS:{rs['roc20']*100:+.1f}%",
+        "reason": f"[{btc_tag}] ADX1H:{adx_1h} CHOP:{chop_1h} RSI15:{rsi_15:.0f} RelVol:{rel_vol:.2f}x RS:{rs['roc20']*100:+.1f}%",
     }
 
 # ==============================================================================
@@ -886,13 +993,14 @@ def main():
 
     btc_1h = fetch_klines("BTCUSDT", 60, 100)
     btc_1h_c = btc_1h["c"][:-1] if btc_1h else []
+    btc_15m = fetch_klines("BTCUSDT", 15, 60)
 
     results = []
     for t in candidates_raw:
         sym = t["symbol"]
         if sym not in instruments:
             continue
-        res = analyze_coin_v3(sym, t, btc_1h_c, perf["lastTradeByCoin"].get(sym))
+        res = analyze_coin_v3(sym, t, btc_1h_c, btc_15m, perf["lastTradeByCoin"].get(sym))
         results.append(res)
         time.sleep(0.1)
 
