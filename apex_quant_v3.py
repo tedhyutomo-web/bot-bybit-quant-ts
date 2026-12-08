@@ -429,6 +429,13 @@ def fetch_kandang_from_sheets():
         print(f"⚠️ Gagal baca Kandang_Koin: {e}")
     return active_kandang, released_kandang
 
+def is_breakeven_trade(pnl, entry_price, qty):
+    notional = entry_price * qty
+    if notional > 0:
+        net_pct = pnl / notional
+        return -0.0030 <= net_pct <= 0.0035
+    return abs(pnl) <= 0.03
+
 def get_performance_and_cb(equity):
     r = bybit_signed_req("GET", "/v5/position/closed-pnl", {"category": "linear", "limit": 50})
     lst = r["result"].get("list", []) if r["ok"] else []
@@ -437,7 +444,12 @@ def get_performance_and_cb(equity):
 
     consec_losses = 0
     for it in lst:
-        if float(it.get("closedPnl") or 0) < 0:
+        pnl_c = float(it.get("closedPnl") or 0)
+        ep_c = float(it.get("avgEntryPrice") or 0)
+        qty_c = float(it.get("closedSize") or it.get("qty") or 0)
+        if is_breakeven_trade(pnl_c, ep_c, qty_c):
+            continue  # BE (scratch) netral: tidak menambah SL, tidak me-reset streak
+        if pnl_c < 0:
             consec_losses += 1
         else:
             break
@@ -454,11 +466,15 @@ def get_performance_and_cb(equity):
         pnl = float(it.get("closedPnl") or 0)
         ts = int(it.get("updatedTime") or it.get("createdTime") or 0)
         side_dir = "LONG" if it.get("side") == "Sell" else "SHORT"
+        ep = float(it.get("avgEntryPrice") or 0)
+        qty_tr = float(it.get("closedSize") or it.get("qty") or 0)
+        is_be = is_breakeven_trade(pnl, ep, qty_tr)
+        status_tr = "BE" if is_be else ("TP" if pnl > 0 else "SL")
 
-        if pnl > 0:
+        if status_tr == "TP":
             wins += 1
             sum_w += pnl
-        else:
+        elif status_tr == "SL":
             losses += 1
             sum_l += pnl
             if last_loss_ts == 0:
@@ -468,24 +484,24 @@ def get_performance_and_cb(equity):
             today_pnl += pnl
 
         if sym and sym not in last_trade_by_coin:
-            last_trade_by_coin[sym] = {"status": "TP" if pnl > 0 else "SL", "side": side_dir, "ts": ts, "pnl": pnl}
-            if pnl < 0 and (now_ms - ts) < SL_COOLDOWN_HOURS * 3_600_000:
+            last_trade_by_coin[sym] = {"status": status_tr, "side": side_dir, "ts": ts, "pnl": pnl}
+            if status_tr == "SL" and (now_ms - ts) < SL_COOLDOWN_HOURS * 3_600_000:
                 sl_cooldowns[sym] = (SL_COOLDOWN_HOURS * 3_600_000 - (now_ms - ts)) / 3_600_000
 
         tid = str(it.get("orderId") or f"{sym}_{ts}_{pnl:.4f}")
         recent_trades.append({
             "tradeId": tid, "timestampMs": ts, "symbol": sym, "side": side_dir,
-            "status": "TP" if pnl > 0 else ("SL" if pnl < 0 else "BE"),
-            "entryPrice": float(it.get("avgEntryPrice") or 0),
+            "status": status_tr,
+            "entryPrice": ep,
             "exitPrice": float(it.get("avgExitPrice") or 0),
-            "qty": float(it.get("closedSize") or it.get("qty") or 0),
+            "qty": qty_tr,
             "closedPnl": pnl,
         })
         cm = coin_map.setdefault(sym, {"wins": 0, "losses": 0, "netPnlUsdt": 0.0})
         cm["netPnlUsdt"] += pnl
-        if pnl > 0:
+        if status_tr == "TP":
             cm["wins"] += 1
-        else:
+        elif status_tr == "SL":
             cm["losses"] += 1
 
     daily_pct = today_pnl / equity if equity > 0 else 0.0
@@ -734,7 +750,7 @@ def analyze_engine2_impulse(symbol, ticker, k1h, k15, btc_1h_c, btc_15m, adx_1h,
         return None
 
     # Anti-Duplicate Re-Entry: wajib candle 15m baru yang lahir SETELAH posisi profit sebelumnya tutup
-    if last_trade and last_trade["status"] == "TP" and last_trade["side"] == direction:
+    if last_trade and last_trade["status"] in ("TP", "BE") and last_trade["side"] == direction:
         if (time.time() * 1000 - last_trade["ts"]) < 6 * 3_600_000:
             if k15["t"][-2] <= last_trade["ts"]:
                 return None
@@ -837,7 +853,7 @@ def analyze_coin_v3(symbol, ticker, btc_1h_c, btc_15m, last_trade):
         return {"symbol": symbol, "direction": "-", "status": "NO_TREND", "reason": "4H & 1H tidak searah", "score": 0, "quant": quant_power}
 
     # Cek Post-TP EMA7 Pullback Reset (< 6 jam)
-    if last_trade and last_trade["status"] == "TP" and last_trade["side"] == direction:
+    if last_trade and last_trade["status"] in ("TP", "BE") and last_trade["side"] == direction:
         if (time.time() * 1000 - last_trade["ts"]) < 6 * 3_600_000:
             if not has_post_tp_ema7_pullback(k15, last_trade["ts"], direction):
                 return {"symbol": symbol, "direction": direction, "status": "WAIT_PULLBACK", "reason": "Baru TP arah sama, tunggu sentuh EMA7 15m", "score": 0, "quant": quant_power}
@@ -972,6 +988,30 @@ def _compute_tob_entry(tob, direction, tick, fallback_offset_ticks=0):
         return anchor - (tick * fallback_offset_ticks)
     anchor = tob["ask"] if tob["ask"] > 0 else tob["last"]
     return anchor + (tick * fallback_offset_ticks)
+
+def is_entry_viable(sig, inst, equity, half_size):
+    is_long = sig["direction"] == "LONG"
+    entry, sl, tp1 = sig["entry"], sig["sl"], sig["tp1"]
+    if (is_long and not (sl < entry < tp1)) or ((not is_long) and not (tp1 < entry < sl)):
+        return False
+    qty_step = inst["qtyStep"]
+    is_m2 = sig.get("engine") == "M2_IMPULSE"
+    base_alloc = 0.20 if is_m2 else (0.35 if sig["score"] >= EXCELLENT_SCORE else 0.25)
+    alloc = base_alloc * (0.5 if half_size else 1.0)
+    target_margin = equity * alloc
+
+    min_qty_usd = math.ceil(MIN_ORDER_VALUE_USDT / entry / qty_step - 1e-9) * qty_step
+    min_req_qty = max(inst["minOrderQty"], min_qty_usd)
+    min_notional = min_req_qty * entry
+    raw_lev = math.ceil(min_notional / target_margin - 1e-9) if target_margin > 0 else 1
+    lev = max(1, min(raw_lev, int(inst["maxLeverage"]), MAX_SAFE_LEVERAGE))
+
+    notional = max(min_notional, target_margin * lev)
+    qty = max(min_req_qty, math.floor(notional / entry / qty_step + 1e-9) * qty_step)
+    actual_notional = qty * entry
+    sl_dist_pct = abs(entry - sl) / entry
+    est_loss = actual_notional * (sl_dist_pct + 0.00075)
+    return not (equity > 0 and est_loss > equity * MAX_RISK_PER_TRADE_PCT)
 
 def place_entry_v3(sig, inst, equity, available, half_size):
     sym = sig["symbol"]
@@ -1157,6 +1197,8 @@ def main():
             ):
                 continue
             if active_cnt >= MAX_CONCURRENT_POSITIONS and active_pending:
+                if not is_entry_viable(sig, instruments[sym], wallet["equity"], perf["halfSize"]):
+                    continue
                 old = active_pending.pop(0)
                 if cancel_order(old["symbol"], old["orderId"]):
                     active_cnt -= 1
