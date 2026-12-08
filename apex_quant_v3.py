@@ -1068,7 +1068,7 @@ def place_entry_v3(sig, inst, equity, available, half_size):
 
     order_payload = {
         "category": "linear", "symbol": sym, "side": side, "orderType": "Limit",
-        "qty": qty_str, "price": entry_str, "timeInForce": "PostOnly",
+        "qty": qty_str, "price": entry_str, "timeInForce": "GTC",
         "stopLoss": sl_str, "takeProfit": tp_str, "tpslMode": "Full",
     }
     res = bybit_signed_req("POST", "/v5/order/create", order_payload)
