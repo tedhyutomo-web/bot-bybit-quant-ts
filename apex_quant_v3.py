@@ -230,6 +230,37 @@ def calc_rs_vs_btc(c_alt, c_btc):
     roc20 = (rs[-1] - rs[-21]) / rs[-21] if rs[-21] > 0 else 0.0
     return {"above_ema20": rs[-1] > ema20, "roc20": round(roc20, 5)}
 
+def calc_zscore(values, period=20):
+    if len(values) < period:
+        return 0.0
+    win = values[-period:]
+    mean = sum(win) / float(period)
+    var = sum((x - mean) ** 2 for x in win) / float(period)
+    std = math.sqrt(var)
+    if std <= 1e-12:
+        return 0.0
+    return round((values[-1] - mean) / std, 3)
+
+def calc_ver(h, l, c, short_p=5, long_p=20):
+    if len(c) < long_p + 2:
+        return 1.0
+    atr_s = calc_atr_series(h, l, c, short_p)[-1]
+    atr_l = calc_atr_series(h, l, c, long_p)[-1]
+    if not atr_s or not atr_l or atr_l <= 1e-12:
+        return 1.0
+    return round(atr_s / atr_l, 3)
+
+def calc_donchian_breakout(h, l, c, period=20):
+    if len(c) < period + 2:
+        return None
+    prev_high = max(h[-(period + 1):-1])
+    prev_low = min(l[-(period + 1):-1])
+    if c[-1] > prev_high:
+        return "LONG"
+    if c[-1] < prev_low:
+        return "SHORT"
+    return None
+
 # ==============================================================================
 # PENGAMBILAN DATA BYBIT V5
 # ==============================================================================
@@ -684,6 +715,85 @@ def has_post_tp_ema7_pullback(k15, tp_ts_ms, direction):
                 return True
     return False
 
+def analyze_engine2_impulse(symbol, ticker, k1h, k15, btc_1h_c, btc_15m, adx_1h, er_1h, chop_1h, quant_power):
+    """
+    MESIN 2: Early Impulse & Volatility Breakout Engine (Over-Bull / Over-Bear).
+    Menangkap awal ledakan dengan Z-Score Harga, VER, Volume Z-Score, & Donchian 20.
+    """
+    o15, h15, l15, c15, v15 = k15["o"][:-1], k15["h"][:-1], k15["l"][:-1], k15["c"][:-1], k15["v"][:-1]
+    c1 = k1h["c"][:-1]
+    price = ticker["lastPrice"]
+
+    # 1. Syarat Minimal 1H: Tenaga tren mulai terbentuk (bisa melewati CHOP 55-62 jika ADX & ER kuat)
+    if adx_1h < 24.0 or er_1h < 0.30 or chop_1h > 62.0:
+        return None
+
+    # 2. Donchian 20 Breakout pada closed candle 15m
+    direction = calc_donchian_breakout(h15, l15, c15, 20)
+    if not direction:
+        return None
+
+    # 3. Kemurnian Body Impulse >= 65%
+    rng = max(h15[-1] - l15[-1], c15[-1] * 0.0001)
+    body_purity = abs(c15[-1] - o15[-1]) / rng
+    candle_ok = (c15[-1] > o15[-1]) if direction == "LONG" else (c15[-1] < o15[-1])
+    if not (candle_ok and body_purity >= 0.65):
+        return None
+
+    # 4. Price Z-Score (Zona Manis Early Impulse: 1.2 <= |Z| <= 2.4 -> Anti-Pucuk)
+    z_price = calc_zscore(c15, 20)
+    z_ok = (1.2 <= z_price <= 2.4) if direction == "LONG" else (-2.4 <= z_price <= -1.2)
+    if not z_ok:
+        return None
+
+    # 5. Volatility Expansion Ratio (VER >= 1.15) & Volume Z-Score (Z_vol >= 1.2)
+    ver = calc_ver(h15, l15, c15, 5, 20)
+    z_vol = calc_zscore(v15, 20)
+    if ver < 1.15 or z_vol < 1.2:
+        return None
+
+    # 6. Filter Arus BTC 15m (Tidak boleh melawan tren aktif BTC kecuali RS ekstrem >= 3%)
+    rs = calc_rs_vs_btc(c1, btc_1h_c)
+    if btc_15m and len(btc_15m["c"]) >= 35:
+        bh, bl, bc = btc_15m["h"][:-1], btc_15m["l"][:-1], btc_15m["c"][:-1]
+        btc_ema7 = ema_series(bc, 7)[-1]
+        btc_ema14 = ema_series(bc, 14)[-1]
+        btc_adx15, _, _ = calc_adx_di(bh, bl, bc, 14)
+        btc_bull = (bc[-1] > btc_ema14) and (btc_ema7 >= btc_ema14)
+        btc_bear = (bc[-1] < btc_ema14) and (btc_ema7 <= btc_ema14)
+        btc_headwind = (btc_adx15 >= 20.0) and ((direction == "LONG" and btc_bear) or (direction == "SHORT" and btc_bull))
+        rs_ext_ok = (rs["roc20"] >= 0.03) if direction == "LONG" else (rs["roc20"] <= -0.03)
+        if btc_headwind and not rs_ext_ok:
+            return None
+
+    # 7. Kalkulasi SL Lebih Ketat (1.15x ATR, 0.8%-1.6%) & TP1 (1.65R)
+    atr_15 = calc_atr_series(h15, l15, c15, 14)[-1] or (price * 0.005)
+    sl_pct = max(0.008, min(0.016, (atr_15 * 1.15) / price))
+    sl_price = price * (1.0 - sl_pct) if direction == "LONG" else price * (1.0 + sl_pct)
+    tp1_price = price * (1.0 + sl_pct * 1.65) if direction == "LONG" else price * (1.0 - sl_pct * 1.65)
+
+    # Skor Mesin 2 (80 - 95)
+    score = 80.0
+    if ver >= 1.35: score += 5.0
+    if z_vol >= 2.0: score += 5.0
+    if abs(rs["roc20"]) >= 0.015: score += 5.0
+
+    return {
+        "symbol": symbol,
+        "direction": direction,
+        "status": "ENTRY_READY",
+        "engine": "M2_IMPULSE",
+        "score": round(score, 1),
+        "quant": quant_power,
+        "entry": price,
+        "bid": ticker.get("bid", price),
+        "ask": ticker.get("ask", price),
+        "sl": sl_price,
+        "tp1": tp1_price,
+        "slPct": sl_pct,
+        "reason": f"[M2:IMPULSE] Z:{z_price:+.2f} VER:{ver:.2f} ZVol:{z_vol:+.1f} Body:{body_purity*100:.0f}% RS:{rs['roc20']*100:+.1f}%",
+    }
+
 def analyze_coin_v3(symbol, ticker, btc_1h_c, btc_15m, last_trade):
     k4h = fetch_klines(symbol, 240, 100)
     k1h = fetch_klines(symbol, 60, 100)
@@ -707,6 +817,9 @@ def analyze_coin_v3(symbol, ticker, btc_1h_c, btc_15m, last_trade):
     quant_power = round((adx_1h * er_1h) / max(chop_1h, 1.0) * 100.0, 2)
 
     if adx_1h < 18 or chop_1h > 55 or er_1h < 0.25:
+        m2_sig = analyze_engine2_impulse(symbol, ticker, k1h, k15, btc_1h_c, btc_15m, adx_1h, er_1h, chop_1h, quant_power)
+        if m2_sig:
+            return m2_sig
         return {"symbol": symbol, "direction": "-", "status": "CHOPPY", "reason": f"Pasar 1H choppy (ADX:{adx_1h}, CHOP:{chop_1h}, ER:{er_1h})", "score": 0, "quant": quant_power}
 
     price = ticker["lastPrice"]
@@ -734,6 +847,9 @@ def analyze_coin_v3(symbol, ticker, btc_1h_c, btc_15m, last_trade):
     # Hard Gate 2: Value Zone (Anti-Pucuk <= 0.85 * ATR dari EMA14/20 15M)
     dist_ema = min(abs(price - ema14_15), abs(price - ema20_15))
     if dist_ema > atr_15 * 0.85:
+        m2_sig = analyze_engine2_impulse(symbol, ticker, k1h, k15, btc_1h_c, btc_15m, adx_1h, er_1h, chop_1h, quant_power)
+        if m2_sig:
+            return m2_sig
         return {"symbol": symbol, "direction": direction, "status": "OVEREXTENDED", "reason": f"Jauh dari Value Zone EMA14/20 ({dist_ema/atr_15:.2f}x ATR)", "score": 0, "quant": quant_power}
 
     # Hard Gate 3: Sensor Anti-Falling Knife (15M atau 5M wajib struktur + body >= 60% + reclaim EMA7)
@@ -865,7 +981,9 @@ def place_entry_v3(sig, inst, equity, available, half_size):
     if (is_long and not (sl < entry < tp1)) or ((not is_long) and not (tp1 < entry < sl)):
         return f"⏭️ [SKIP BRACKET] {sym} harga Top-of-Book terlalu dekat SL/TP1"
 
-    alloc = (0.35 if sig["score"] >= EXCELLENT_SCORE else 0.25) * (0.5 if half_size else 1.0)
+    is_m2 = sig.get("engine") == "M2_IMPULSE"
+    base_alloc = 0.20 if is_m2 else (0.35 if sig["score"] >= EXCELLENT_SCORE else 0.25)
+    alloc = base_alloc * (0.5 if half_size else 1.0)
     target_margin = min(equity * alloc, available * 0.90)
 
     min_qty_usd = math.ceil(MIN_ORDER_VALUE_USDT / entry / qty_step - 1e-9) * qty_step
