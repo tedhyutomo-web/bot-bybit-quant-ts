@@ -932,6 +932,17 @@ def main():
                     free_avail = max(0.0, free_avail - (wallet["equity"] * alloc_used))
 
     # 5. Output Log & GitHub Step Summary
+    tier_order = {"VIP": 1, "PRE_VIP": 2, "NORMAL": 3, "PRE_KANDANG": 4, "EX_KANDANG": 5}
+    results.sort(
+        key=lambda r: (
+            get_priority_rank(coin_tier_map.get(r["symbol"], "NORMAL"), r["score"]),
+            -r["score"],
+            tier_order.get(coin_tier_map.get(r["symbol"], "NORMAL"), 3),
+        )
+    )
+
+    print(f"💰 Saldo: ${wallet['equity']:.2f} (Free: ${wallet['available']:.2f}) | WR: {perf['wr']:.1f}% ({perf['wins']}W/{perf['losses']}L)")
+    
     print(f"💰 Saldo: ${wallet['equity']:.2f} (Free: ${wallet['available']:.2f}) | WR: {perf['wr']:.1f}% ({perf['wins']}W/{perf['losses']}L)")
     for r in results:
         print(f"  - {r['symbol']} ({r.get('direction', '-')}): [{r['status']}] Skor {r['score']} | {r['reason']}")
