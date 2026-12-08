@@ -972,6 +972,18 @@ def main():
         with open(summary_path, "a", encoding="utf-8") as f:
             f.write("\n".join(lines))
 
+    # Sinkronisasi posisi aktif & saldo tiap 5 menit untuk live monitor AI Studio
+    live_positions = get_open_positions() if has_real_action else positions
+    live_wallet = get_wallet() if has_real_action else wallet
+    post_sheets({
+        "action": "SYNC_LIVE",
+        "tanggal": now_wita_str(),
+        "mode_data": "LIVE" if LIVE_EXECUTION else "DRY-RUN",
+        "equity": round(live_wallet["equity"], 2),
+        "available": round(live_wallet["available"], 2),
+        "positions": live_positions,
+    })
+
     if has_real_action:
         post_sheets({
             "tanggal": now_wita_str(),
