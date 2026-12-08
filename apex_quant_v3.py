@@ -715,7 +715,7 @@ def has_post_tp_ema7_pullback(k15, tp_ts_ms, direction):
                 return True
     return False
 
-def analyze_engine2_impulse(symbol, ticker, k1h, k15, btc_1h_c, btc_15m, adx_1h, er_1h, chop_1h, quant_power):
+def analyze_engine2_impulse(symbol, ticker, k1h, k15, btc_1h_c, btc_15m, adx_1h, er_1h, chop_1h, quant_power, last_trade=None):
     """
     MESIN 2: Early Impulse & Volatility Breakout Engine (Over-Bull / Over-Bear).
     Menangkap awal ledakan dengan Z-Score Harga, VER, Volume Z-Score, & Donchian 20.
@@ -732,6 +732,12 @@ def analyze_engine2_impulse(symbol, ticker, k1h, k15, btc_1h_c, btc_15m, adx_1h,
     direction = calc_donchian_breakout(h15, l15, c15, 20)
     if not direction:
         return None
+
+    # Anti-Duplicate Re-Entry: wajib candle 15m baru yang lahir SETELAH posisi profit sebelumnya tutup
+    if last_trade and last_trade["status"] == "TP" and last_trade["side"] == direction:
+        if (time.time() * 1000 - last_trade["ts"]) < 6 * 3_600_000:
+            if k15["t"][-2] <= last_trade["ts"]:
+                return None
 
     # 3. Kemurnian Body Impulse >= 65%
     rng = max(h15[-1] - l15[-1], c15[-1] * 0.0001)
@@ -817,7 +823,7 @@ def analyze_coin_v3(symbol, ticker, btc_1h_c, btc_15m, last_trade):
     quant_power = round((adx_1h * er_1h) / max(chop_1h, 1.0) * 100.0, 2)
 
     if adx_1h < 18 or chop_1h > 55 or er_1h < 0.25:
-        m2_sig = analyze_engine2_impulse(symbol, ticker, k1h, k15, btc_1h_c, btc_15m, adx_1h, er_1h, chop_1h, quant_power)
+        m2_sig = analyze_engine2_impulse(symbol, ticker, k1h, k15, btc_1h_c, btc_15m, adx_1h, er_1h, chop_1h, quant_power, last_trade)
         if m2_sig:
             return m2_sig
         return {"symbol": symbol, "direction": "-", "status": "CHOPPY", "reason": f"Pasar 1H choppy (ADX:{adx_1h}, CHOP:{chop_1h}, ER:{er_1h})", "score": 0, "quant": quant_power}
@@ -847,7 +853,7 @@ def analyze_coin_v3(symbol, ticker, btc_1h_c, btc_15m, last_trade):
     # Hard Gate 2: Value Zone (Anti-Pucuk <= 0.85 * ATR dari EMA14/20 15M)
     dist_ema = min(abs(price - ema14_15), abs(price - ema20_15))
     if dist_ema > atr_15 * 0.85:
-        m2_sig = analyze_engine2_impulse(symbol, ticker, k1h, k15, btc_1h_c, btc_15m, adx_1h, er_1h, chop_1h, quant_power)
+        m2_sig = analyze_engine2_impulse(symbol, ticker, k1h, k15, btc_1h_c, btc_15m, adx_1h, er_1h, chop_1h, quant_power, last_trade)
         if m2_sig:
             return m2_sig
         return {"symbol": symbol, "direction": direction, "status": "OVEREXTENDED", "reason": f"Jauh dari Value Zone EMA14/20 ({dist_ema/atr_15:.2f}x ATR)", "score": 0, "quant": quant_power}
@@ -1162,7 +1168,9 @@ def main():
                 if msg.startswith(("🚀", "🧪")):
                     active_cnt += 1
                     has_real_action = True
-                    alloc_used = (0.35 if sig["score"] >= EXCELLENT_SCORE else 0.25) * (0.5 if perf["halfSize"] else 1.0)
+                    is_m2 = sig.get("engine") == "M2_IMPULSE"
+                    base_alloc = 0.20 if is_m2 else (0.35 if sig["score"] >= EXCELLENT_SCORE else 0.25)
+                    alloc_used = base_alloc * (0.5 if perf["halfSize"] else 1.0)
                     free_avail = max(0.0, free_avail - (wallet["equity"] * alloc_used))
 
     # 5. Output Log & GitHub Step Summary
