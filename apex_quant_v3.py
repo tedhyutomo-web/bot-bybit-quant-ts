@@ -1053,6 +1053,24 @@ def _compute_tob_entry(tob, direction, tick, fallback_offset_ticks=0):
     anchor = tob["ask"] if tob["ask"] > 0 else tob["last"]
     return anchor + (tick * fallback_offset_ticks)
 
+def is_coin_affordable(price, inst, equity):
+    """Cek pra-screening: pastikan koin secara matematis mampu dibeli & lolos batas risiko 3%."""
+    if not inst or price <= 0:
+        return False
+    qty_step = inst["qtyStep"]
+    min_qty_usd = math.ceil(MIN_ORDER_VALUE_USDT / price / qty_step - 1e-9) * qty_step
+    min_req_qty = max(inst["minOrderQty"], min_qty_usd)
+    min_notional = min_req_qty * price
+    max_lev = max(1, min(int(inst["maxLeverage"]), MAX_SAFE_LEVERAGE))
+    # 1. Cek kapasitas margin di leverage maksimal
+    if equity > 0 and (min_notional / max_lev) > (equity * 0.90):
+        return False
+    # 2. Cek batas risiko SL terketat (0.8% + fee 0.075%) <= 3% ekuitas
+    if equity > 0 and (min_notional * 0.00875) > (equity * MAX_RISK_PER_TRADE_PCT):
+        return False
+    return True
+
+
 def is_entry_viable(sig, inst, equity, half_size):
     is_long = sig["direction"] == "LONG"
     entry, sl, tp1 = sig["entry"], sig["sl"], sig["tp1"]
@@ -1200,37 +1218,55 @@ def main():
 
     coin_stat_map = {c["symbol"]: c for c in perf["byCoin"]}
     coin_tier_map = {s: classify_coin_tier(s, coin_stat_map.get(s), released_kandang) for s in set(coin_stat_map) | released_kandang}
-    vip_symbols = [s for s, t in coin_tier_map.items() if t == "VIP"]
+    tiered_symbols = {s for s, t in coin_tier_map.items() if t in ("VIP", "PRE_VIP", "PRE_KANDANG", "EX_KANDANG")}
+    held_symbols = {p["symbol"] for p in positions}
 
-    # 3. Screener Top 10 Likuid Kripto Murni (bebas cooldown SL & Kandang aktif)
-    excluded = set(perf["slCooldowns"].keys()) | set(active_kandang.keys())
-    candidates_raw = sorted(
+    # 3. Screener Top 10 Full Koin NORMAL (mampu beli, bebas hold, cooldown SL, Kandang, & koin berkasta)
+    excluded = set(perf["slCooldowns"].keys()) | set(active_kandang.keys()) | held_symbols
+    candidates_normal = sorted(
         [
             t for t in tickers.values()
             if t["turnover24h"] >= 20_000_000
             and t["symbol"] not in excluded
+            and t["symbol"] not in tiered_symbols
             and is_crypto_spot_backed(t["symbol"], spot_symbols)
+            and is_coin_affordable(t["lastPrice"], instruments.get(t["symbol"]), wallet["equity"])
         ],
         key=lambda x: x["turnover24h"], reverse=True,
     )[:SCREENER_TOP_N]
 
-    cand_syms = {t["symbol"] for t in candidates_raw}
-    for vip in vip_symbols:
-        if vip not in excluded and vip not in cand_syms and vip in tickers:
-            candidates_raw.append(tickers[vip])
+    # Kelompok Koin Berkasta (VIP, Pre-VIP, Pre-Kandang, Ex-Kandang) dianalisa terpisah di luar 10 slot Normal
+    candidates_tiered = [
+        tickers[sym] for sym in tiered_symbols
+        if sym not in excluded
+        and sym in tickers
+        and is_coin_affordable(tickers[sym]["lastPrice"], instruments.get(sym), wallet["equity"])
+    ]
 
     btc_1h = fetch_klines("BTCUSDT", 60, 100)
     btc_1h_c = btc_1h["c"][:-1] if btc_1h else []
     btc_15m = fetch_klines("BTCUSDT", 15, 60)
 
     results = []
-    for t in candidates_raw:
+    for t in (candidates_normal + candidates_tiered):
         sym = t["symbol"]
         if sym not in instruments:
             continue
         res = analyze_coin_v3(sym, t, btc_1h_c, btc_15m, perf["lastTradeByCoin"].get(sym))
         results.append(res)
         time.sleep(0.1)
+
+    # Adu Kuantitatif: urutkan gabungan (Normal + Berkasta), lalu potong Top 10 (geser dari bawah)
+    tier_order = {"VIP": 1, "PRE_VIP": 2, "NORMAL": 3, "PRE_KANDANG": 4, "EX_KANDANG": 5}
+    results.sort(
+        key=lambda r: (
+            get_priority_rank(coin_tier_map.get(r["symbol"], "NORMAL"), r["score"]),
+            -r["score"],
+            -r.get("quant", 0.0),
+            tier_order.get(coin_tier_map.get(r["symbol"], "NORMAL"), 3),
+        )
+    )
+    results = results[:SCREENER_TOP_N]
 
     ready = sorted([r for r in results if r["status"] == "ENTRY_READY"], key=lambda x: x["score"], reverse=True)
 
@@ -1281,14 +1317,6 @@ def main():
 
     # 5. Output Log & GitHub Step Summary
     tier_order = {"VIP": 1, "PRE_VIP": 2, "NORMAL": 3, "PRE_KANDANG": 4, "EX_KANDANG": 5}
-    results.sort(
-        key=lambda r: (
-            get_priority_rank(coin_tier_map.get(r["symbol"], "NORMAL"), r["score"]),
-            -r["score"],
-            tier_order.get(coin_tier_map.get(r["symbol"], "NORMAL"), 3),
-            -r.get("quant", 0.0),
-        )
-    )
     
     print(f"💰 Saldo: ${wallet['equity']:.2f} (Free: ${wallet['available']:.2f}) | WR: {perf['wr']:.1f}% ({perf['wins']}W/{perf['losses']}L)")
     for r in results:
