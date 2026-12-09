@@ -389,6 +389,18 @@ def classify_coin_tier(symbol, stat, released_kandang):
 def get_tier_badge(tier):
     return {"VIP": "👑 VIP", "PRE_VIP": "⭐ Pre-VIP", "PRE_KANDANG": "⚠️ Pre-Kandang", "EX_KANDANG": "🔓 Ex-Kandang"}.get(tier, "Normal")
 
+def get_engine_label(r):
+    reason = str(r.get("reason", ""))
+    if "[M2A:" in reason:
+        return "Mesin 2A (ETI)"
+    if "[M2B:" in reason:
+        return "Mesin 2B (Band-Walk)"
+    if "[M2C:" in reason:
+        return "Mesin 2C (Range)"
+    if r.get("status") in ("CHOPPY", "NO_TREND", "OVEREXTENDED"):
+        return "Mesin 1 (M2: Skip)"
+    return "Mesin 1"
+
 def get_priority_rank(tier, score):
     if tier == "VIP" and score >= MIN_SCORE_ENTRY: return 1
     if tier == "PRE_VIP" and score >= EXCELLENT_SCORE: return 2
@@ -1316,11 +1328,9 @@ def main():
                     free_avail = max(0.0, free_avail - (wallet["equity"] * alloc_used))
 
     # 5. Output Log & GitHub Step Summary
-    tier_order = {"VIP": 1, "PRE_VIP": 2, "NORMAL": 3, "PRE_KANDANG": 4, "EX_KANDANG": 5}
-    
     print(f"💰 Saldo: ${wallet['equity']:.2f} (Free: ${wallet['available']:.2f}) | WR: {perf['wr']:.1f}% ({perf['wins']}W/{perf['losses']}L)")
     for r in results:
-        print(f"  - {r['symbol']} ({r.get('direction', '-')}): [{r['status']}] Skor {r['score']} | {r['reason']}")
+        print(f"  - {r['symbol']} ({r.get('direction', '-')}): [{r['status']}] Skor {r['score']} | {r['reason']} | {get_engine_label(r)}")
     for l in exec_logs:
         print(" ", l)
 
@@ -1330,9 +1340,9 @@ def main():
             f"### 🤖 APEX QUANT FUTURES V3 ({now_wita_str()})",
             f"- **Saldo:** `${wallet['equity']:.2f}` (Free: `${wallet['available']:.2f}`) | **WR (50 Trade):** `{perf['wr']:.1f}%` (`{perf['wins']}W/{perf['losses']}L`)",
             f"- **Today PnL:** `${perf['todayPnl']:+.2f}` | **CB:** `{'COOLING ' + str(round(perf['coolingHoursLeft'],1)) + 'j' if perf['coolingActive'] else 'AMAN'}`",
-            "", "| Pair | Kasta | Arah | Status | Skor | Diagnosa |", "| :--- | :---: | :---: | :---: | :---: | :--- |",
+            "", "| Pair | Kasta | Arah | Status | Skor | Diagnosa | Mesin |", "| :--- | :---: | :---: | :---: | :---: | :--- | :---: |",
             *[
-                f"| {r['symbol']} | {get_tier_badge(coin_tier_map.get(r['symbol'], 'NORMAL'))} | {r.get('direction', '-')} | {r['status']} | {r['score']} | {r['reason']} |"
+                f"| {r['symbol']} | {get_tier_badge(coin_tier_map.get(r['symbol'], 'NORMAL'))} | {r.get('direction', '-')} | {r['status']} | {r['score']} | {r['reason']} | {get_engine_label(r)} |"
                 for r in results
             ],
             "", "#### ⚡ Log Aksi", *[f"- {l}" for l in (exec_logs or ["Tidak ada aksi baru"])], "\n",
