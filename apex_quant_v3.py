@@ -400,6 +400,13 @@ def get_engine_label(r):
     if r.get("status") in ("CHOPPY", "NO_TREND", "OVEREXTENDED"):
         return "Mesin 1 (M2: Skip)"
     return "Mesin 1"
+    
+def get_engine_code(sig):
+    reason = str(sig.get("reason", ""))
+    if "[M2A:" in reason: return "M2A"
+    if "[M2B:" in reason: return "M2B"
+    if "[M2C:" in reason: return "M2C"
+    return "M1"
 
 def get_priority_rank(tier, score):
     if tier == "VIP" and score >= MIN_SCORE_ENTRY: return 1
@@ -451,6 +458,28 @@ def is_breakeven_trade(pnl, entry_price, qty):
 def get_performance_and_cb(equity):
     r = bybit_signed_req("GET", "/v5/position/closed-pnl", {"category": "linear", "limit": 50})
     lst = r["result"].get("list", []) if r["ok"] else []
+    
+    # Ambil histori order untuk mencocokkan label mesin (M1, M2A, M2B, M2C) dari orderLinkId
+    r_ord = bybit_signed_req("GET", "/v5/order/history", {"category": "linear", "orderStatus": "Filled", "limit": 50})
+    ord_list = r_ord["result"].get("list", []) if r_ord["ok"] else []
+    engine_entries = []
+    for o in ord_list:
+        lid = str(o.get("orderLinkId") or "")
+        pref = lid.split("_")[0] if "_" in lid else ""
+        if pref in ("M1", "M2A", "M2B", "M2C"):
+            engine_entries.append({
+                "symbol": o.get("symbol", ""),
+                "dir": "LONG" if o.get("side") == "Buy" else "SHORT",
+                "ts": int(o.get("createdTime") or 0),
+                "engine": pref,
+            })
+
+    def _find_trade_engine(sym_t, dir_t, close_ts):
+        for e in engine_entries:
+            if e["symbol"] == sym_t and e["dir"] == dir_t and e["ts"] <= close_ts:
+                return e["engine"]
+        return "-"
+    
     now_ms = int(time.time() * 1000)
     today_str = today_wita_str()
 
@@ -504,6 +533,7 @@ def get_performance_and_cb(equity):
         recent_trades.append({
             "tradeId": tid, "timestampMs": ts, "symbol": sym, "side": side_dir,
             "status": status_tr,
+            "engine": _find_trade_engine(sym, side_dir, ts),
             "entryPrice": ep,
             "exitPrice": float(it.get("avgExitPrice") or 0),
             "qty": qty_tr,
@@ -678,15 +708,11 @@ def manage_positions_mfe(positions, instruments):
         init_risk = abs(avg - sl) if sl_in_loss else (tp_dist / 1.65)
 
         target_sl, label = None, ""
-        # Tahap 2: MFE >= 1.25R -> Lock +0.65R
-        if profit_dist >= init_risk * 1.25:
-            target_sl = (avg + init_risk * 0.65) if is_long else (avg - init_risk * 0.65)
-            label = "Tahap 2 (Lock +0.65R)"
-        # Tahap 1: MFE >= 0.85R -> Lock +0.15R (min +0.15% tutup fee)
-        elif sl_in_loss and profit_dist >= init_risk * 0.85:
+        # Profit Lock 1-Tahap (BE+): MFE >= 0.85R -> Lock +0.15R (min +0.15% tutup fee), lalu biarkan lari ke Full TP
+        if sl_in_loss and profit_dist >= init_risk * 0.85:
             lock_d = max(init_risk * 0.15, avg * 0.0015)
             target_sl = (avg + lock_d) if is_long else (avg - lock_d)
-            label = "Tahap 1 (BE+ Lock +0.15R)"
+            label = "BE+ Lock (+0.15R)"
 
         if target_sl is None:
             continue
@@ -1143,10 +1169,12 @@ def place_entry_v3(sig, inst, equity, available, half_size):
         "category": "linear", "symbol": sym, "buyLeverage": str(lev), "sellLeverage": str(lev)
     })
 
+    eng_code = get_engine_code(sig)
     order_payload = {
         "category": "linear", "symbol": sym, "side": side, "orderType": "Limit",
         "qty": qty_str, "price": entry_str, "timeInForce": "GTC",
         "stopLoss": sl_str, "takeProfit": tp_str, "tpslMode": "Full",
+        "orderLinkId": f"{eng_code}_{int(time.time() * 1000)}",
     }
     res = bybit_signed_req("POST", "/v5/order/create", order_payload)
     if res["ok"]:
