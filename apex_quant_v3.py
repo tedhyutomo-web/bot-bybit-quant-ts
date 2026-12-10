@@ -42,7 +42,8 @@ MIN_ORDER_VALUE_USDT = 6.0
 MAX_SAFE_LEVERAGE = 10
 MAX_RISK_PER_TRADE_PCT = 0.03      # Skip koin jika min-order SL > 3% ekuitas
 DAILY_LOSS_LIMIT_PCT = -0.04       # Rugi harian <= -4% -> Circuit Breaker 8 jam
-COOLING_OFF_HOURS = 8.0
+COOLING_OFF_SL_HOURS = 4.0         # Jeda 4 jam jika 3 SL berturut-turut (1 candle 4H)
+COOLING_OFF_DAILY_HOURS = 8.0      # Jeda 8 jam jika rugi harian <= -4% (1 sesi penuh)
 SL_COOLDOWN_HOURS = 8.0
 MIN_SCORE_ENTRY = 75.0
 EXCELLENT_SCORE = 88.0
@@ -547,8 +548,11 @@ def get_performance_and_cb(equity):
             cm["losses"] += 1
 
     daily_pct = today_pnl / equity if equity > 0 else 0.0
-    cb_trig = (consec_losses >= 3) or (daily_pct <= DAILY_LOSS_LIMIT_PCT)
-    cool_ms = COOLING_OFF_HOURS * 3_600_000
+    daily_trig = daily_pct <= DAILY_LOSS_LIMIT_PCT
+    sl_trig = consec_losses >= 3
+    cb_trig = daily_trig or sl_trig
+    cool_hours = COOLING_OFF_DAILY_HOURS if daily_trig else COOLING_OFF_SL_HOURS
+    cool_ms = cool_hours * 3_600_000
     elapsed = (now_ms - last_loss_ts) if last_loss_ts > 0 else cool_ms
     cooling_active = cb_trig and (elapsed < cool_ms)
     cooling_left = (cool_ms - elapsed) / 3_600_000 if cooling_active else 0.0
