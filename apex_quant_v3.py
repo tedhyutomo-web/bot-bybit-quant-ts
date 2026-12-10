@@ -711,12 +711,12 @@ def has_post_tp_ema7_pullback(k15, tp_ts_ms, direction):
                 return True
     return False
 
-def analyze_engine2_impulse(symbol, ticker, k1h, k15, btc_1h_c, btc_15m, adx_1h, er_1h, chop_1h, quant_power, last_trade=None):
+def analyze_engine2_impulse(symbol, ticker, k1h, k15, k5, btc_1h_c, btc_15m, adx_1h, er_1h, chop_1h, quant_power, last_trade=None):
     """
-    MESIN 2 TRIPLE-MODE (All-Weather Complement untuk Mesin 1):
+    MESIN 2 DUAL-MODE TREND-ONLY (Dengan Verifikasi 2 Langkah 5m):
     - Mode 2A (ETI): Awal tren / reversal 15m saat 4H/1H lagging atau ADX baru naik.
-    - Mode 2B (Band-Walk): Lanjutan tren kuat panjang & koreksi dangkal EMA7 (over-bull/over-bear) dengan pagar anti-pucuk.
-    - Mode 2C (Mean-Reversion): Pantulan ekstrem BB/Z-Score saat pasar 1H sideways (ADX < 22).
+    - Mode 2B (Band-Walk): Lanjutan tren kuat panjang & koreksi dangkal EMA7.
+    (Mode 2C Range dihapus untuk mencegah posisi melawan arus / negative skew).
     """
     o15, h15, l15, c15, v15 = k15["o"][:-1], k15["h"][:-1], k15["l"][:-1], k15["c"][:-1], k15["v"][:-1]
     c1 = k1h["c"][:-1]
@@ -761,6 +761,18 @@ def analyze_engine2_impulse(symbol, ticker, k1h, k15, btc_1h_c, btc_15m, adx_1h,
             return headwind and not rs_ext_ok
         return False
 
+    def _confirm_5m(direction):
+        # Verifikasi Langkah ke-2 (Instan): Closed candle 5m terakhir wajib searah & di sisi aman EMA7 5m
+        if not k5 or len(k5["c"]) < 15:
+            return False
+        o5, c5 = k5["o"][:-1], k5["c"][:-1]
+        ema7_5 = ema_series(c5, 7)[-1]
+        if ema7_5 is None:
+            return False
+        if direction == "LONG":
+            return (c5[-1] > o5[-1]) and (c5[-1] >= ema7_5)
+        return (c5[-1] < o5[-1]) and (c5[-1] <= ema7_5)
+
     # ==========================================================================
     # MODE 2A: EARLY TREND IGNITION (ETI) — Awal Tren / Reversal / Lagging ADX
     # ==========================================================================
@@ -778,7 +790,7 @@ def analyze_engine2_impulse(symbol, ticker, k1h, k15, btc_1h_c, btc_15m, adx_1h,
             dist_ema14 = abs(price - ema14[-1]) / max(atr_15, 1e-12)
 
             if micro_break and rsi_ok and candle_ok and body_purity >= 0.58 and rel_vol >= 1.20 and dist_ema14 <= 1.35 and ver >= 1.05:
-                if not _btc_headwind(eti_dir):
+                if not _btc_headwind(eti_dir) and _confirm_5m(eti_dir):
                     sl_pct = max(0.008, min(0.016, (atr_15 * 1.15) / price))
                     sl_price = price * (1.0 - sl_pct) if eti_dir == "LONG" else price * (1.0 + sl_pct)
                     tp1_price = price * (1.0 + sl_pct * 1.65) if eti_dir == "LONG" else price * (1.0 - sl_pct * 1.65)
@@ -793,7 +805,7 @@ def analyze_engine2_impulse(symbol, ticker, k1h, k15, btc_1h_c, btc_15m, adx_1h,
                         "engine": "M2_IMPULSE", "score": round(score, 1), "quant": quant_power,
                         "entry": price, "bid": ticker.get("bid", price), "ask": ticker.get("ask", price),
                         "sl": sl_price, "tp1": tp1_price, "slPct": sl_pct,
-                        "reason": f"[M2A:ETI] EMAFlip Dist:{dist_ema14:.2f}xATR RSI:{rsi_15:.0f} VER:{ver:.2f} Vol:{rel_vol:.1f}x",
+                        "reason": f"[M2A:ETI] EMAFlip+5mOK Dist:{dist_ema14:.2f}xATR RSI:{rsi_15:.0f} VER:{ver:.2f} Vol:{rel_vol:.1f}x",
                     }
 
         # ======================================================================
@@ -802,16 +814,14 @@ def analyze_engine2_impulse(symbol, ticker, k1h, k15, btc_1h_c, btc_15m, adx_1h,
         bw_dir = "LONG" if bull_now else ("SHORT" if bear_now else None)
         if bw_dir and adx_15 >= 24.0 and er_15 >= 0.35 and ver >= 1.05 and not _is_dup_reentry(bw_dir):
             dist_ema7 = abs(price - ema7[-1]) / max(atr_15, 1e-12)
-            # Nafas masih panjang: Z-Score kuat (1.0-2.35) & RSI belum klimaks (maks 80 / min 20)
             z_ok = (1.0 <= z_now <= 2.35) if bw_dir == "LONG" else (-2.35 <= z_now <= -1.0)
             rsi_bw = (58.0 <= rsi_15 <= 80.0) if bw_dir == "LONG" else (20.0 <= rsi_15 <= 42.0)
             candle_ok = (c15[-1] > o15[-1]) if bw_dir == "LONG" else (c15[-1] < o15[-1])
-            # Koreksi dangkal menyentuh/dekat EMA7 ATAU dorongan body kuat searah tren
             near_ema7 = (l15[-1] <= ema7[-1] + atr_15 * 0.25) if bw_dir == "LONG" else (h15[-1] >= ema7[-1] - atr_15 * 0.25)
             strong_push = body_purity >= 0.62 and rel_vol >= 1.25
 
             if z_ok and rsi_bw and candle_ok and dist_ema7 <= 0.85 and rel_vol >= 1.00 and (near_ema7 or strong_push):
-                if not _btc_headwind(bw_dir):
+                if not _btc_headwind(bw_dir) and _confirm_5m(bw_dir):
                     sl_pct = max(0.008, min(0.016, (atr_15 * 1.15) / price))
                     sl_price = price * (1.0 - sl_pct) if bw_dir == "LONG" else price * (1.0 + sl_pct)
                     tp1_price = price * (1.0 + sl_pct * 1.65) if bw_dir == "LONG" else price * (1.0 - sl_pct * 1.65)
@@ -826,34 +836,8 @@ def analyze_engine2_impulse(symbol, ticker, k1h, k15, btc_1h_c, btc_15m, adx_1h,
                         "engine": "M2_IMPULSE", "score": round(score, 1), "quant": quant_power,
                         "entry": price, "bid": ticker.get("bid", price), "ask": ticker.get("ask", price),
                         "sl": sl_price, "tp1": tp1_price, "slPct": sl_pct,
-                        "reason": f"[M2B:BANDWALK] ADX15:{adx_15:.0f} ER15:{er_15:.2f} Z:{z_now:+.2f} RSI:{rsi_15:.0f} Vol:{rel_vol:.1f}x",
+                        "reason": f"[M2B:BANDWALK] 5mOK ADX15:{adx_15:.0f} ER15:{er_15:.2f} Z:{z_now:+.2f} RSI:{rsi_15:.0f} Vol:{rel_vol:.1f}x",
                     }
-
-    # ==========================================================================
-    # MODE 2C: RANGE MEAN-REVERSION — Sideways Sniper (BTC, Major, Midcap, Alt)
-    # ==========================================================================
-    if adx_1h < 22.0 and chop_1h >= 45.0:
-        z_prev = calc_zscore(c15[:-1], 20)
-        long_mr = (min(z_prev, z_now) <= -1.75) and (rsi_15 <= 38.0) and (c15[-1] > o15[-1]) and ((c15[-1] - l15[-1]) / rng >= 0.55)
-        short_mr = (max(z_prev, z_now) >= 1.75) and (rsi_15 >= 62.0) and (c15[-1] < o15[-1]) and ((h15[-1] - c15[-1]) / rng >= 0.55)
-        mr_dir = "LONG" if long_mr else ("SHORT" if short_mr else None)
-
-        if mr_dir and not _is_dup_reentry(mr_dir) and not _btc_headwind(mr_dir):
-            sl_pct = max(0.007, min(0.014, (atr_15 * 1.05) / price))
-            sl_price = price * (1.0 - sl_pct) if mr_dir == "LONG" else price * (1.0 + sl_pct)
-            tp1_price = price * (1.0 + sl_pct * 1.35) if mr_dir == "LONG" else price * (1.0 - sl_pct * 1.35)
-
-            score = 78.0
-            if abs(min(z_prev, z_now) if mr_dir == "LONG" else max(z_prev, z_now)) >= 2.1: score += 6.0
-            if rel_vol >= 1.15: score += 5.0
-
-            return {
-                "symbol": symbol, "direction": mr_dir, "status": "ENTRY_READY",
-                "engine": "M2_IMPULSE", "score": round(score, 1), "quant": quant_power,
-                "entry": price, "bid": ticker.get("bid", price), "ask": ticker.get("ask", price),
-                "sl": sl_price, "tp1": tp1_price, "slPct": sl_pct,
-                "reason": f"[M2C:RANGE] Z:{z_now:+.2f} RSI15:{rsi_15:.0f} ADX1H:{adx_1h} CHOP:{chop_1h} Vol:{rel_vol:.1f}x",
-            }
 
     return None
 
@@ -880,7 +864,7 @@ def analyze_coin_v3(symbol, ticker, btc_1h_c, btc_15m, last_trade):
     quant_power = round((adx_1h * er_1h) / max(chop_1h, 1.0) * 100.0, 2)
 
     if adx_1h < 18 or chop_1h > 55 or er_1h < 0.25:
-        m2_sig = analyze_engine2_impulse(symbol, ticker, k1h, k15, btc_1h_c, btc_15m, adx_1h, er_1h, chop_1h, quant_power, last_trade)
+        m2_sig = analyze_engine2_impulse(symbol, ticker, k1h, k15, k5, btc_1h_c, btc_15m, adx_1h, er_1h, chop_1h, quant_power, last_trade)
         if m2_sig:
             return m2_sig
         return {"symbol": symbol, "direction": "-", "status": "CHOPPY", "reason": f"Pasar 1H choppy (ADX:{adx_1h}, CHOP:{chop_1h}, ER:{er_1h})", "score": 0, "quant": quant_power}
@@ -891,7 +875,7 @@ def analyze_coin_v3(symbol, ticker, btc_1h_c, btc_15m, last_trade):
     elif price < ema20_4h and price < ema50_1h and mdi_1h > pdi_1h:
         direction = "SHORT"
     else:
-        m2_sig = analyze_engine2_impulse(symbol, ticker, k1h, k15, btc_1h_c, btc_15m, adx_1h, er_1h, chop_1h, quant_power, last_trade)
+        m2_sig = analyze_engine2_impulse(symbol, ticker, k1h, k15, k5, btc_1h_c, btc_15m, adx_1h, er_1h, chop_1h, quant_power, last_trade)
         if m2_sig:
             return m2_sig
         return {"symbol": symbol, "direction": "-", "status": "NO_TREND", "reason": "4H & 1H tidak searah", "score": 0, "quant": quant_power}
@@ -913,7 +897,7 @@ def analyze_coin_v3(symbol, ticker, btc_1h_c, btc_15m, last_trade):
     # Hard Gate 2: Value Zone (Anti-Pucuk <= 0.85 * ATR dari EMA14/20 15M)
     dist_ema = min(abs(price - ema14_15), abs(price - ema20_15))
     if dist_ema > atr_15 * 0.85:
-        m2_sig = analyze_engine2_impulse(symbol, ticker, k1h, k15, btc_1h_c, btc_15m, adx_1h, er_1h, chop_1h, quant_power, last_trade)
+        m2_sig = analyze_engine2_impulse(symbol, ticker, k1h, k15, k5, btc_1h_c, btc_15m, adx_1h, er_1h, chop_1h, quant_power, last_trade)
         if m2_sig:
             return m2_sig
         return {"symbol": symbol, "direction": direction, "status": "OVEREXTENDED", "reason": f"Jauh dari Value Zone EMA14/20 ({dist_ema/atr_15:.2f}x ATR)", "score": 0, "quant": quant_power}
@@ -1209,6 +1193,7 @@ def main():
         [
             t for t in tickers.values()
             if t["turnover24h"] >= 20_000_000
+            and t["spreadPct"] <= 0.0010
             and t["symbol"] not in excluded
             and t["symbol"] not in tiered_symbols
             and is_crypto_spot_backed(t["symbol"], spot_symbols)
