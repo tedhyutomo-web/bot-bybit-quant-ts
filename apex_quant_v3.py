@@ -657,51 +657,6 @@ def manage_positions_mfe(positions, instruments):
         if sl <= 0 or tp <= 0:
             continue
 
-        # --- QUANT ADVERSE MICRO-STRUCTURE EXIT (100% Kuantitatif, Nol Waktu) ---
-        # Hanya aktif jika: (1) Profit Lock belum kena, (2) Posisi sedang tertekan (PnL <= -0.25%),
-        # (3) 2 closed candle 5m patah EMA14 5m + EMA7/14 silang + RSI 5m rusak + candle terakhir searah rugi.
-        sl_in_loss = (sl < avg) if is_long else (sl > avg)
-        if sl_in_loss and pnl_pct <= -0.25:
-            k5_pos = fetch_klines(sym, 5, 45)
-            if k5_pos:
-                o5_p, c5_p = k5_pos["o"][:-1], k5_pos["c"][:-1]
-                ema7_5p = ema_series(c5_p, 7)
-                ema14_5p = ema_series(c5_p, 14)
-                rsi_5p = calc_rsi(c5_p, 14)
-
-                if (
-                    len(ema14_5p) >= 2
-                    and ema7_5p[-1] is not None
-                    and ema14_5p[-1] is not None
-                    and ema14_5p[-2] is not None
-                ):
-                    if is_long:
-                        broken_5m = (c5_p[-1] < ema14_5p[-1]) and (c5_p[-2] < ema14_5p[-2]) and (ema7_5p[-1] < ema14_5p[-1])
-                        mom_dead = (rsi_5p < 42.0) and (c5_p[-1] < o5_p[-1])
-                    else:
-                        broken_5m = (c5_p[-1] > ema14_5p[-1]) and (c5_p[-2] > ema14_5p[-2]) and (ema7_5p[-1] > ema14_5p[-1])
-                        mom_dead = (rsi_5p > 58.0) and (c5_p[-1] > o5_p[-1])
-
-                    if broken_5m and mom_dead:
-                        tick_p = instruments.get(sym, {}).get("tickSize", 0.01)
-                        be_price = avg * (1.0015 if is_long else 0.9985)
-                        be_str = round_step(be_price, tick_p)
-                        alasan_q = f"5m-Break PnL:{pnl_pct:.2f}% RSI5:{rsi_5p:.0f}"
-
-                        need_tp_be = (tp > be_price * 1.0005) if is_long else (tp < be_price * 0.9995)
-                        if need_tp_be:
-                            if not LIVE_EXECUTION:
-                                logs.append(f"🧪 [DRY-RUN QUANT TP->BE] {sym} ({alasan_q}) | TP -> {be_str}")
-                                has_action = True
-                                continue
-                            r_ts = bybit_signed_req("POST", "/v5/position/trading-stop", {
-                                "category": "linear", "symbol": sym, "takeProfit": be_str, "tpslMode": "Full", "positionIdx": 0
-                            })
-                            if r_ts["ok"]:
-                                logs.append(f"🛡️ [QUANT EXIT TP->BE] {sym} ({alasan_q}) | TP -> {be_str}")
-                                has_action = True
-                                continue
-
         peak = get_peak_since_entry(sym, is_long, pos["createdTime"], mark)
         profit_dist = (peak - avg) if is_long else (avg - peak)
         if profit_dist <= 0:
