@@ -1,0 +1,24 @@
+name: APEX Backtest 90 Hari
+
+on:
+  workflow_dispatch:
+    inputs:
+      days:
+        description: "Jumlah hari backtest (default 90)"
+        required: false
+        default: "90"
+
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Jalankan Backtest 4 Skenario
+        env:
+          BYBIT_API_BASE: ${{ secrets.BYBIT_API_BASE }}
+          RELAY_SECRET: ${{ secrets.RELAY_SECRET }}
+          BACKTEST_DAYS: ${{ github.event.inputs.days || '90' }}
+        run: python backtest_apex.py
