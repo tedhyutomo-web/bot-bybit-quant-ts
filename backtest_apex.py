@@ -2,11 +2,12 @@ import os
 import time
 import math
 import json
+import bisect
 import urllib.parse
 import urllib.request
 
 # ==============================================================================
-# KONFIGURASI BACKTEST: REGIME-FILTERED & 2-LAYER SCALED (25 KOIN | 1H ONLY)
+# KONFIGURASI BACKTEST: DUAL-ENGINE + SAKLAR REZIM ADX 4H (SIMULASI SALDO $13.7)
 # ==============================================================================
 BYBIT_BASE = os.getenv("BYBIT_API_BASE", "https://api.bybit.com").rstrip("/")
 RELAY_SECRET = os.getenv("RELAY_SECRET", "").strip()
@@ -17,13 +18,16 @@ COINS = [
     "ADAUSDT", "AVAXUSDT", "LINKUSDT", "SUIUSDT", "BNBUSDT",
 ]
 
-FEE_TAKER_PCT = 0.0010  # 0.10% pulang-pergi (konservatif)
+FEE_TAKER_PCT = 0.0010   # 0.10% pulang-pergi (konservatif)
+INITIAL_CAPITAL = 13.70
+RISK_M1_PCT = 0.03       # Mesin 1 (2-Layer BB 1H): 3.0% per trade
+RISK_M2_PCT = 0.015      # Mesin 2 (Supertrend 4H): 1.5% per trade
 
 # ==============================================================================
-# FETCH DATA HISTORIS BYBIT V5 (1H ONLY)
+# FETCH DATA HISTORIS BYBIT V5
 # ==============================================================================
 def _headers():
-    h = {"Accept": "application/json", "User-Agent": "ApexMeanRevV2/1.0"}
+    h = {"Accept": "application/json", "User-Agent": "ApexDualEngineBacktest/1.0"}
     if RELAY_SECRET:
         h["x-relay-secret"] = RELAY_SECRET
     return h
@@ -152,60 +156,47 @@ def adx_series(h, l, c, period=14):
             adx_o[idx] = val
     return adx_o
 
-# ==============================================================================
-# METODE 1: REGIME-FILTERED MEAN REVERSION (BB + RSI + EMA200 + ADX < 25)
-# ==============================================================================
-def run_regime_filtered_mr(kl, start_ms, bb_sd=2.0, rsi_low=32.0, rsi_high=68.0, sl_atr=2.0, max_adx=25.0):
-    h, l, c, t = kl["h"], kl["l"], kl["c"], kl["t"]
-    ema200 = ema_series(c, 200)
-    rsi = rsi_series(c, 14)
-    atr = atr_series(h, l, c, 14)
-    adx = adx_series(h, l, c, 14)
-    trades = []
-    pos = None
+def supertrend_series(h, l, c, period=10, mult=3.0):
+    n = len(c)
+    atr = atr_series(h, l, c, period)
+    st_dir = [0] * n
+    st_val = [None] * n
+    upper = [0.0] * n
+    lower = [0.0] * n
 
-    for i in range(205, len(c)):
-        if t[i] < start_ms or ema200[i] is None or atr[i] is None:
+    for i in range(period, n):
+        if atr[i] is None:
             continue
-        win = c[i - 19:i + 1]
-        mid = sum(win) / 20.0
-        std = math.sqrt(sum((x - mid) ** 2 for x in win) / 20.0)
-        up_bb, lo_bb = mid + bb_sd * std, mid - bb_sd * std
+        hl2 = (h[i] + l[i]) / 2.0
+        basic_u = hl2 + mult * atr[i]
+        basic_l = hl2 - mult * atr[i]
 
-        if pos is None:
-            # Rem Rezim: Hanya masuk saat pasar tidak sedang trending/crash ekstrem
-            if adx[i] >= max_adx:
-                continue
-            if c[i] > ema200[i] and c[i] < lo_bb and rsi[i] < rsi_low:
-                risk = max(atr[i] * sl_atr, c[i] * 0.01)
-                pos = {"d": "LONG", "entry": c[i], "sl": c[i] - risk, "risk": risk, "t_in": t[i]}
-            elif c[i] < ema200[i] and c[i] > up_bb and rsi[i] > rsi_high:
-                risk = max(atr[i] * sl_atr, c[i] * 0.01)
-                pos = {"d": "SHORT", "entry": c[i], "sl": c[i] + risk, "risk": risk, "t_in": t[i]}
+        if i == period or st_val[i - 1] is None:
+            upper[i], lower[i] = basic_u, basic_l
+            st_dir[i] = 1 if c[i] >= hl2 else -1
+            st_val[i] = lower[i] if st_dir[i] == 1 else upper[i]
+            continue
+
+        upper[i] = basic_u if (basic_u < upper[i - 1] or c[i - 1] > upper[i - 1]) else upper[i - 1]
+        lower[i] = basic_l if (basic_l > lower[i - 1] or c[i - 1] < lower[i - 1]) else lower[i - 1]
+
+        if st_dir[i - 1] == 1:
+            st_dir[i] = -1 if c[i] < lower[i] else 1
         else:
-            is_long = pos["d"] == "LONG"
-            hit_sl = (l[i] <= pos["sl"]) if is_long else (h[i] >= pos["sl"])
-            hit_tp = (h[i] >= mid) if is_long else (l[i] <= mid)
-            if hit_sl or hit_tp:
-                exit_px = pos["sl"] if hit_sl else mid
-                raw_r = ((exit_px - pos["entry"]) / pos["risk"]) if is_long else ((pos["entry"] - exit_px) / pos["risk"])
-                fee_r = (FEE_TAKER_PCT * pos["entry"]) / pos["risk"]
-                net_r = raw_r - fee_r
-                hold_h = (t[i] - pos["t_in"]) / 3_600_000.0
-                trades.append({"status": "TP" if net_r > 0 else "SL", "r": net_r, "hold_h": hold_h, "t_out": t[i]})
-                pos = None
-    return trades
+            st_dir[i] = 1 if c[i] > upper[i] else -1
+        st_val[i] = lower[i] if st_dir[i] == 1 else upper[i]
+    return st_dir, st_val, atr
 
 # ==============================================================================
-# METODE 2: 2-LAYER SCALED MEAN REVERSION (50% @ BB 2.0 + 50% @ BB 3.0)
+# MESIN 1: 2-LAYER SCALED BB + REM CRASH BTC (1H)
 # ==============================================================================
-def run_2layer_scaled_mr(kl, start_ms, use_adx_filter=False, max_adx=25.0, btc_kl=None):
-    h, l, c, t = kl["h"], kl["l"], kl["c"], kl["t"]
+def run_m1_2layer_bb(k1h, k4h, adx4h, btc_1h, start_ms, adx_switch=None):
+    h, l, c, t = k1h["h"], k1h["l"], k1h["c"], k1h["t"]
+    t4 = k4h["t"]
     ema200 = ema_series(c, 200)
     rsi = rsi_series(c, 14)
     atr = atr_series(h, l, c, 14)
-    adx = adx_series(h, l, c, 14)
-    btc_t_map = {ts: idx for idx, ts in enumerate(btc_kl["t"])} if btc_kl else {}
+    btc_t_map = {ts: idx for idx, ts in enumerate(btc_1h["t"])} if btc_1h else {}
     trades = []
     pos = None
 
@@ -219,126 +210,67 @@ def run_2layer_scaled_mr(kl, start_ms, use_adx_filter=False, max_adx=25.0, btc_k
         up3, lo3 = mid + 3.0 * std, mid - 3.0 * std
 
         if pos is None:
-            if use_adx_filter and adx[i] >= max_adx:
-                continue
+            # Saklar Rezim: Jika aktif, Mesin 1 hanya boleh jalan saat ADX 4H < adx_switch
+            if adx_switch is not None:
+                i4 = bisect.bisect_right(t4, t[i]) - 1
+                if i4 < 30 or adx4h[i4] >= adx_switch:
+                    continue
 
-            # Rem Crash/Pump BTC 4 Jam (>= 2.5%)
             btc_crash, btc_pump = False, False
-            if btc_kl:
+            if btc_1h:
                 bi = btc_t_map.get(t[i])
                 if bi is not None and bi >= 4:
-                    btc_chg_4h = (btc_kl["c"][bi] - btc_kl["c"][bi - 4]) / btc_kl["c"][bi - 4]
-                    btc_crash = btc_chg_4h <= -0.025
-                    btc_pump = btc_chg_4h >= 0.025
+                    chg = (btc_1h["c"][bi] - btc_1h["c"][bi - 4]) / btc_1h["c"][bi - 4]
+                    btc_crash = chg <= -0.025
+                    btc_pump = chg >= 0.025
 
             if (not btc_crash) and c[i] > ema200[i] and c[i] < lo2 and rsi[i] < 32.0:
                 sl_dist = max(atr[i] * 3.0, c[i] * 0.015)
-                pos = {
-                    "d": "LONG", "e1": c[i], "e2": None, "avg": c[i],
-                    "sl": c[i] - sl_dist, "sl_dist": sl_dist, "layers": 1, "t_in": t[i]
-                }
+                pos = {"d": "LONG", "e1": c[i], "avg": c[i], "sl": c[i] - sl_dist, "sl_dist": sl_dist, "layers": 1}
             elif (not btc_pump) and c[i] < ema200[i] and c[i] > up2 and rsi[i] > 68.0:
                 sl_dist = max(atr[i] * 3.0, c[i] * 0.015)
-                pos = {
-                    "d": "SHORT", "e1": c[i], "e2": None, "avg": c[i],
-                    "sl": c[i] + sl_dist, "sl_dist": sl_dist, "layers": 1, "t_in": t[i]
-                }
+                pos = {"d": "SHORT", "e1": c[i], "avg": c[i], "sl": c[i] + sl_dist, "sl_dist": sl_dist, "layers": 1}
         else:
             is_long = pos["d"] == "LONG"
-            # Cek apakah Layer 2 (BB 3.0) terisi sebelum SL
             if pos["layers"] == 1:
                 if is_long and l[i] <= lo3 and lo3 > pos["sl"]:
-                    pos["e2"] = lo3
                     pos["avg"] = (pos["e1"] + lo3) / 2.0
                     pos["layers"] = 2
                 elif (not is_long) and h[i] >= up3 and up3 < pos["sl"]:
-                    pos["e2"] = up3
                     pos["avg"] = (pos["e1"] + up3) / 2.0
                     pos["layers"] = 2
 
             hit_sl = (l[i] <= pos["sl"]) if is_long else (h[i] >= pos["sl"])
             hit_tp = (h[i] >= mid) if is_long else (l[i] <= mid)
-
             if hit_sl or hit_tp:
                 exit_px = pos["sl"] if hit_sl else mid
-                # Normalisasi R: 1 Layer = 0.5x size, 2 Layer = 1.0x size (maks rugi tetap ~1.0R)
                 size_mult = 0.5 if pos["layers"] == 1 else 1.0
                 raw_r = (((exit_px - pos["avg"]) / pos["sl_dist"]) if is_long else ((pos["avg"] - exit_px) / pos["sl_dist"])) * size_mult
                 fee_r = ((FEE_TAKER_PCT * pos["avg"]) / pos["sl_dist"]) * size_mult
                 net_r = raw_r - fee_r
-                hold_h = (t[i] - pos["t_in"]) / 3_600_000.0
-                trades.append({"status": "TP" if net_r > 0 else "SL", "r": net_r, "hold_h": hold_h, "t_out": t[i]})
+                trades.append({"engine": "M1", "status": "TP" if net_r > 0 else "SL", "r": net_r, "risk_pct": RISK_M1_PCT, "t_out": t[i]})
                 pos = None
     return trades
 
-def summarize(trades, days):
-    trades_sorted = sorted(trades, key=lambda x: x["t_out"])
-    tp = sum(1 for x in trades_sorted if x["status"] == "TP")
-    sl = sum(1 for x in trades_sorted if x["status"] == "SL")
-    decided = tp + sl
-    wr = (tp / decided * 100.0) if decided > 0 else 0.0
-    net_r = sum(x["r"] for x in trades_sorted)
-    gross_w = sum(x["r"] for x in trades_sorted if x["r"] > 0)
-    gross_l = abs(sum(x["r"] for x in trades_sorted if x["r"] < 0))
-    pf = (gross_w / gross_l) if gross_l > 0 else 0.0
-    per_week = len(trades_sorted) / max(1.0, days / 7.0)
-    avg_hold = (sum(x["hold_h"] for x in trades_sorted) / len(trades_sorted)) if trades_sorted else 0.0
+# ==============================================================================
+# MESIN 2: SUPERTREND (10,3) + EMA200 (4H)
+# ==============================================================================
+def run_m2_supertrend_4h(k4h, adx4h, start_ms, adx_switch=None):
+    h, l, c, t = k4h["h"], k4h["l"], k4h["c"], k4h["t"]
+    ema200 = ema_series(c, 200)
+    st_dir, st_val, atr = supertrend_series(h, l, c, 10, 3.0)
+    trades = []
+    pos = None
 
-    max_sl_streak, cur_streak = 0, 0
-    for x in trades_sorted:
-        if x["status"] == "SL":
-            cur_streak += 1
-            if cur_streak > max_sl_streak:
-                max_sl_streak = cur_streak
-        else:
-            cur_streak = 0
+    for i in range(205, len(c)):
+        if t[i] < start_ms or ema200[i] is None or st_val[i] is None or atr[i] is None:
+            continue
+        if pos is None:
+            # Saklar Rezim: Jika aktif, Mesin 2 hanya boleh jalan saat ADX 4H >= adx_switch
+            if adx_switch is not None and adx4h[i] < adx_switch:
+                continue
 
-    return {
-        "total": len(trades_sorted), "tp": tp, "sl": sl, "wr": wr,
-        "pf": pf, "net_r": net_r, "per_week": per_week,
-        "avg_hold": avg_hold, "max_sl": max_sl_streak
-    }
-
-def main():
-    end_ms = int(time.time() * 1000)
-    start_ms = end_ms - DAYS * 24 * 3_600_000
-    print(f"🛡️ Memulai Backtest Regime-Filtered & 2-Layer Scaled ({DAYS} Hari | {len(COINS)} Koin)...")
-
-    data_1h = {}
-    for sym in COINS:
-        print(f"  ⬇️ Mengambil data {sym} (1H)...")
-        k1 = fetch_klines_range(sym, 60, start_ms - 220 * 3_600_000, end_ms)
-        if k1:
-            data_1h[sym] = k1
-
-    btc_1h = data_1h.get("BTCUSDT")
-    tests = [
-        ("1. Regime-Filtered BB 2.0 (1H | ADX < 25)",           [t for k in data_1h.values() for t in run_regime_filtered_mr(k, start_ms, 2.0, 32, 68, 2.0, 25.0)]),
-        ("2. Regime-Filtered BB 2.5 (1H | ADX < 25)",           [t for k in data_1h.values() for t in run_regime_filtered_mr(k, start_ms, 2.5, 28, 72, 2.5, 25.0)]),
-        ("3. 2-Layer Scaled BB 2.0+3.0 (1H | No ADX)",          [t for k in data_1h.values() for t in run_2layer_scaled_mr(k, start_ms, False, 25.0)]),
-        ("4. Combo: ADX < 25 + 2-Layer Scaled BB (1H)",         [t for k in data_1h.values() for t in run_2layer_scaled_mr(k, start_ms, True, 25.0)]),
-        ("5. 2-Layer Scaled BB + Rem Crash BTC (1H)",           [t for k in data_1h.values() for t in run_2layer_scaled_mr(k, start_ms, False, 25.0, btc_1h)]),
-        ("6. Combo: ADX < 25 + 2-Layer + Rem Crash BTC (1H)",   [t for k in data_1h.values() for t in run_2layer_scaled_mr(k, start_ms, True, 25.0, btc_1h)]),
-    ]
-
-    lines = [
-        f"## 🛡️ UJI REGIME-FILTERED & 2-LAYER SCALED ({DAYS} Hari | {len(data_1h)} Koin)",
-        "",
-        "| Strategi | Trade/Mgg | Avg Hold | Max SL Beruntun | Win Rate | Profit Factor | Net Profit (R) |",
-        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
-    ]
-    for label, trs in tests:
-        s = summarize(trs, DAYS)
-        lines.append(
-            f"| **{label}** | {s['per_week']:.1f}x | {s['avg_hold']:.1f} jam | {s['max_sl']}x | **{s['wr']:.1f}%** | **{s['pf']:.2f}** | **{s['net_r']:+.2f}R** |"
-        )
-
-    report = "\n".join(lines)
-    print("\n" + report)
-    summary_path = os.getenv("GITHUB_STEP_SUMMARY", "").strip()
-    if summary_path:
-        with open(summary_path, "a", encoding="utf-8") as f:
-            f.write(report + "\n")
-
-if __name__ == "__main__":
-    main()
+            flip_bull = (st_dir[i] == 1 and st_dir[i - 1] == -1 and c[i] > ema200[i])
+            flip_bear = (st_dir[i] == -1 and st_dir[i - 1] == 1 and c[i] < ema200[i])
+            if flip_bull:
+                risk = max(abs(c[i] - st_val[i]), atr[i] * 1.5, c[i] * 0.
