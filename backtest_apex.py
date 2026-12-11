@@ -273,4 +273,113 @@ def run_m2_supertrend_4h(k4h, adx4h, start_ms, adx_switch=None):
             flip_bull = (st_dir[i] == 1 and st_dir[i - 1] == -1 and c[i] > ema200[i])
             flip_bear = (st_dir[i] == -1 and st_dir[i - 1] == 1 and c[i] < ema200[i])
             if flip_bull:
-                risk = max(abs(c[i] - st_val[i]), atr[i] * 1.5, c[i] * 0.
+                risk = max(abs(c[i] - st_val[i]), atr[i] * 1.5, c[i] * 0.01)
+                pos = {"d": "LONG", "entry": c[i], "sl": c[i] - risk, "risk": risk}
+            elif flip_bear:
+                risk = max(abs(st_val[i] - c[i]), atr[i] * 1.5, c[i] * 0.01)
+                pos = {"d": "SHORT", "entry": c[i], "sl": c[i] + risk, "risk": risk}
+        else:
+            is_long = pos["d"] == "LONG"
+            hit_sl = (l[i] <= pos["sl"]) if is_long else (h[i] >= pos["sl"])
+            flip_exit = (st_dir[i] == -1) if is_long else (st_dir[i] == 1)
+            if hit_sl or flip_exit:
+                exit_px = pos["sl"] if hit_sl else c[i]
+                raw_r = ((exit_px - pos["entry"]) / pos["risk"]) if is_long else ((pos["entry"] - exit_px) / pos["risk"])
+                fee_r = (FEE_TAKER_PCT * pos["entry"]) / pos["risk"]
+                net_r = raw_r - fee_r
+                trades.append({"engine": "M2", "status": "TP" if net_r > 0 else "SL", "r": net_r, "risk_pct": RISK_M2_PCT, "t_out": t[i]})
+                pos = None
+    return trades
+
+# ==============================================================================
+# SIMULASI PORTOFOLIO & COMPOUNDING SALDO $13.70
+# ==============================================================================
+def simulate_portfolio(trades, days):
+    ts = sorted(trades, key=lambda x: x["t_out"])
+    eq = INITIAL_CAPITAL
+    peak = INITIAL_CAPITAL
+    max_dd = 0.0
+    max_sl, cur_sl = 0, 0
+
+    for x in ts:
+        pnl_usd = eq * x["risk_pct"] * x["r"]
+        eq = max(0.01, eq + pnl_usd)
+        if eq > peak:
+            peak = eq
+        dd = (peak - eq) / peak * 100.0
+        if dd > max_dd:
+            max_dd = dd
+
+        if x["status"] == "SL":
+            cur_sl += 1
+            if cur_sl > max_sl:
+                max_sl = cur_sl
+        else:
+            cur_sl = 0
+
+    tp = sum(1 for x in ts if x["status"] == "TP")
+    sl = sum(1 for x in ts if x["status"] == "SL")
+    decided = tp + sl
+    wr = (tp / decided * 100.0) if decided > 0 else 0.0
+    gw = sum(x["r"] * x["risk_pct"] for x in ts if x["r"] > 0)
+    gl = abs(sum(x["r"] * x["risk_pct"] for x in ts if x["r"] < 0))
+    pf = (gw / gl) if gl > 0 else 0.0
+    per_week = len(ts) / max(1.0, days / 7.0)
+    growth_pct = (eq - INITIAL_CAPITAL) / INITIAL_CAPITAL * 100.0
+
+    return {
+        "per_week": per_week, "wr": wr, "pf": pf, "max_sl": max_sl,
+        "max_dd": max_dd, "final_eq": eq, "growth": growth_pct,
+        "m1_cnt": sum(1 for x in ts if x["engine"] == "M1"),
+        "m2_cnt": sum(1 for x in ts if x["engine"] == "M2"),
+    }
+
+def main():
+    end_ms = int(time.time() * 1000)
+    start_ms = end_ms - DAYS * 24 * 3_600_000
+    print(f"⚡ Memulai Simulasi Dual-Engine & Saklar ADX 4H ({DAYS} Hari | Modal ${INITIAL_CAPITAL:.2f})...")
+
+    data_1h, data_4h, adx_4h_map = {}, {}, {}
+    for sym in COINS:
+        print(f"  ⬇️ Mengambil data {sym} (4H & 1H)...")
+        k4 = fetch_klines_range(sym, 240, start_ms - 220 * 14_400_000, end_ms)
+        k1 = fetch_klines_range(sym, 60, start_ms - 220 * 3_600_000, end_ms)
+        if k4 and k1:
+            data_4h[sym] = k4
+            data_1h[sym] = k1
+            adx_4h_map[sym] = adx_series(k4["h"], k4["l"], k4["c"], 14)
+
+    btc_1h = data_1h.get("BTCUSDT")
+
+    scenarios = [
+        ("1. Dual-Engine TANPA Saklar (M1 & M2 Bebas)",    None),
+        ("2. Dual-Engine Saklar ADX 4H = 20 (<20 M1, >=20 M2)", 20.0),
+        ("3. Dual-Engine Saklar ADX 4H = 25 (<25 M1, >=25 M2)", 25.0),
+    ]
+
+    lines = [
+        f"## ⚡ SIMULASI DUAL-ENGINE + SAKLAR ADX 4H ({DAYS} Hari | {len(data_1h)} Koin | Modal ${INITIAL_CAPITAL:.2f})",
+        "",
+        "| Skenario | Trade/Mgg (M1/M2) | WR | PF | Max SL | Max DD | Saldo Akhir | Growth |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+    ]
+
+    for label, sw in scenarios:
+        all_t = []
+        for sym in data_1h:
+            all_t.extend(run_m1_2layer_bb(data_1h[sym], data_4h[sym], adx_4h_map[sym], btc_1h, start_ms, adx_switch=sw))
+            all_t.extend(run_m2_supertrend_4h(data_4h[sym], adx_4h_map[sym], start_ms, adx_switch=sw))
+        s = simulate_portfolio(all_t, DAYS)
+        lines.append(
+            f"| **{label}** | {s['per_week']:.1f}x ({s['m1_cnt']}/{s['m2_cnt']}) | **{s['wr']:.1f}%** | **{s['pf']:.2f}** | {s['max_sl']}x | **-{s['max_dd']:.1f}%** | **${s['final_eq']:.2f}** | **{s['growth']:+.1f}%** |"
+        )
+
+    report = "\n".join(lines)
+    print("\n" + report)
+    summary_path = os.getenv("GITHUB_STEP_SUMMARY", "").strip()
+    if summary_path:
+        with open(summary_path, "a", encoding="utf-8") as f:
+            f.write(report + "\n")
+
+if __name__ == "__main__":
+    main()
