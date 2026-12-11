@@ -24,10 +24,10 @@ TIMEOUT_CANDLES_15M = 2     # 30 menit (2 candle 15m)
 MISSED_TRAIN_PCT = 0.012    # 1.20% batal antre
 
 SCENARIOS = [
-    ("A_EMA7",        "EMA7 (Live Saat Ini)"),
-    ("B_MID_7_14",    "Tengah (EMA7+EMA14)/2"),
-    ("C_EMA7_SKIP28", "EMA7 + Skip SL dlm EMA28"),
-    ("D_EMA14",       "EMA14 (Jangkar Dalam)"),
+    (1.25, "TP 1.25R (No BE+)"),
+    (1.35, "TP 1.35R (No BE+)"),
+    (1.50, "TP 1.50R (No BE+)"),
+    (1.65, "TP 1.65R (No BE+)"),
 ]
 
 # ==============================================================================
@@ -191,7 +191,7 @@ def zscore_at(c, idx, period=20):
 # ==============================================================================
 # SIMULASI TRADE & EVALUASI SKENARIO
 # ==============================================================================
-def simulate_trade(k15, start_i, direction, entry_px, sl_px, tp_px):
+def simulate_trade(k15, start_i, direction, entry_px, sl_px, tp_px, tp_mult):
     is_long = direction == "LONG"
     # 1. Fase Antre Limit Order (Maks 2 candle 15m = 30 menit)
     filled_i = None
@@ -206,35 +206,23 @@ def simulate_trade(k15, start_i, direction, entry_px, sl_px, tp_px):
     if filled_i is None:
         return None, start_i + TIMEOUT_CANDLES_15M
 
-    # 2. Fase Posisi Aktif (Pesimistis: cek SL dulu, lalu TP, lalu BE+ 0.85R -> +0.15R)
+    # 2. Fase Posisi Aktif (Murni SL vs TP, Tanpa BE+)
     init_risk = abs(entry_px - sl_px)
-    cur_sl = sl_px
-    be_active = False
+    fee_r = (FEE_SLIPPAGE_PCT * entry_px) / init_risk
 
     for j in range(filled_i + 1, len(k15["c"])):
         hi, lo = k15["h"][j], k15["l"][j]
-        hit_sl = (lo <= cur_sl) if is_long else (hi >= cur_sl)
+        hit_sl = (lo <= sl_px) if is_long else (hi >= sl_px)
         hit_tp = (hi >= tp_px) if is_long else (lo <= tp_px)
 
         if hit_sl:
-            status = "BE" if be_active else "SL"
-            raw_r = ((cur_sl - entry_px) / init_risk) if is_long else ((entry_px - cur_sl) / init_risk)
-            fee_r = (FEE_SLIPPAGE_PCT * entry_px) / init_risk
-            return {"status": status, "r": raw_r - fee_r}, j
+            return {"status": "SL", "r": -1.0 - fee_r}, j
         if hit_tp:
-            fee_r = (FEE_SLIPPAGE_PCT * entry_px) / init_risk
-            return {"status": "TP", "r": 1.65 - fee_r}, j
-
-        if not be_active:
-            peak_dist = (hi - entry_px) if is_long else (entry_px - lo)
-            if peak_dist >= init_risk * 0.85:
-                lock_d = max(init_risk * 0.15, entry_px * 0.0015)
-                cur_sl = (entry_px + lock_d) if is_long else (entry_px - lock_d)
-                be_active = True
+            return {"status": "TP", "r": tp_mult - fee_r}, j
 
     return None, len(k15["c"]) - 1
 
-def backtest_coin(sym, k4h, k1h, k15, btc_1h, btc_15, scen_code):
+def backtest_coin(sym, k4h, k1h, k15, btc_1h, btc_15, tp_mult):
     c4, c1 = k4h["c"], k1h["c"]
     o15, h15, l15, c15, v15 = k15["o"], k15["h"], k15["l"], k15["c"], k15["v"]
 
@@ -364,26 +352,22 @@ def backtest_coin(sym, k4h, k1h, k15, btc_1h, btc_15, scen_code):
             continue
 
         eng, d, atr_mult, sl_cap = sig
-        # --- TENTUKAN JANGKAR SESUAI SKENARIO ---
-        if scen_code == "B_MID_7_14":
-            anchor = (ema7_15[i] + ema14_15[i]) / 2.0
-        elif scen_code == "D_EMA14":
-            anchor = ema14_15[i]
-        else:
-            anchor = ema7_15[i]
+        if eng == "M2A":
+            i += 1
+            continue
 
+        anchor = ema7_15[i]
         entry_px = min(price, anchor) if d == "LONG" else max(price, anchor)
         sl_pct = max(SL_FLOOR_PCT, min(sl_cap, (atr * atr_mult) / entry_px))
         sl_px = entry_px * (1.0 - sl_pct) if d == "LONG" else entry_px * (1.0 + sl_pct)
-        tp_px = entry_px * (1.0 + sl_pct * 1.65) if d == "LONG" else entry_px * (1.0 - sl_pct * 1.65)
+        tp_px = entry_px * (1.0 + sl_pct * tp_mult) if d == "LONG" else entry_px * (1.0 - sl_pct * tp_mult)
 
-        # Skenario C: Skip jika SL jatuh di dalam area EMA28
-        if scen_code == "C_EMA7_SKIP28":
-            if (d == "LONG" and sl_px > ema28_15[i]) or (d == "SHORT" and sl_px < ema28_15[i]):
-                i += 1
-                continue
+        # Wajib Skip jika SL jatuh di dalam area EMA28
+        if (d == "LONG" and sl_px > ema28_15[i]) or (d == "SHORT" and sl_px < ema28_15[i]):
+            i += 1
+            continue
 
-        res, exit_i = simulate_trade(k15, i, d, entry_px, sl_px, tp_px)
+        res, exit_i = simulate_trade(k15, i, d, entry_px, sl_px, tp_px, tp_mult)
         if res:
             trades.append({"engine": eng, "status": res["status"], "r": res["r"]})
             if res["status"] == "SL":
@@ -427,17 +411,18 @@ def main():
         "| :--- | :---: | :---: | :---: | :---: | :---: |",
     ]
 
-    for code, label in SCENARIOS:
+    for tp_mult, label in SCENARIOS:
         all_t = []
         for sym, (k4h, k1h, k15) in data_map.items():
-            all_t.extend(backtest_coin(sym, k4h, k1h, k15, btc_1h, btc_15, code))
+            all_t.extend(backtest_coin(sym, k4h, k1h, k15, btc_1h, btc_15, tp_mult))
         s = summarize(all_t)
         lines.append(f"| **{label}** | {s['total']} | {s['tp']} / {s['sl']} / {s['be']} | **{s['wr']:.1f}%** | {s['pf']:.2f} | **{s['net_r']:+.2f}R** |")
 
-        # Rincian per mesin
-        for eng in ("M1", "M2A", "M2B"):
+        # Rincian per mesin (M1 & M2B)
+        for eng in ("M1", "M2B"):
             se = summarize([t for t in all_t if t["engine"] == eng])
             lines.append(f"| ↳ *{eng}* | {se['total']} | {se['tp']} / {se['sl']} / {se['be']} | {se['wr']:.1f}% | {se['pf']:.2f} | {se['net_r']:+.2f}R |")
+ {se['total']} | {se['tp']} / {se['sl']} / {se['be']} | {se['wr']:.1f}% | {se['pf']:.2f} | {se['net_r']:+.2f}R |")
 
     report = "\n".join(lines)
     print("\n" + report)
