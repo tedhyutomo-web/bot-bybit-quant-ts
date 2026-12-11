@@ -5,36 +5,33 @@ import json
 import bisect
 import urllib.parse
 import urllib.request
-from datetime import datetime, timedelta, timezone
 
 # ==============================================================================
-# KONFIGURASI BACKTEST (3 BULAN / 90 HARI)
+# KONFIGURASI BACKTEST: SOLUSI 2 (15M + FILTER 4H) vs SOLUSI 3 (1H SWING)
 # ==============================================================================
 BYBIT_BASE = os.getenv("BYBIT_API_BASE", "https://api.bybit.com").rstrip("/")
 RELAY_SECRET = os.getenv("RELAY_SECRET", "").strip()
-DAYS = int(os.getenv("BACKTEST_DAYS", "90"))
+DAYS = int(os.getenv("BACKTEST_DAYS", "180"))
 COINS = [
     "BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "NEARUSDT",
     "ADAUSDT", "AVAXUSDT", "LINKUSDT", "SUIUSDT", "BNBUSDT",
 ]
 
 FEE_SLIPPAGE_PCT = 0.0010   # 0.10% pulang-pergi (konservatif)
-SL_FLOOR_PCT = 0.005        # Floor SL 0.50%
-TIMEOUT_CANDLES_15M = 2     # 30 menit (2 candle 15m)
 MISSED_TRAIN_PCT = 0.012    # 1.20% batal antre
 
 SCENARIOS = [
-    (1.25, "TP 1.25R (No BE+)"),
-    (1.35, "TP 1.35R (No BE+)"),
-    (1.50, "TP 1.50R (No BE+)"),
-    (1.65, "TP 1.65R (No BE+)"),
+    ("S2A_15M_ADX4H",  "Solusi 2A: M1 15m + ADX4H>=20 (TP 1.35R)",          1.35),
+    ("S2B_15M_FULL4H", "Solusi 2B: M1 15m + ADX4H>=20 & CHOP4H<=55 (1.35R)", 1.35),
+    ("S3A_1H_135",     "Solusi 3A: M1 1H Swing (TP 1.35R, No BE+)",          1.35),
+    ("S3B_1H_150",     "Solusi 3B: M1 1H Swing (TP 1.50R, No BE+)",          1.50),
 ]
 
 # ==============================================================================
-# FETCH DATA HISTORIS BYBIT V5 (PAGINATION 90 HARI)
+# FETCH DATA HISTORIS BYBIT V5 (PAGINATION)
 # ==============================================================================
 def _headers():
-    h = {"Accept": "application/json", "User-Agent": "ApexBacktest/1.0"}
+    h = {"Accept": "application/json", "User-Agent": "ApexBacktest/2.0"}
     if RELAY_SECRET:
         h["x-relay-secret"] = RELAY_SECRET
     return h
@@ -83,7 +80,7 @@ def fetch_klines_range(symbol, interval_min, start_ms, end_ms):
     }
 
 # ==============================================================================
-# INDIKATOR PRECOMPUTED (CEPAT UNTUK 90 HARI)
+# INDIKATOR PRECOMPUTED
 # ==============================================================================
 def ema_series(vals, period):
     n = len(vals)
@@ -180,23 +177,14 @@ def er_at(c, idx, period=10):
     vol = sum(abs(c[i] - c[i - 1]) for i in range(idx - period + 1, idx + 1))
     return abs(c[idx] - c[idx - period]) / vol if vol > 1e-12 else 0.0
 
-def zscore_at(c, idx, period=20):
-    if idx < period - 1:
-        return 0.0
-    win = c[idx - period + 1:idx + 1]
-    mean = sum(win) / float(period)
-    std = math.sqrt(sum((x - mean) ** 2 for x in win) / float(period))
-    return (c[idx] - mean) / std if std > 1e-12 else 0.0
-
 # ==============================================================================
-# SIMULASI TRADE & EVALUASI SKENARIO
+# SIMULASI TRADE MURNI (TANPA BE+, PESIMISTIS: CEK SL DULU)
 # ==============================================================================
-def simulate_trade(k15, start_i, direction, entry_px, sl_px, tp_px, tp_mult):
+def simulate_trade(kl, start_i, direction, entry_px, sl_px, tp_px, tp_mult, timeout_bars=2):
     is_long = direction == "LONG"
-    # 1. Fase Antre Limit Order (Maks 2 candle 15m = 30 menit)
     filled_i = None
-    for j in range(start_i + 1, min(len(k15["c"]), start_i + 1 + TIMEOUT_CANDLES_15M)):
-        hi, lo, cl = k15["h"][j], k15["l"][j], k15["c"][j]
+    for j in range(start_i + 1, min(len(kl["c"]), start_i + 1 + timeout_bars)):
+        hi, lo, cl = kl["h"][j], kl["l"][j], kl["c"][j]
         if (is_long and lo <= entry_px) or ((not is_long) and hi >= entry_px):
             filled_i = j
             break
@@ -204,29 +192,32 @@ def simulate_trade(k15, start_i, direction, entry_px, sl_px, tp_px, tp_mult):
         if away >= MISSED_TRAIN_PCT:
             return None, start_i + 1
     if filled_i is None:
-        return None, start_i + TIMEOUT_CANDLES_15M
+        return None, start_i + timeout_bars
 
-    # 2. Fase Posisi Aktif (Murni SL vs TP, Tanpa BE+)
     init_risk = abs(entry_px - sl_px)
     fee_r = (FEE_SLIPPAGE_PCT * entry_px) / init_risk
 
-    for j in range(filled_i + 1, len(k15["c"])):
-        hi, lo = k15["h"][j], k15["l"][j]
+    for j in range(filled_i + 1, len(kl["c"])):
+        hi, lo = kl["h"][j], kl["l"][j]
         hit_sl = (lo <= sl_px) if is_long else (hi >= sl_px)
         hit_tp = (hi >= tp_px) if is_long else (lo <= tp_px)
-
         if hit_sl:
             return {"status": "SL", "r": -1.0 - fee_r}, j
         if hit_tp:
             return {"status": "TP", "r": tp_mult - fee_r}, j
 
-    return None, len(k15["c"]) - 1
+    return None, len(kl["c"]) - 1
 
-def backtest_coin(sym, k4h, k1h, k15, btc_1h, btc_15, tp_mult):
+# ==============================================================================
+# SOLUSI 2: M1 15M + MACRO REGIME FILTER 4H
+# ==============================================================================
+def backtest_15m_macro4h(k4h, k1h, k15, btc_15, tp_mult, check_chop4h=False):
     c4, c1 = k4h["c"], k1h["c"]
     o15, h15, l15, c15, v15 = k15["o"], k15["h"], k15["l"], k15["c"], k15["v"]
 
     ema20_4h = ema_series(c4, 20)
+    adx_4h, _, _ = adx_di_series(k4h["h"], k4h["l"], c4, 14)
+
     ema50_1h = ema_series(c1, 50)
     adx_1h, pdi_1h, mdi_1h = adx_di_series(k1h["h"], k1h["l"], c1, 14)
 
@@ -235,8 +226,6 @@ def backtest_coin(sym, k4h, k1h, k15, btc_1h, btc_15, tp_mult):
     ema20_15 = ema_series(c15, 20)
     ema28_15 = ema_series(c15, 28)
     atr_15 = atr_series(h15, l15, c15, 14)
-    atr_5_15 = atr_series(h15, l15, c15, 5)
-    atr_20_15 = atr_series(h15, l15, c15, 20)
     rsi_15 = rsi_series(c15, 14)
     adx_15, _, _ = adx_di_series(h15, l15, c15, 14)
 
@@ -257,141 +246,191 @@ def backtest_coin(sym, k4h, k1h, k15, btc_1h, btc_15, tp_mult):
         i4 = bisect.bisect_right(k4h["t"], ts_now) - 1
         i1 = bisect.bisect_right(k1h["t"], ts_now) - 1
         ib15 = bisect.bisect_right(btc_15["t"], ts_now) - 1
-        ib1 = bisect.bisect_right(btc_1h["t"], ts_now) - 1
-        if i4 < 25 or i1 < 55 or ib15 < 30 or ib1 < 25:
+        if i4 < 30 or i1 < 55 or ib15 < 30:
             i += 1
             continue
         if any(x is None for x in (ema20_4h[i4], ema50_1h[i1], ema7_15[i], ema14_15[i], ema20_15[i], ema28_15[i], atr_15[i])):
             i += 1
             continue
 
+        # --- FILTER MAKRO 4H (SOLUSI 2) ---
+        if adx_4h[i4] < 20.0:
+            i += 1
+            continue
+        if check_chop4h and chop_at(k4h["h"], k4h["l"], c4, i4, 14) > 55.0:
+            i += 1
+            continue
+
         price = c15[i]
         atr = atr_15[i] or (price * 0.005)
-        chop1 = chop_at(k1h["h"], k1h["l"], c1, i1, 14)
-        er1 = er_at(c1, i1, 10)
-        adx1 = adx_1h[i1]
+        if adx_1h[i1] < 18 or chop_at(k1h["h"], k1h["l"], c1, i1, 14) > 55 or er_at(c1, i1, 10) < 0.25:
+            i += 1
+            continue
 
-        # RS vs BTC 1H
-        rs_roc = ((c1[i1] / max(1e-12, btc_1h["c"][ib1])) - (c1[i1 - 20] / max(1e-12, btc_1h["c"][ib1 - 20]))) / max(1e-12, (c1[i1 - 20] / max(1e-12, btc_1h["c"][ib1 - 20])))
+        if price > ema20_4h[i4] and price > ema50_1h[i1] and pdi_1h[i1] > mdi_1h[i1]:
+            d = "LONG"
+        elif price < ema20_4h[i4] and price < ema50_1h[i1] and mdi_1h[i1] > pdi_1h[i1]:
+            d = "SHORT"
+        else:
+            i += 1
+            continue
 
-        # BTC 15m rezim
         b_bull = btc_15["c"][ib15] > b_ema14_15[ib15] and b_ema7_15[ib15] >= b_ema14_15[ib15]
         b_bear = btc_15["c"][ib15] < b_ema14_15[ib15] and b_ema7_15[ib15] <= b_ema14_15[ib15]
-        b_chop = chop_at(btc_15["h"], btc_15["l"], btc_15["c"], ib15, 14)
-        b_side = (b_adx_15[ib15] < 20.0) or (b_chop > 55.0) or (not b_bull and not b_bear)
+        b_side = (b_adx_15[ib15] < 20.0) or (chop_at(btc_15["h"], btc_15["l"], btc_15["c"], ib15, 14) > 55.0) or (not b_bull and not b_bear)
+        searah_btc = (not b_side) and (b_bull if d == "LONG" else b_bear)
 
-        sig = None
-        # --- CEK MESIN 1 ---
-        m1_dir = None
-        if adx1 >= 18 and chop1 <= 55 and er1 >= 0.25:
-            if price > ema20_4h[i4] and price > ema50_1h[i1] and pdi_1h[i1] > mdi_1h[i1]:
-                m1_dir = "LONG"
-            elif price < ema20_4h[i4] and price < ema50_1h[i1] and mdi_1h[i1] > pdi_1h[i1]:
-                m1_dir = "SHORT"
+        dist_ema = min(abs(price - ema14_15[i]), abs(price - ema20_15[i]))
+        rng = max(h15[i] - l15[i], price * 0.0001)
+        strong = (
+            (l15[i] >= l15[i - 1] * 0.999 and c15[i] > o15[i] and (c15[i] - l15[i]) / rng >= 0.60)
+            if d == "LONG" else
+            (h15[i] <= h15[i - 1] * 1.001 and c15[i] < o15[i] and (h15[i] - c15[i]) / rng >= 0.60)
+        )
+        reclaim = (c15[i] >= ema7_15[i]) if d == "LONG" else (c15[i] <= ema7_15[i])
 
-        if m1_dir:
-            dist_ema = min(abs(price - ema14_15[i]), abs(price - ema20_15[i]))
-            rng = max(h15[i] - l15[i], price * 0.0001)
-            strong = (
-                (l15[i] >= l15[i - 1] * 0.999 and c15[i] > o15[i] and (c15[i] - l15[i]) / rng >= 0.60)
-                if m1_dir == "LONG" else
-                (h15[i] <= h15[i - 1] * 1.001 and c15[i] < o15[i] and (h15[i] - c15[i]) / rng >= 0.60)
-            )
-            reclaim = (c15[i] >= ema7_15[i]) if m1_dir == "LONG" else (c15[i] <= ema7_15[i])
-            searah_btc = (not b_side) and (b_bull if m1_dir == "LONG" else b_bear)
-
-            if dist_ema <= atr * 0.85 and strong and reclaim and searah_btc:
-                score = (20 if adx_15[i] >= 25 else (14 if adx_15[i] >= 20 else 8))
-                rsi = rsi_15[i]
-                score += (15 if (45 <= rsi <= 68 if m1_dir == "LONG" else 32 <= rsi <= 55) else 8)
-                score += (10 if dist_ema <= atr * 0.45 else 5)
-                score += 18  # RS + spread rata-rata
-                avg_v = sum(v15[i - 20:i]) / 20.0
-                rel_v = v15[i] / max(1e-9, avg_v)
-                score += (12 if rel_v >= 1.0 else (8 if rel_v >= 0.6 else 4))
-                score += 10
-                if score >= 75:
-                    sig = ("M1", m1_dir, 1.3, 0.018)
-
-        # --- CEK MESIN 2A & 2B (Jika M1 tidak masuk) ---
-        if sig is None and ema7_15[i - 3] is not None and ema28_15[i - 3] is not None:
-            bull_now = ema7_15[i] > ema14_15[i] > ema28_15[i]
-            bear_now = ema7_15[i] < ema14_15[i] < ema28_15[i]
-            fresh_bull = bull_now and not (ema7_15[i - 3] > ema14_15[i - 3] > ema28_15[i - 3])
-            fresh_bear = bear_now and not (ema7_15[i - 3] < ema14_15[i - 3] < ema28_15[i - 3])
-            ver = (atr_5_15[i] / atr_20_15[i]) if (atr_5_15[i] and atr_20_15[i]) else 1.0
-            avg_v = sum(v15[i - 20:i]) / 20.0
-            rel_v = v15[i] / max(1e-9, avg_v)
-            rng = max(h15[i] - l15[i], price * 0.0001)
-            body_p = abs(c15[i] - o15[i]) / rng
-
-            # Mode 2A
-            eti_dir = "LONG" if fresh_bull else ("SHORT" if fresh_bear else None)
-            if eti_dir:
-                m_brk = (c15[i] > max(h15[i - 4:i])) if eti_dir == "LONG" else (c15[i] < min(l15[i - 4:i]))
-                rsi_ok = (52 <= rsi_15[i] <= 68) if eti_dir == "LONG" else (32 <= rsi_15[i] <= 48)
-                c_ok = (c15[i] > o15[i]) if eti_dir == "LONG" else (c15[i] < o15[i])
-                headwind = (b_adx_15[ib15] >= 22.0) and ((eti_dir == "LONG" and b_bear) or (eti_dir == "SHORT" and b_bull))
-                if m_brk and rsi_ok and c_ok and body_p >= 0.58 and rel_v >= 1.20 and abs(price - ema14_15[i]) / atr <= 1.35 and ver >= 1.05 and not headwind:
-                    sig = ("M2A", eti_dir, 1.15, 0.016)
-
-            # Mode 2B
-            if sig is None:
-                bw_dir = "LONG" if bull_now else ("SHORT" if bear_now else None)
-                if bw_dir and adx_15[i] >= 24.0 and er_at(c15, i, 10) >= 0.35 and ver >= 1.05:
-                    z = zscore_at(c15, i, 20)
-                    z_ok = (1.0 <= z <= 2.35) if bw_dir == "LONG" else (-2.35 <= z <= -1.0)
-                    rsi_bw = (58 <= rsi_15[i] <= 80) if bw_dir == "LONG" else (20 <= rsi_15[i] <= 42)
-                    c_ok = (c15[i] > o15[i]) if bw_dir == "LONG" else (c15[i] < o15[i])
-                    headwind = (b_adx_15[ib15] >= 22.0) and ((bw_dir == "LONG" and b_bear) or (bw_dir == "SHORT" and b_bull))
-                    if z_ok and rsi_bw and c_ok and abs(price - ema7_15[i]) / atr <= 0.85 and rel_v >= 1.00 and not headwind:
-                        sig = ("M2B", bw_dir, 1.15, 0.016)
-
-        if sig is None:
+        if not (dist_ema <= atr * 0.85 and strong and reclaim and searah_btc):
             i += 1
             continue
 
-        eng, d, atr_mult, sl_cap = sig
-        if eng == "M2A":
+        score = (20 if adx_15[i] >= 25 else (14 if adx_15[i] >= 20 else 8))
+        rsi = rsi_15[i]
+        score += (15 if (45 <= rsi <= 68 if d == "LONG" else 32 <= rsi <= 55) else 8)
+        score += (10 if dist_ema <= atr * 0.45 else 5)
+        score += 18
+        avg_v = sum(v15[i - 20:i]) / 20.0
+        rel_v = v15[i] / max(1e-9, avg_v)
+        score += (12 if rel_v >= 1.0 else (8 if rel_v >= 0.6 else 4)) + 10
+        if score < 75:
             i += 1
             continue
 
-        anchor = ema7_15[i]
-        entry_px = min(price, anchor) if d == "LONG" else max(price, anchor)
-        sl_pct = max(SL_FLOOR_PCT, min(sl_cap, (atr * atr_mult) / entry_px))
+        entry_px = min(price, ema7_15[i]) if d == "LONG" else max(price, ema7_15[i])
+        sl_pct = max(0.005, min(0.018, (atr * 1.3) / entry_px))
         sl_px = entry_px * (1.0 - sl_pct) if d == "LONG" else entry_px * (1.0 + sl_pct)
         tp_px = entry_px * (1.0 + sl_pct * tp_mult) if d == "LONG" else entry_px * (1.0 - sl_pct * tp_mult)
 
-        # Wajib Skip jika SL jatuh di dalam area EMA28
         if (d == "LONG" and sl_px > ema28_15[i]) or (d == "SHORT" and sl_px < ema28_15[i]):
             i += 1
             continue
 
-        res, exit_i = simulate_trade(k15, i, d, entry_px, sl_px, tp_px, tp_mult)
+        res, exit_i = simulate_trade(k15, i, d, entry_px, sl_px, tp_px, tp_mult, timeout_bars=2)
         if res:
-            trades.append({"engine": eng, "status": res["status"], "r": res["r"]})
+            trades.append(res)
             if res["status"] == "SL":
-                cooldown_until_ms = k15["t"][exit_i] + 8 * 3_600_000  # Cooldown SL 8 jam
+                cooldown_until_ms = k15["t"][exit_i] + 8 * 3_600_000
         i = max(i + 1, exit_i + 1)
+    return trades
 
+# ==============================================================================
+# SOLUSI 3: M1 1H SWING (EKSEKUSI DI 1H, KOMPAS 4H, BEBAN FEE RENDAH)
+# ==============================================================================
+def backtest_1h_swing(k4h, k1h, btc_1h, tp_mult):
+    c4 = k4h["c"]
+    o1, h1, l1, c1, v1 = k1h["o"], k1h["h"], k1h["l"], k1h["c"], k1h["v"]
+
+    ema20_4h = ema_series(c4, 20)
+    adx_4h, pdi_4h, mdi_4h = adx_di_series(k4h["h"], k4h["l"], c4, 14)
+
+    ema7_1h = ema_series(c1, 7)
+    ema14_1h = ema_series(c1, 14)
+    ema20_1h = ema_series(c1, 20)
+    ema28_1h = ema_series(c1, 28)
+    ema50_1h = ema_series(c1, 50)
+    atr_1h = atr_series(h1, l1, c1, 14)
+    rsi_1h = rsi_series(c1, 14)
+    adx_1h, _, _ = adx_di_series(h1, l1, c1, 14)
+
+    b_ema7_1h = ema_series(btc_1h["c"], 7)
+    b_ema14_1h = ema_series(btc_1h["c"], 14)
+    b_adx_1h, _, _ = adx_di_series(btc_1h["h"], btc_1h["l"], btc_1h["c"], 14)
+
+    trades = []
+    i = 60
+    cooldown_until_ms = 0
+
+    while i < len(c1) - 3:
+        ts_now = k1h["t"][i]
+        if ts_now < cooldown_until_ms:
+            i += 1
+            continue
+
+        i4 = bisect.bisect_right(k4h["t"], ts_now) - 1
+        ib1 = bisect.bisect_right(btc_1h["t"], ts_now) - 1
+        if i4 < 30 or ib1 < 30:
+            i += 1
+            continue
+        if any(x is None for x in (ema20_4h[i4], ema7_1h[i], ema14_1h[i], ema20_1h[i], ema28_1h[i], ema50_1h[i], atr_1h[i])):
+            i += 1
+            continue
+
+        # Kompas Makro 4H
+        if adx_4h[i4] < 20.0 or chop_at(k4h["h"], k4h["l"], c4, i4, 14) > 55.0:
+            i += 1
+            continue
+
+        price = c1[i]
+        atr = atr_1h[i] or (price * 0.01)
+        if price > ema20_4h[i4] and price > ema50_1h[i] and pdi_4h[i4] > mdi_4h[i4]:
+            d = "LONG"
+        elif price < ema20_4h[i4] and price < ema50_1h[i] and mdi_4h[i4] > pdi_4h[i4]:
+            d = "SHORT"
+        else:
+            i += 1
+            continue
+
+        # Searah BTC 1H
+        b_bull = btc_1h["c"][ib1] > b_ema14_1h[ib1] and b_ema7_1h[ib1] >= b_ema14_1h[ib1]
+        b_bear = btc_1h["c"][ib1] < b_ema14_1h[ib1] and b_ema7_1h[ib1] <= b_ema14_1h[ib1]
+        b_side = (b_adx_1h[ib1] < 18.0) or (not b_bull and not b_bear)
+        searah_btc = (not b_side) and (b_bull if d == "LONG" else b_bear)
+
+        dist_ema = min(abs(price - ema14_1h[i]), abs(price - ema20_1h[i]))
+        rng = max(h1[i] - l1[i], price * 0.0001)
+        strong = (
+            (l1[i] >= l1[i - 1] * 0.998 and c1[i] > o1[i] and (c1[i] - l1[i]) / rng >= 0.55)
+            if d == "LONG" else
+            (h1[i] <= h1[i - 1] * 1.002 and c1[i] < o1[i] and (h1[i] - c1[i]) / rng >= 0.55)
+        )
+        reclaim = (c1[i] >= ema7_1h[i]) if d == "LONG" else (c1[i] <= ema7_1h[i])
+        rsi_ok = (45 <= rsi_1h[i] <= 70) if d == "LONG" else (30 <= rsi_1h[i] <= 55)
+
+        if not (dist_ema <= atr * 0.85 and strong and reclaim and searah_btc and rsi_ok and adx_1h[i] >= 18):
+            i += 1
+            continue
+
+        entry_px = min(price, ema7_1h[i]) if d == "LONG" else max(price, ema7_1h[i])
+        sl_pct = max(0.010, min(0.030, (atr * 1.5) / entry_px))
+        sl_px = entry_px * (1.0 - sl_pct) if d == "LONG" else entry_px * (1.0 + sl_pct)
+        tp_px = entry_px * (1.0 + sl_pct * tp_mult) if d == "LONG" else entry_px * (1.0 - sl_pct * tp_mult)
+
+        if (d == "LONG" and sl_px > ema28_1h[i]) or (d == "SHORT" and sl_px < ema28_1h[i]):
+            i += 1
+            continue
+
+        res, exit_i = simulate_trade(k1h, i, d, entry_px, sl_px, tp_px, tp_mult, timeout_bars=2)
+        if res:
+            trades.append(res)
+            if res["status"] == "SL":
+                cooldown_until_ms = k1h["t"][exit_i] + 12 * 3_600_000
+        i = max(i + 1, exit_i + 1)
     return trades
 
 def summarize(trades):
     tp = sum(1 for t in trades if t["status"] == "TP")
     sl = sum(1 for t in trades if t["status"] == "SL")
-    be = sum(1 for t in trades if t["status"] == "BE")
     decided = tp + sl
     wr = (tp / decided * 100.0) if decided > 0 else 0.0
     net_r = sum(t["r"] for t in trades)
     gross_w = sum(t["r"] for t in trades if t["r"] > 0)
     gross_l = abs(sum(t["r"] for t in trades if t["r"] < 0))
     pf = (gross_w / gross_l) if gross_l > 0 else 0.0
-    return {"total": len(trades), "tp": tp, "sl": sl, "be": be, "wr": wr, "net_r": net_r, "pf": pf}
+    return {"total": len(trades), "tp": tp, "sl": sl, "wr": wr, "net_r": net_r, "pf": pf}
 
 def main():
     end_ms = int(time.time() * 1000)
     start_ms = end_ms - DAYS * 24 * 3_600_000
-    print(f"📊 Memulai Backtest APEX V3 ({DAYS} Hari | {len(COINS)} Koin)...")
+    print(f"📊 Memulai Backtest Solusi 2 vs Solusi 3 ({DAYS} Hari | {len(COINS)} Koin)...")
 
     btc_1h = fetch_klines_range("BTCUSDT", 60, start_ms - 100 * 3_600_000, end_ms)
     btc_15 = fetch_klines_range("BTCUSDT", 15, start_ms - 100 * 900_000, end_ms)
@@ -405,23 +444,23 @@ def main():
             data_map[sym] = (k4h, k1h, k15)
 
     lines = [
-        f"## 📊 HASIL BACKTEST APEX V3 ({DAYS} Hari Terakhir | {len(data_map)} Koin)",
+        f"## 📊 UJI SOLUSI 2 vs SOLUSI 3 ({DAYS} Hari Terakhir | {len(data_map)} Koin)",
         "",
-        "| Skenario | Total Trade | TP / SL / BE | Win Rate (No BE) | Profit Factor | Net Profit (R) |",
+        "| Skenario | Total Trade | TP / SL | Win Rate | Profit Factor | Net Profit (R) |",
         "| :--- | :---: | :---: | :---: | :---: | :---: |",
     ]
 
-    for tp_mult, label in SCENARIOS:
+    for code, label, tp_mult in SCENARIOS:
         all_t = []
         for sym, (k4h, k1h, k15) in data_map.items():
-            all_t.extend(backtest_coin(sym, k4h, k1h, k15, btc_1h, btc_15, tp_mult))
+            if code == "S2A_15M_ADX4H":
+                all_t.extend(backtest_15m_macro4h(k4h, k1h, k15, btc_15, tp_mult, check_chop4h=False))
+            elif code == "S2B_15M_FULL4H":
+                all_t.extend(backtest_15m_macro4h(k4h, k1h, k15, btc_15, tp_mult, check_chop4h=True))
+            else:
+                all_t.extend(backtest_1h_swing(k4h, k1h, btc_1h, tp_mult))
         s = summarize(all_t)
-        lines.append(f"| **{label}** | {s['total']} | {s['tp']} / {s['sl']} / {s['be']} | **{s['wr']:.1f}%** | {s['pf']:.2f} | **{s['net_r']:+.2f}R** |")
-
-        # Rincian per mesin (M1 & M2B)
-        for eng in ("M1", "M2B"):
-            se = summarize([t for t in all_t if t["engine"] == eng])
-            lines.append(f"| ↳ *{eng}* | {se['total']} | {se['tp']} / {se['sl']} / {se['be']} | {se['wr']:.1f}% | {se['pf']:.2f} | {se['net_r']:+.2f}R |")
+        lines.append(f"| **{label}** | {s['total']} | {s['tp']} / {s['sl']} | **{s['wr']:.1f}%** | **{s['pf']:.2f}** | **{s['net_r']:+.2f}R** |")
 
     report = "\n".join(lines)
     print("\n" + report)
