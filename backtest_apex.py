@@ -6,22 +6,28 @@ import urllib.parse
 import urllib.request
 
 # ==============================================================================
-# KONFIGURASI BACKTEST: 4 STRATEGI LEGENDARIS (90 / 180 / 270 HARI)
+# KONFIGURASI BACKTEST: HIGH WIN-RATE (>70%) | 25 KOIN | 360 HARI
 # ==============================================================================
 BYBIT_BASE = os.getenv("BYBIT_API_BASE", "https://api.bybit.com").rstrip("/")
 RELAY_SECRET = os.getenv("RELAY_SECRET", "").strip()
-DAYS = int(os.getenv("BACKTEST_DAYS", "270"))
+DAYS = int(os.getenv("BACKTEST_DAYS", "360"))
+
 COINS = [
     "BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "NEARUSDT",
     "ADAUSDT", "AVAXUSDT", "LINKUSDT", "SUIUSDT", "BNBUSDT",
+    "DOGEUSDT", "DOTUSDT", "LTCUSDT", "UNIUSDT", "ATOMUSDT",
+    "APTUSDT", "ARBUSDT", "OPUSDT", "FILUSDT", "INJUSDT",
+    "TIAUSDT", "SEIUSDT", "AAVEUSDT", "TONUSDT", "FETUSDT",
 ]
-FEE_SLIPPAGE_PCT = 0.0010  # 0.10% pulang-pergi
+
+FEE_TAKER_PCT = 0.0010   # 0.10% pulang-pergi (Taker + Slippage konservatif)
+FEE_MAKER_PCT = 0.0004   # 0.04% pulang-pergi (Limit Maker PostOnly 0.02% x 2)
 
 # ==============================================================================
 # FETCH DATA HISTORIS BYBIT V5
 # ==============================================================================
 def _headers():
-    h = {"Accept": "application/json", "User-Agent": "ApexLegendaryBacktest/1.0"}
+    h = {"Accept": "application/json", "User-Agent": "ApexHighWRBacktest/1.0"}
     if RELAY_SECRET:
         h["x-relay-secret"] = RELAY_SECRET
     return h
@@ -30,7 +36,7 @@ def fetch_klines_range(symbol, interval_min, start_ms, end_ms):
     all_rows = {}
     cur_end = end_ms
     step_ms = interval_min * 60 * 1000
-    for _ in range(35):
+    for _ in range(45):
         qs = urllib.parse.urlencode({
             "category": "linear", "symbol": symbol,
             "interval": str(interval_min), "limit": 1000, "end": cur_end
@@ -55,7 +61,7 @@ def fetch_klines_range(symbol, interval_min, start_ms, end_ms):
         if oldest_ts is None or oldest_ts <= start_ms:
             break
         cur_end = oldest_ts - step_ms
-        time.sleep(0.08)
+        time.sleep(0.06)
 
     sorted_rows = [all_rows[k] for k in sorted(all_rows.keys())]
     if len(sorted_rows) < 220:
@@ -120,113 +126,46 @@ def rsi_series(c, period=14):
         out[i + 1] = (100.0 if ag[i] > 0 else 50.0) if al[i] <= 1e-12 else 100.0 - (100.0 / (1.0 + ag[i] / al[i]))
     return out
 
-def supertrend_series(h, l, c, period=10, mult=3.0):
-    n = len(c)
-    atr = atr_series(h, l, c, period)
-    st_dir = [0] * n   # 1 = Bull, -1 = Bear
-    st_val = [None] * n
-    upper = [0.0] * n
-    lower = [0.0] * n
-
-    for i in range(period, n):
-        if atr[i] is None:
-            continue
-        hl2 = (h[i] + l[i]) / 2.0
-        basic_u = hl2 + mult * atr[i]
-        basic_l = hl2 - mult * atr[i]
-
-        if i == period or st_val[i - 1] is None:
-            upper[i], lower[i] = basic_u, basic_l
-            st_dir[i] = 1 if c[i] >= hl2 else -1
-            st_val[i] = lower[i] if st_dir[i] == 1 else upper[i]
-            continue
-
-        upper[i] = basic_u if (basic_u < upper[i - 1] or c[i - 1] > upper[i - 1]) else upper[i - 1]
-        lower[i] = basic_l if (basic_l > lower[i - 1] or c[i - 1] < lower[i - 1]) else lower[i - 1]
-
-        if st_dir[i - 1] == 1:
-            st_dir[i] = -1 if c[i] < lower[i] else 1
-        else:
-            st_dir[i] = 1 if c[i] > upper[i] else -1
-        st_val[i] = lower[i] if st_dir[i] == 1 else upper[i]
-    return st_dir, st_val, atr
-
 # ==============================================================================
-# 1. TURTLE TRADING (DONCHIAN 20/10 BREAKOUT 4H)
+# 1. CONNORS RSI-2 (1H) — PANIC FADE SEARAH EMA200, EXIT EMA5
 # ==============================================================================
-def run_turtle_4h(kl, start_ms):
-    h, l, c, t = kl["h"], kl["l"], kl["c"], kl["t"]
-    atr = atr_series(h, l, c, 20)
-    trades = []
-    pos = None
-
-    for i in range(25, len(c)):
-        if t[i] < start_ms or atr[i] is None:
-            continue
-        if pos is None:
-            hi20 = max(h[i - 20:i])
-            lo20 = min(l[i - 20:i])
-            if c[i] > hi20:
-                risk = max(atr[i] * 2.0, c[i] * 0.01)
-                pos = {"d": "LONG", "entry": c[i], "sl": c[i] - risk, "risk": risk}
-            elif c[i] < lo20:
-                risk = max(atr[i] * 2.0, c[i] * 0.01)
-                pos = {"d": "SHORT", "entry": c[i], "sl": c[i] + risk, "risk": risk}
-        else:
-            is_long = pos["d"] == "LONG"
-            hit_sl = (l[i] <= pos["sl"]) if is_long else (h[i] >= pos["sl"])
-            lo10 = min(l[i - 10:i])
-            hi10 = max(h[i - 10:i])
-            hit_trail = (c[i] < lo10) if is_long else (c[i] > hi10)
-
-            if hit_sl or hit_trail:
-                exit_px = pos["sl"] if hit_sl else c[i]
-                raw_r = ((exit_px - pos["entry"]) / pos["risk"]) if is_long else ((pos["entry"] - exit_px) / pos["risk"])
-                fee_r = (FEE_SLIPPAGE_PCT * pos["entry"]) / pos["risk"]
-                net_r = raw_r - fee_r
-                trades.append({"status": "TP" if net_r > 0 else "SL", "r": net_r})
-                pos = None
-    return trades
-
-# ==============================================================================
-# 2 & 3. SUPERTREND (10, 3) + EMA200 (4H & 1H)
-# ==============================================================================
-def run_supertrend(kl, start_ms):
+def run_connors_rsi2(kl, start_ms, fee_pct=FEE_TAKER_PCT):
     h, l, c, t = kl["h"], kl["l"], kl["c"], kl["t"]
     ema200 = ema_series(c, 200)
-    st_dir, st_val, atr = supertrend_series(h, l, c, 10, 3.0)
+    ema5 = ema_series(c, 5)
+    rsi2 = rsi_series(c, 2)
+    atr = atr_series(h, l, c, 14)
     trades = []
     pos = None
 
     for i in range(205, len(c)):
-        if t[i] < start_ms or ema200[i] is None or st_val[i] is None or atr[i] is None:
+        if t[i] < start_ms or ema200[i] is None or ema5[i] is None or atr[i] is None:
             continue
         if pos is None:
-            flip_bull = (st_dir[i] == 1 and st_dir[i - 1] == -1 and c[i] > ema200[i])
-            flip_bear = (st_dir[i] == -1 and st_dir[i - 1] == 1 and c[i] < ema200[i])
-            if flip_bull:
-                risk = max(abs(c[i] - st_val[i]), atr[i] * 1.5, c[i] * 0.01)
-                pos = {"d": "LONG", "entry": c[i], "sl": c[i] - risk, "risk": risk}
-            elif flip_bear:
-                risk = max(abs(st_val[i] - c[i]), atr[i] * 1.5, c[i] * 0.01)
-                pos = {"d": "SHORT", "entry": c[i], "sl": c[i] + risk, "risk": risk}
+            if c[i] > ema200[i] and rsi2[i] < 10.0:
+                risk = max(atr[i] * 2.5, c[i] * 0.012)
+                pos = {"d": "LONG", "entry": c[i], "sl": c[i] - risk, "risk": risk, "t_in": t[i]}
+            elif c[i] < ema200[i] and rsi2[i] > 90.0:
+                risk = max(atr[i] * 2.5, c[i] * 0.012)
+                pos = {"d": "SHORT", "entry": c[i], "sl": c[i] + risk, "risk": risk, "t_in": t[i]}
         else:
             is_long = pos["d"] == "LONG"
             hit_sl = (l[i] <= pos["sl"]) if is_long else (h[i] >= pos["sl"])
-            flip_exit = (st_dir[i] == -1) if is_long else (st_dir[i] == 1)
-            if hit_sl or flip_exit:
+            hit_exit = (c[i] > ema5[i]) if is_long else (c[i] < ema5[i])
+            if hit_sl or hit_exit:
                 exit_px = pos["sl"] if hit_sl else c[i]
                 raw_r = ((exit_px - pos["entry"]) / pos["risk"]) if is_long else ((pos["entry"] - exit_px) / pos["risk"])
-                fee_r = (FEE_SLIPPAGE_PCT * pos["entry"]) / pos["risk"]
+                fee_r = (fee_pct * pos["entry"]) / pos["risk"]
                 net_r = raw_r - fee_r
-                trades.append({"status": "TP" if net_r > 0 else "SL", "r": net_r})
+                hold_h = (t[i] - pos["t_in"]) / 3_600_000.0
+                trades.append({"status": "TP" if net_r > 0 else "SL", "r": net_r, "hold_h": hold_h, "t_out": t[i]})
                 pos = None
     return trades
 
 # ==============================================================================
-# 4. MEAN REVERSION (BB 20,2 + RSI 14 + EMA200 1H)
+# 2, 3, 4. MEAN REVERSION / EXTREME WICK FADE (BB + RSI + EMA200)
 # ==============================================================================
-def run_mean_reversion_1h(kl, start_ms):
+def run_bb_mean_reversion(kl, start_ms, bb_sd=2.0, rsi_low=32.0, rsi_high=68.0, sl_atr=2.0, fee_pct=FEE_TAKER_PCT):
     h, l, c, t = kl["h"], kl["l"], kl["c"], kl["t"]
     ema200 = ema_series(c, 200)
     rsi = rsi_series(c, 14)
@@ -240,15 +179,15 @@ def run_mean_reversion_1h(kl, start_ms):
         win = c[i - 19:i + 1]
         mid = sum(win) / 20.0
         std = math.sqrt(sum((x - mid) ** 2 for x in win) / 20.0)
-        up_bb, lo_bb = mid + 2.0 * std, mid - 2.0 * std
+        up_bb, lo_bb = mid + bb_sd * std, mid - bb_sd * std
 
         if pos is None:
-            if c[i] > ema200[i] and c[i] < lo_bb and rsi[i] < 32.0:
-                risk = max(atr[i] * 2.0, c[i] * 0.01)
-                pos = {"d": "LONG", "entry": c[i], "sl": c[i] - risk, "risk": risk}
-            elif c[i] < ema200[i] and c[i] > up_bb and rsi[i] > 68.0:
-                risk = max(atr[i] * 2.0, c[i] * 0.01)
-                pos = {"d": "SHORT", "entry": c[i], "sl": c[i] + risk, "risk": risk}
+            if c[i] > ema200[i] and c[i] < lo_bb and rsi[i] < rsi_low:
+                risk = max(atr[i] * sl_atr, c[i] * 0.01)
+                pos = {"d": "LONG", "entry": c[i], "sl": c[i] - risk, "risk": risk, "t_in": t[i]}
+            elif c[i] < ema200[i] and c[i] > up_bb and rsi[i] > rsi_high:
+                risk = max(atr[i] * sl_atr, c[i] * 0.01)
+                pos = {"d": "SHORT", "entry": c[i], "sl": c[i] + risk, "risk": risk, "t_in": t[i]}
         else:
             is_long = pos["d"] == "LONG"
             hit_sl = (l[i] <= pos["sl"]) if is_long else (h[i] >= pos["sl"])
@@ -256,57 +195,72 @@ def run_mean_reversion_1h(kl, start_ms):
             if hit_sl or hit_tp:
                 exit_px = pos["sl"] if hit_sl else mid
                 raw_r = ((exit_px - pos["entry"]) / pos["risk"]) if is_long else ((pos["entry"] - exit_px) / pos["risk"])
-                fee_r = (FEE_SLIPPAGE_PCT * pos["entry"]) / pos["risk"]
+                fee_r = (fee_pct * pos["entry"]) / pos["risk"]
                 net_r = raw_r - fee_r
-                trades.append({"status": "TP" if net_r > 0 else "SL", "r": net_r})
+                hold_h = (t[i] - pos["t_in"]) / 3_600_000.0
+                trades.append({"status": "TP" if net_r > 0 else "SL", "r": net_r, "hold_h": hold_h, "t_out": t[i]})
                 pos = None
     return trades
 
-def summarize(trades):
-    tp = sum(1 for x in trades if x["status"] == "TP")
-    sl = sum(1 for x in trades if x["status"] == "SL")
+def summarize(trades, days):
+    trades_sorted = sorted(trades, key=lambda x: x["t_out"])
+    tp = sum(1 for x in trades_sorted if x["status"] == "TP")
+    sl = sum(1 for x in trades_sorted if x["status"] == "SL")
     decided = tp + sl
     wr = (tp / decided * 100.0) if decided > 0 else 0.0
-    net_r = sum(x["r"] for x in trades)
-    gross_w = sum(x["r"] for x in trades if x["r"] > 0)
-    gross_l = abs(sum(x["r"] for x in trades if x["r"] < 0))
+    net_r = sum(x["r"] for x in trades_sorted)
+    gross_w = sum(x["r"] for x in trades_sorted if x["r"] > 0)
+    gross_l = abs(sum(x["r"] for x in trades_sorted if x["r"] < 0))
     pf = (gross_w / gross_l) if gross_l > 0 else 0.0
-    return {"total": len(trades), "tp": tp, "sl": sl, "wr": wr, "net_r": net_r, "pf": pf}
+    per_week = len(trades_sorted) / max(1.0, days / 7.0)
+    avg_hold = (sum(x["hold_h"] for x in trades_sorted) / len(trades_sorted)) if trades_sorted else 0.0
+
+    max_sl_streak, cur_streak = 0, 0
+    for x in trades_sorted:
+        if x["status"] == "SL":
+            cur_streak += 1
+            if cur_streak > max_sl_streak:
+                max_sl_streak = cur_streak
+        else:
+            cur_streak = 0
+
+    return {
+        "total": len(trades_sorted), "tp": tp, "sl": sl, "wr": wr,
+        "pf": pf, "net_r": net_r, "per_week": per_week,
+        "avg_hold": avg_hold, "max_sl": max_sl_streak
+    }
 
 def main():
     end_ms = int(time.time() * 1000)
     start_ms = end_ms - DAYS * 24 * 3_600_000
-    print(f"🏆 Memulai Backtest 4 Strategi Legendaris ({DAYS} Hari | {len(COINS)} Koin)...")
+    print(f"🎯 Memulai Backtest High Win-Rate ({DAYS} Hari | {len(COINS)} Koin)...")
 
-    data_4h, data_1h, data_15m = {}, {}, {}
+    data_1h, data_15m = {}, {}
     for sym in COINS:
-        print(f"  ⬇️ Mengambil data {sym} (4H, 1H, 15m)...")
-        k4 = fetch_klines_range(sym, 240, start_ms - 220 * 14_400_000, end_ms)
+        print(f"  ⬇️ Mengambil data {sym} (1H & 15m)...")
         k1 = fetch_klines_range(sym, 60, start_ms - 220 * 3_600_000, end_ms)
         k15 = fetch_klines_range(sym, 15, start_ms - 220 * 900_000, end_ms)
-        if k4: data_4h[sym] = k4
         if k1: data_1h[sym] = k1
         if k15: data_15m[sym] = k15
 
     tests = [
-        ("1. Turtle Trading (Donchian 20/10 — 4H)",        [t for k in data_4h.values() for t in run_turtle_4h(k, start_ms)]),
-        ("2. Supertrend (10,3) + EMA200 — 4H",             [t for k in data_4h.values() for t in run_supertrend(k, start_ms)]),
-        ("3. Supertrend (10,3) + EMA200 — 1H",             [t for k in data_1h.values() for t in run_supertrend(k, start_ms)]),
-        ("4. Mean Reversion (BB 20,2 + RSI + EMA200 1H)",  [t for k in data_1h.values() for t in run_mean_reversion_1h(k, start_ms)]),
-        ("5. Turtle Trading (Donchian 20/10 — 15m)",       [t for k in data_15m.values() for t in run_turtle_4h(k, start_ms)]),
-        ("6. Supertrend (10,3) + EMA200 — 15m",            [t for k in data_15m.values() for t in run_supertrend(k, start_ms)]),
-        ("7. Mean Reversion (BB 20,2 + RSI + EMA200 15m)", [t for k in data_15m.values() for t in run_mean_reversion_1h(k, start_ms)]),
+        ("1. Connors RSI-2 (1H — Exit EMA5)",             [t for k in data_1h.values() for t in run_connors_rsi2(k, start_ms, FEE_TAKER_PCT)]),
+        ("2. Mean Reversion BB 2.0 + RSI (1H — 25 Koin)", [t for k in data_1h.values() for t in run_bb_mean_reversion(k, start_ms, 2.0, 32, 68, 2.0, FEE_TAKER_PCT)]),
+        ("3. Extreme Mean Rev BB 2.5 + RSI (1H)",         [t for k in data_1h.values() for t in run_bb_mean_reversion(k, start_ms, 2.5, 28, 72, 2.5, FEE_TAKER_PCT)]),
+        ("4. Extreme Wick Fade BB 2.5 (15m — Maker)",     [t for k in data_15m.values() for t in run_bb_mean_reversion(k, start_ms, 2.5, 25, 75, 2.5, FEE_MAKER_PCT)]),
     ]
 
     lines = [
-        f"## 🏆 UJI 4 STRATEGI LEGENDARIS ({DAYS} Hari Terakhir | 10 Koin)",
+        f"## 🎯 UJI STRATEGI HIGH WIN-RATE ({DAYS} Hari | {len(data_1h)} Koin)",
         "",
-        "| Strategi | Total Trade | TP / SL | Win Rate | Profit Factor | Net Profit (R) |",
-        "| :--- | :---: | :---: | :---: | :---: | :---: |",
+        "| Strategi | Trade/Mgg | Avg Hold | Max SL Beruntun | Win Rate | Profit Factor | Net Profit (R) |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
     for label, trs in tests:
-        s = summarize(trs)
-        lines.append(f"| **{label}** | {s['total']} | {s['tp']} / {s['sl']} | **{s['wr']:.1f}%** | **{s['pf']:.2f}** | **{s['net_r']:+.2f}R** |")
+        s = summarize(trs, DAYS)
+        lines.append(
+            f"| **{label}** | {s['per_week']:.1f}x | {s['avg_hold']:.1f} jam | {s['max_sl']}x | **{s['wr']:.1f}%** | **{s['pf']:.2f}** | **{s['net_r']:+.2f}R** |"
+        )
 
     report = "\n".join(lines)
     print("\n" + report)
