@@ -21,10 +21,10 @@ FEE_SLIPPAGE_PCT = 0.0010   # 0.10% pulang-pergi (konservatif)
 MISSED_TRAIN_PCT = 0.012    # 1.20% batal antre
 
 SCENARIOS = [
-    ("S2A_15M_ADX4H",  "Solusi 2A: M1 15m + ADX4H>=20 (TP 1.35R)",          1.35),
-    ("S2B_15M_FULL4H", "Solusi 2B: M1 15m + ADX4H>=20 & CHOP4H<=55 (1.35R)", 1.35),
-    ("S3A_1H_135",     "Solusi 3A: M1 1H Swing (TP 1.35R, No BE+)",          1.35),
-    ("S3B_1H_150",     "Solusi 3B: M1 1H Swing (TP 1.50R, No BE+)",          1.50),
+    ("TP_175",      "1H Swing: TP 1.75R (No BE+)",              1.75, False),
+    ("TP_200",      "1H Swing: TP 2.00R (No BE+)",              2.00, False),
+    ("TP_250",      "1H Swing: TP 2.50R (No BE+)",              2.50, False),
+    ("TRAIL_EMA20", "1H Swing: Trailing EMA20 1H (No TP Paten)", 0.0,  True),
 ]
 
 # ==============================================================================
@@ -180,7 +180,7 @@ def er_at(c, idx, period=10):
 # ==============================================================================
 # SIMULASI TRADE MURNI (TANPA BE+, PESIMISTIS: CEK SL DULU)
 # ==============================================================================
-def simulate_trade(kl, start_i, direction, entry_px, sl_px, tp_px, tp_mult, timeout_bars=2):
+def simulate_trade(kl, start_i, direction, entry_px, sl_px, tp_px, tp_mult, timeout_bars=2, trail_ema=None):
     is_long = direction == "LONG"
     filled_i = None
     for j in range(start_i + 1, min(len(kl["c"]), start_i + 1 + timeout_bars)):
@@ -198,13 +198,23 @@ def simulate_trade(kl, start_i, direction, entry_px, sl_px, tp_px, tp_mult, time
     fee_r = (FEE_SLIPPAGE_PCT * entry_px) / init_risk
 
     for j in range(filled_i + 1, len(kl["c"])):
-        hi, lo = kl["h"][j], kl["l"][j]
+        hi, lo, cl = kl["h"][j], kl["l"][j], kl["c"][j]
         hit_sl = (lo <= sl_px) if is_long else (hi >= sl_px)
-        hit_tp = (hi >= tp_px) if is_long else (lo <= tp_px)
         if hit_sl:
             return {"status": "SL", "r": -1.0 - fee_r}, j
-        if hit_tp:
-            return {"status": "TP", "r": tp_mult - fee_r}, j
+
+        if trail_ema is not None:
+            ema_val = trail_ema[j]
+            if ema_val is not None:
+                exit_trail = (cl < ema_val) if is_long else (cl > ema_val)
+                if exit_trail:
+                    raw_r = ((cl - entry_px) / init_risk) if is_long else ((entry_px - cl) / init_risk)
+                    net_r = raw_r - fee_r
+                    return {"status": "TP" if net_r > 0 else "SL", "r": net_r}, j
+        else:
+            hit_tp = (hi >= tp_px) if is_long else (lo <= tp_px)
+            if hit_tp:
+                return {"status": "TP", "r": tp_mult - fee_r}, j
 
     return None, len(kl["c"]) - 1
 
@@ -325,7 +335,7 @@ def backtest_15m_macro4h(k4h, k1h, k15, btc_15, tp_mult, check_chop4h=False):
 # ==============================================================================
 # SOLUSI 3: M1 1H SWING (EKSEKUSI DI 1H, KOMPAS 4H, BEBAN FEE RENDAH)
 # ==============================================================================
-def backtest_1h_swing(k4h, k1h, btc_1h, tp_mult):
+def backtest_1h_swing(k4h, k1h, btc_1h, tp_mult, use_trail=False):
     c4 = k4h["c"]
     o1, h1, l1, c1, v1 = k1h["o"], k1h["h"], k1h["l"], k1h["c"], k1h["v"]
 
@@ -408,7 +418,10 @@ def backtest_1h_swing(k4h, k1h, btc_1h, tp_mult):
             i += 1
             continue
 
-        res, exit_i = simulate_trade(k1h, i, d, entry_px, sl_px, tp_px, tp_mult, timeout_bars=2)
+        res, exit_i = simulate_trade(
+            k1h, i, d, entry_px, sl_px, tp_px, tp_mult,
+            timeout_bars=2, trail_ema=(ema20_1h if use_trail else None)
+        )
         if res:
             trades.append(res)
             if res["status"] == "SL":
@@ -433,32 +446,25 @@ def main():
     print(f"📊 Memulai Backtest Solusi 2 vs Solusi 3 ({DAYS} Hari | {len(COINS)} Koin)...")
 
     btc_1h = fetch_klines_range("BTCUSDT", 60, start_ms - 100 * 3_600_000, end_ms)
-    btc_15 = fetch_klines_range("BTCUSDT", 15, start_ms - 100 * 900_000, end_ms)
     data_map = {}
     for sym in COINS:
-        print(f"  ⬇️ Mengambil data {sym}...")
+        print(f"  ⬇️ Mengambil data {sym} (4H & 1H)...")
         k4h = fetch_klines_range(sym, 240, start_ms - 100 * 14_400_000, end_ms)
         k1h = btc_1h if sym == "BTCUSDT" else fetch_klines_range(sym, 60, start_ms - 100 * 3_600_000, end_ms)
-        k15 = btc_15 if sym == "BTCUSDT" else fetch_klines_range(sym, 15, start_ms - 100 * 900_000, end_ms)
-        if k4h and k1h and k15:
-            data_map[sym] = (k4h, k1h, k15)
+        if k4h and k1h:
+            data_map[sym] = (k4h, k1h)
 
     lines = [
-        f"## 📊 UJI SOLUSI 2 vs SOLUSI 3 ({DAYS} Hari Terakhir | {len(data_map)} Koin)",
+        f"## 📊 OPTIMASI EXIT 1H SWING ({DAYS} Hari Terakhir | {len(data_map)} Koin)",
         "",
         "| Skenario | Total Trade | TP / SL | Win Rate | Profit Factor | Net Profit (R) |",
         "| :--- | :---: | :---: | :---: | :---: | :---: |",
     ]
 
-    for code, label, tp_mult in SCENARIOS:
+    for code, label, tp_mult, use_trail in SCENARIOS:
         all_t = []
-        for sym, (k4h, k1h, k15) in data_map.items():
-            if code == "S2A_15M_ADX4H":
-                all_t.extend(backtest_15m_macro4h(k4h, k1h, k15, btc_15, tp_mult, check_chop4h=False))
-            elif code == "S2B_15M_FULL4H":
-                all_t.extend(backtest_15m_macro4h(k4h, k1h, k15, btc_15, tp_mult, check_chop4h=True))
-            else:
-                all_t.extend(backtest_1h_swing(k4h, k1h, btc_1h, tp_mult))
+        for sym, (k4h, k1h) in data_map.items():
+            all_t.extend(backtest_1h_swing(k4h, k1h, btc_1h, tp_mult, use_trail=use_trail))
         s = summarize(all_t)
         lines.append(f"| **{label}** | {s['total']} | {s['tp']} / {s['sl']} | **{s['wr']:.1f}%** | **{s['pf']:.2f}** | **{s['net_r']:+.2f}R** |")
 
