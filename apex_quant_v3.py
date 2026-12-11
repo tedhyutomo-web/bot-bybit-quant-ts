@@ -600,7 +600,7 @@ def get_open_positions():
                 "unrealisedPnl": float(p.get("unrealisedPnl") or 0),
                 "stopLoss": float(p.get("stopLoss") or 0),
                 "takeProfit": float(p.get("takeProfit") or 0),
-                "createdTime": int(p.get("createdTime") or 0),
+                "createdTime": int(p.get("updatedTime") or p.get("createdTime") or 0),
             })
     return out
 
