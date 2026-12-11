@@ -15,9 +15,6 @@ DAYS = int(os.getenv("BACKTEST_DAYS", "360"))
 COINS = [
     "BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "NEARUSDT",
     "ADAUSDT", "AVAXUSDT", "LINKUSDT", "SUIUSDT", "BNBUSDT",
-    "DOGEUSDT", "DOTUSDT", "LTCUSDT", "UNIUSDT", "ATOMUSDT",
-    "APTUSDT", "ARBUSDT", "OPUSDT", "FILUSDT", "INJUSDT",
-    "TIAUSDT", "SEIUSDT", "AAVEUSDT", "TONUSDT", "FETUSDT",
 ]
 
 FEE_TAKER_PCT = 0.0010   # 0.10% pulang-pergi (Taker + Slippage konservatif)
@@ -245,7 +242,7 @@ def main():
 
     tests = [
         ("1. Connors RSI-2 (1H — Exit EMA5)",             [t for k in data_1h.values() for t in run_connors_rsi2(k, start_ms, FEE_TAKER_PCT)]),
-        ("2. Mean Reversion BB 2.0 + RSI (1H — 25 Koin)", [t for k in data_1h.values() for t in run_bb_mean_reversion(k, start_ms, 2.0, 32, 68, 2.0, FEE_TAKER_PCT)]),
+        ("2. Mean Reversion BB 2.0 + RSI (1H — 10 Koin)", [t for k in data_1h.values() for t in run_bb_mean_reversion(k, start_ms, 2.0, 32, 68, 2.0, FEE_TAKER_PCT)]),
         ("3. Extreme Mean Rev BB 2.5 + RSI (1H)",         [t for k in data_1h.values() for t in run_bb_mean_reversion(k, start_ms, 2.5, 28, 72, 2.5, FEE_TAKER_PCT)]),
         ("4. Extreme Wick Fade BB 2.5 (15m — Maker)",     [t for k in data_15m.values() for t in run_bb_mean_reversion(k, start_ms, 2.5, 25, 75, 2.5, FEE_MAKER_PCT)]),
     ]
