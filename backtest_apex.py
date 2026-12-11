@@ -15,9 +15,6 @@ DAYS = int(os.getenv("BACKTEST_DAYS", "360"))
 COINS = [
     "BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "NEARUSDT",
     "ADAUSDT", "AVAXUSDT", "LINKUSDT", "SUIUSDT", "BNBUSDT",
-    "DOGEUSDT", "DOTUSDT", "LTCUSDT", "UNIUSDT", "ATOMUSDT",
-    "APTUSDT", "ARBUSDT", "OPUSDT", "FILUSDT", "INJUSDT",
-    "TIAUSDT", "SEIUSDT", "AAVEUSDT", "TONUSDT", "FETUSDT",
 ]
 
 FEE_TAKER_PCT = 0.0010  # 0.10% pulang-pergi (konservatif)
@@ -202,12 +199,13 @@ def run_regime_filtered_mr(kl, start_ms, bb_sd=2.0, rsi_low=32.0, rsi_high=68.0,
 # ==============================================================================
 # METODE 2: 2-LAYER SCALED MEAN REVERSION (50% @ BB 2.0 + 50% @ BB 3.0)
 # ==============================================================================
-def run_2layer_scaled_mr(kl, start_ms, use_adx_filter=False, max_adx=25.0):
+def run_2layer_scaled_mr(kl, start_ms, use_adx_filter=False, max_adx=25.0, btc_kl=None):
     h, l, c, t = kl["h"], kl["l"], kl["c"], kl["t"]
     ema200 = ema_series(c, 200)
     rsi = rsi_series(c, 14)
     atr = atr_series(h, l, c, 14)
     adx = adx_series(h, l, c, 14)
+    btc_t_map = {ts: idx for idx, ts in enumerate(btc_kl["t"])} if btc_kl else {}
     trades = []
     pos = None
 
@@ -223,13 +221,23 @@ def run_2layer_scaled_mr(kl, start_ms, use_adx_filter=False, max_adx=25.0):
         if pos is None:
             if use_adx_filter and adx[i] >= max_adx:
                 continue
-            if c[i] > ema200[i] and c[i] < lo2 and rsi[i] < 32.0:
+
+            # Rem Crash/Pump BTC 4 Jam (>= 2.5%)
+            btc_crash, btc_pump = False, False
+            if btc_kl:
+                bi = btc_t_map.get(t[i])
+                if bi is not None and bi >= 4:
+                    btc_chg_4h = (btc_kl["c"][bi] - btc_kl["c"][bi - 4]) / btc_kl["c"][bi - 4]
+                    btc_crash = btc_chg_4h <= -0.025
+                    btc_pump = btc_chg_4h >= 0.025
+
+            if (not btc_crash) and c[i] > ema200[i] and c[i] < lo2 and rsi[i] < 32.0:
                 sl_dist = max(atr[i] * 3.0, c[i] * 0.015)
                 pos = {
                     "d": "LONG", "e1": c[i], "e2": None, "avg": c[i],
                     "sl": c[i] - sl_dist, "sl_dist": sl_dist, "layers": 1, "t_in": t[i]
                 }
-            elif c[i] < ema200[i] and c[i] > up2 and rsi[i] > 68.0:
+            elif (not btc_pump) and c[i] < ema200[i] and c[i] > up2 and rsi[i] > 68.0:
                 sl_dist = max(atr[i] * 3.0, c[i] * 0.015)
                 pos = {
                     "d": "SHORT", "e1": c[i], "e2": None, "avg": c[i],
@@ -303,11 +311,14 @@ def main():
         if k1:
             data_1h[sym] = k1
 
+    btc_1h = data_1h.get("BTCUSDT")
     tests = [
-        ("1. Regime-Filtered BB 2.0 (1H | ADX < 25)",      [t for k in data_1h.values() for t in run_regime_filtered_mr(k, start_ms, 2.0, 32, 68, 2.0, 25.0)]),
-        ("2. Regime-Filtered BB 2.5 (1H | ADX < 25)",      [t for k in data_1h.values() for t in run_regime_filtered_mr(k, start_ms, 2.5, 28, 72, 2.5, 25.0)]),
-        ("3. 2-Layer Scaled BB 2.0+3.0 (1H | No ADX)",     [t for k in data_1h.values() for t in run_2layer_scaled_mr(k, start_ms, False, 25.0)]),
-        ("4. Combo: ADX < 25 + 2-Layer Scaled BB (1H)",    [t for k in data_1h.values() for t in run_2layer_scaled_mr(k, start_ms, True, 25.0)]),
+        ("1. Regime-Filtered BB 2.0 (1H | ADX < 25)",           [t for k in data_1h.values() for t in run_regime_filtered_mr(k, start_ms, 2.0, 32, 68, 2.0, 25.0)]),
+        ("2. Regime-Filtered BB 2.5 (1H | ADX < 25)",           [t for k in data_1h.values() for t in run_regime_filtered_mr(k, start_ms, 2.5, 28, 72, 2.5, 25.0)]),
+        ("3. 2-Layer Scaled BB 2.0+3.0 (1H | No ADX)",          [t for k in data_1h.values() for t in run_2layer_scaled_mr(k, start_ms, False, 25.0)]),
+        ("4. Combo: ADX < 25 + 2-Layer Scaled BB (1H)",         [t for k in data_1h.values() for t in run_2layer_scaled_mr(k, start_ms, True, 25.0)]),
+        ("5. 2-Layer Scaled BB + Rem Crash BTC (1H)",           [t for k in data_1h.values() for t in run_2layer_scaled_mr(k, start_ms, False, 25.0, btc_1h)]),
+        ("6. Combo: ADX < 25 + 2-Layer + Rem Crash BTC (1H)",   [t for k in data_1h.values() for t in run_2layer_scaled_mr(k, start_ms, True, 25.0, btc_1h)]),
     ]
 
     lines = [
