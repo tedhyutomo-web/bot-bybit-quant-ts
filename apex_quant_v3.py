@@ -48,7 +48,7 @@ SL_COOLDOWN_HOURS = 8.0
 MIN_SCORE_ENTRY = 75.0
 EXCELLENT_SCORE = 88.0
 SCREENER_TOP_N = 10
-KETINGGALAN_KERETA_PCT = 0.006    # Batal order antre jika harga lari >= 0.60%
+KETINGGALAN_KERETA_PCT = 0.012    # Batal order antre jika harga lari >= 1.20%
 
 # ==============================================================================
 # UTILITAS WAKTU & API BYBIT V5
@@ -791,9 +791,10 @@ def analyze_engine2_impulse(symbol, ticker, k1h, k15, k5, btc_1h_c, btc_15m, adx
 
             if micro_break and rsi_ok and candle_ok and body_purity >= 0.58 and rel_vol >= 1.20 and dist_ema14 <= 1.35 and ver >= 1.05:
                 if not _btc_headwind(eti_dir) and _confirm_5m(eti_dir):
-                    sl_pct = max(0.008, min(0.016, (atr_15 * 1.15) / price))
-                    sl_price = price * (1.0 - sl_pct) if eti_dir == "LONG" else price * (1.0 + sl_pct)
-                    tp1_price = price * (1.0 + sl_pct * 1.65) if eti_dir == "LONG" else price * (1.0 - sl_pct * 1.65)
+                    entry_px = min(price, ema7[-1]) if eti_dir == "LONG" else max(price, ema7[-1])
+                    sl_pct = max(0.008, min(0.016, (atr_15 * 1.15) / entry_px))
+                    sl_price = entry_px * (1.0 - sl_pct) if eti_dir == "LONG" else entry_px * (1.0 + sl_pct)
+                    tp1_price = entry_px * (1.0 + sl_pct * 1.65) if eti_dir == "LONG" else entry_px * (1.0 - sl_pct * 1.65)
 
                     score = 80.0
                     if ver >= 1.25: score += 5.0
@@ -803,7 +804,7 @@ def analyze_engine2_impulse(symbol, ticker, k1h, k15, k5, btc_1h_c, btc_15m, adx
                     return {
                         "symbol": symbol, "direction": eti_dir, "status": "ENTRY_READY",
                         "engine": "M2_IMPULSE", "score": round(score, 1), "quant": quant_power,
-                        "entry": price, "bid": ticker.get("bid", price), "ask": ticker.get("ask", price),
+                        "entry": entry_px, "bid": ticker.get("bid", price), "ask": ticker.get("ask", price),
                         "sl": sl_price, "tp1": tp1_price, "slPct": sl_pct,
                         "reason": f"[M2A:ETI] EMAFlip+5mOK Dist:{dist_ema14:.2f}xATR RSI:{rsi_15:.0f} VER:{ver:.2f} Vol:{rel_vol:.1f}x",
                     }
@@ -822,9 +823,10 @@ def analyze_engine2_impulse(symbol, ticker, k1h, k15, k5, btc_1h_c, btc_15m, adx
 
             if z_ok and rsi_bw and candle_ok and dist_ema7 <= 0.85 and rel_vol >= 1.00 and (near_ema7 or strong_push):
                 if not _btc_headwind(bw_dir) and _confirm_5m(bw_dir):
-                    sl_pct = max(0.008, min(0.016, (atr_15 * 1.15) / price))
-                    sl_price = price * (1.0 - sl_pct) if bw_dir == "LONG" else price * (1.0 + sl_pct)
-                    tp1_price = price * (1.0 + sl_pct * 1.65) if bw_dir == "LONG" else price * (1.0 - sl_pct * 1.65)
+                    entry_px = min(price, ema7[-1]) if bw_dir == "LONG" else max(price, ema7[-1])
+                    sl_pct = max(0.008, min(0.016, (atr_15 * 1.15) / entry_px))
+                    sl_price = entry_px * (1.0 - sl_pct) if bw_dir == "LONG" else entry_px * (1.0 + sl_pct)
+                    tp1_price = entry_px * (1.0 + sl_pct * 1.65) if bw_dir == "LONG" else entry_px * (1.0 - sl_pct * 1.65)
 
                     score = 81.0
                     if adx_15 >= 32.0: score += 5.0
@@ -834,7 +836,7 @@ def analyze_engine2_impulse(symbol, ticker, k1h, k15, k5, btc_1h_c, btc_15m, adx
                     return {
                         "symbol": symbol, "direction": bw_dir, "status": "ENTRY_READY",
                         "engine": "M2_IMPULSE", "score": round(score, 1), "quant": quant_power,
-                        "entry": price, "bid": ticker.get("bid", price), "ask": ticker.get("ask", price),
+                        "entry": entry_px, "bid": ticker.get("bid", price), "ask": ticker.get("ask", price),
                         "sl": sl_price, "tp1": tp1_price, "slPct": sl_pct,
                         "reason": f"[M2B:BANDWALK] 5mOK ADX15:{adx_15:.0f} ER15:{er_15:.2f} Z:{z_now:+.2f} RSI:{rsi_15:.0f} Vol:{rel_vol:.1f}x",
                     }
@@ -948,10 +950,11 @@ def analyze_coin_v3(symbol, ticker, btc_1h_c, btc_15m, last_trade):
     s5_ok = strong_candle(o5, h5, l5, c5, direction)
     score += 15 if (s15_ok and s5_ok) else 10
 
-    # --- KALKULASI SL (1.3x ATR, 0.8%-1.8%) & TP1 (1.65R) ---
-    sl_pct = max(0.008, min(0.018, (atr_15 * 1.3) / price))
-    sl_price = price * (1.0 - sl_pct) if direction == "LONG" else price * (1.0 + sl_pct)
-    tp1_price = price * (1.0 + sl_pct * 1.65) if direction == "LONG" else price * (1.0 - sl_pct * 1.65)
+    # --- KALKULASI ENTRY (JANGKAR EMA7), SL (1.3x ATR, 0.8%-1.8%) & TP1 (1.65R) ---
+    entry_px = min(price, ema7_15) if direction == "LONG" else max(price, ema7_15)
+    sl_pct = max(0.008, min(0.018, (atr_15 * 1.3) / entry_px))
+    sl_price = entry_px * (1.0 - sl_pct) if direction == "LONG" else entry_px * (1.0 + sl_pct)
+    tp1_price = entry_px * (1.0 + sl_pct * 1.65) if direction == "LONG" else entry_px * (1.0 - sl_pct * 1.65)
 
     # --- 3 JALUR REZIM BTC 15M (DYNAMIC THRESHOLDING) ---
     btc_tag = "BTC:NO_DATA"
@@ -998,7 +1001,7 @@ def analyze_coin_v3(symbol, ticker, btc_1h_c, btc_15m, last_trade):
         "status": status,
         "score": round(score, 1),
         "quant": quant_power,
-        "entry": price,
+        "entry": entry_px,
         "bid": ticker.get("bid", price),
         "ask": ticker.get("ask", price),
         "sl": sl_price,
@@ -1067,7 +1070,9 @@ def place_entry_v3(sig, inst, equity, available, half_size):
     qty_step = inst["qtyStep"]
 
     tob = get_fresh_tob(sym, sig["entry"], sig.get("bid", 0.0), sig.get("ask", 0.0))
-    entry = _compute_tob_entry(tob, sig["direction"], tick, fallback_offset_ticks=0)
+    tob_entry = _compute_tob_entry(tob, sig["direction"], tick, fallback_offset_ticks=0)
+    # Jangkar pasif: ambil harga terbaik antara Top-of-Book dan EMA14 (M1) / EMA7 (M2)
+    entry = min(tob_entry, sig["entry"]) if is_long else max(tob_entry, sig["entry"])
     sl, tp1 = sig["sl"], sig["tp1"]
 
     if (is_long and not (sl < entry < tp1)) or ((not is_long) and not (tp1 < entry < sl)):
@@ -1164,8 +1169,8 @@ def main():
         if cur_p > 0 and o["price"] > 0:
             away_pct = ((cur_p - o["price"]) / o["price"]) if o["side"] == "Buy" else ((o["price"] - cur_p) / o["price"])
 
-        if age_m >= 20 or away_pct >= KETINGGALAN_KERETA_PCT:
-            alasan = f"TIMEOUT {age_m:.0f}m" if age_m >= 20 else f"KETINGGALAN KERETA {away_pct*100:.2f}%"
+        if age_m >= 30 or away_pct >= KETINGGALAN_KERETA_PCT:
+            alasan = f"TIMEOUT {age_m:.0f}m" if age_m >= 30 else f"KETINGGALAN KERETA {away_pct*100:.2f}%"
             if cancel_order(o["symbol"], o["orderId"]):
                 exec_logs.append(f"🧹 [BATAL {alasan}] {o['symbol']} #{o['orderId']}")
                 continue
