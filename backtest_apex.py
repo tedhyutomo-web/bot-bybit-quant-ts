@@ -422,7 +422,6 @@ def main():
         for eng in ("M1", "M2B"):
             se = summarize([t for t in all_t if t["engine"] == eng])
             lines.append(f"| ↳ *{eng}* | {se['total']} | {se['tp']} / {se['sl']} / {se['be']} | {se['wr']:.1f}% | {se['pf']:.2f} | {se['net_r']:+.2f}R |")
- {se['total']} | {se['tp']} / {se['sl']} / {se['be']} | {se['wr']:.1f}% | {se['pf']:.2f} | {se['net_r']:+.2f}R |")
 
     report = "\n".join(lines)
     print("\n" + report)
