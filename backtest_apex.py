@@ -2,12 +2,11 @@ import os
 import time
 import math
 import json
-import bisect
 import urllib.parse
 import urllib.request
 
 # ==============================================================================
-# UJI FINAL REALISTIS: MAX SLOT 2 | MODAL $14.50 | FULL QUANT vs KASTA VIP
+# UJI SEIMBANG: 30m vs 1H | NO VWAP vs +VWAP | RISK 4% vs 6% vs 8%
 # ==============================================================================
 BYBIT_BASE = os.getenv("BYBIT_API_BASE", "https://api.bybit.com").rstrip("/")
 RELAY_SECRET = os.getenv("RELAY_SECRET", "").strip()
@@ -18,15 +17,15 @@ COINS = [
     "ADAUSDT", "AVAXUSDT", "LINKUSDT", "SUIUSDT", "BNBUSDT",
 ]
 
-FEE_TAKER_PCT = 0.0010   # 0.10% pulang-pergi (konservatif)
+FEE_MAKER_PCT = 0.0004   # 0.04% pulang-pergi (Limit Maker PostOnly 0.02% x 2)
 INITIAL_CAPITAL = 14.50
 MAX_SLOTS = 2
 
 # ==============================================================================
-# FETCH DATA HISTORIS BYBIT V5
+# FETCH DATA HISTORIS BYBIT V5 (TERMASUK VOLUME UNTUK VWAP)
 # ==============================================================================
 def _headers():
-    h = {"Accept": "application/json", "User-Agent": "ApexFinalBacktest/1.0"}
+    h = {"Accept": "application/json", "User-Agent": "ApexBalancedBacktest/1.0"}
     if RELAY_SECRET:
         h["x-relay-secret"] = RELAY_SECRET
     return h
@@ -35,7 +34,7 @@ def fetch_klines_range(symbol, interval_min, start_ms, end_ms):
     all_rows = {}
     cur_end = end_ms
     step_ms = interval_min * 60 * 1000
-    for _ in range(20):
+    for _ in range(25):
         qs = urllib.parse.urlencode({
             "category": "linear", "symbol": symbol,
             "interval": str(interval_min), "limit": 1000, "end": cur_end
@@ -54,7 +53,8 @@ def fetch_klines_range(symbol, interval_min, start_ms, end_ms):
         oldest_ts = None
         for r in raw:
             ts = int(r[0])
-            all_rows[ts] = (ts, float(r[1]), float(r[2]), float(r[3]), float(r[4]))
+            # [ts, o, h, l, c, vol]
+            all_rows[ts] = (ts, float(r[1]), float(r[2]), float(r[3]), float(r[4]), float(r[5]))
             if oldest_ts is None or ts < oldest_ts:
                 oldest_ts = ts
         if oldest_ts is None or oldest_ts <= start_ms:
@@ -71,10 +71,11 @@ def fetch_klines_range(symbol, interval_min, start_ms, end_ms):
         "h": [x[2] for x in sorted_rows],
         "l": [x[3] for x in sorted_rows],
         "c": [x[4] for x in sorted_rows],
+        "v": [x[5] for x in sorted_rows],
     }
 
 # ==============================================================================
-# INDIKATOR KUANTITATIF
+# INDIKATOR KUANTITATIF & DAILY ANCHORED VWAP
 # ==============================================================================
 def ema_series(vals, period):
     n = len(vals)
@@ -174,32 +175,25 @@ def er_series(c, period=10):
         out[i] = (direction / vol) if vol > 1e-12 else 0.0
     return out
 
-def supertrend_series(h, l, c, period=10, mult=3.0):
+def daily_vwap_series(t, h, l, c, v):
     n = len(c)
-    atr = atr_series(h, l, c, period)
-    st_dir, st_val = [0] * n, [None] * n
-    upper, lower = [0.0] * n, [0.0] * n
-    for i in range(period, n):
-        if atr[i] is None:
-            continue
-        hl2 = (h[i] + l[i]) / 2.0
-        basic_u, basic_l = hl2 + mult * atr[i], hl2 - mult * atr[i]
-        if i == period or st_val[i - 1] is None:
-            upper[i], lower[i] = basic_u, basic_l
-            st_dir[i] = 1 if c[i] >= hl2 else -1
-            st_val[i] = lower[i] if st_dir[i] == 1 else upper[i]
-            continue
-        upper[i] = basic_u if (basic_u < upper[i - 1] or c[i - 1] > upper[i - 1]) else upper[i - 1]
-        lower[i] = basic_l if (basic_l > lower[i - 1] or c[i - 1] < lower[i - 1]) else lower[i - 1]
-        st_dir[i] = (-1 if c[i] < lower[i] else 1) if st_dir[i - 1] == 1 else (1 if c[i] > upper[i] else -1)
-        st_val[i] = lower[i] if st_dir[i] == 1 else upper[i]
-    return st_dir, st_val, atr
+    out = [None] * n
+    cum_pv, cum_v, cur_day = 0.0, 0.0, None
+    for i in range(n):
+        day = t[i] // 86_400_000
+        if day != cur_day:
+            cum_pv, cum_v, cur_day = 0.0, 0.0, day
+        tp = (h[i] + l[i] + c[i]) / 3.0
+        cum_pv += tp * v[i]
+        cum_v += v[i]
+        out[i] = (cum_pv / cum_v) if cum_v > 1e-12 else c[i]
+    return out
 
 # ==============================================================================
-# PRA-HITUNG SEMUA INDIKATOR PER KOIN
+# PRA-HITUNG INDIKATOR PER KOIN
 # ==============================================================================
-def precompute_coin(k1h, k4h):
-    h, l, c, t = k1h["h"], k1h["l"], k1h["c"], k1h["t"]
+def precompute_coin(kl):
+    h, l, c, t, v = kl["h"], kl["l"], kl["c"], kl["t"], kl["v"]
     n = len(c)
     ema200 = ema_series(c, 200)
     rsi = rsi_series(c, 14)
@@ -207,8 +201,7 @@ def precompute_coin(k1h, k4h):
     adx = adx_series(h, l, c, 14)
     chop = chop_series(h, l, c, 14)
     er = er_series(c, 10)
-    st_dir, st_val, _ = supertrend_series(h, l, c, 10, 3.0)
-    ema200_4h = ema_series(k4h["c"], 200)
+    vwap = daily_vwap_series(t, h, l, c, v)
 
     mid_bb, std_bb, quant = [None] * n, [None] * n, [0.0] * n
     for i in range(19, n):
@@ -219,27 +212,22 @@ def precompute_coin(k1h, k4h):
         quant[i] = (adx[i] * er[i]) / max(chop[i], 1.0) * 100.0
 
     return {
-        "k1h": k1h, "k4h": k4h, "t_idx": {ts: idx for idx, ts in enumerate(t)},
-        "ema200": ema200, "rsi": rsi, "atr": atr, "mid": mid_bb, "std": std_bb,
-        "quant": quant, "st_dir": st_dir, "st_val": st_val, "ema200_4h": ema200_4h,
+        "kl": kl, "t_idx": {ts: idx for idx, ts in enumerate(t)},
+        "ema200": ema200, "rsi": rsi, "atr": atr, "vwap": vwap,
+        "mid": mid_bb, "std": std_bb, "quant": quant,
     }
 
 # ==============================================================================
-# SIMULATOR KRONOLOGIS EVENT-DRIVEN (MAX SLOT 2 | MODAL $14.50)
+# SIMULATOR KRONOLOGIS (MAX SLOT 2 | MODAL $14.50 | VIP + QUANT)
 # ==============================================================================
-def run_event_simulation(precomp, start_ms, mode="COMBO", use_vip=False, dd_brake=True):
-    # Kumpulkan semua timestamp 1H secara kronologis
-    all_ts = sorted({ts for pc in precomp.values() for ts in pc["k1h"]["t"] if ts >= start_ms})
+def run_simulation(precomp, start_ms, tf_min, risk_pct, use_vwap=False):
+    all_ts = sorted({ts for pc in precomp.values() for ts in pc["kl"]["t"] if ts >= start_ms})
     btc_pc = precomp.get("BTCUSDT")
+    btc_4h_bars = 8 if tf_min == 30 else 4  # 4 jam konsisten di 30m & 1H
 
-    eq = INITIAL_CAPITAL
-    peak = INITIAL_CAPITAL
-    max_dd = 0.0
+    eq, peak, max_dd = INITIAL_CAPITAL, INITIAL_CAPITAL, 0.0
     max_sl, cur_sl = 0, 0
-
-    open_pos = {}   # symbol -> dict posisi aktif
-    coin_stats = {} # symbol -> {"wins": 0, "losses": 0, "net_pnl": 0.0}
-    trades_log = []
+    open_pos, coin_stats, trades_log = {}, {}, []
 
     def is_vip(sym):
         st = coin_stats.get(sym)
@@ -250,43 +238,37 @@ def run_event_simulation(precomp, start_ms, mode="COMBO", use_vip=False, dd_brak
         return (st["wins"] - st["losses"] >= 3) and (wr >= 70.0) and (st["net_pnl"] > 0.0)
 
     for ts in all_ts:
-        # 1. KAWAL POSISI AKTIF (CEK LAYER 2, SL, TP, EXIT SUPERTREND)
+        # 1. KAWAL POSISI AKTIF
         for sym in list(open_pos.keys()):
             pc = precomp[sym]
             i = pc["t_idx"].get(ts)
             if i is None:
                 continue
             pos = open_pos[sym]
-            h, l, c = pc["k1h"]["h"][i], pc["k1h"]["l"][i], pc["k1h"]["c"][i]
+            h, l = pc["kl"]["h"][i], pc["kl"]["l"][i]
+            mid, std = pc["mid"][i], pc["std"][i]
+            if mid is None or std is None:
+                continue
+
             is_long = pos["d"] == "LONG"
-            closed, exit_px = False, None
+            up3, lo3 = mid + 3.0 * std, mid - 3.0 * std
 
-            if pos["engine"] == "M1":
-                mid, std = pc["mid"][i], pc["std"][i]
-                if mid is not None and std is not None:
-                    up3, lo3 = mid + 3.0 * std, mid - 3.0 * std
-                    if pos["layers"] == 1:
-                        if is_long and l <= lo3 and lo3 > pos["sl"]:
-                            pos["avg"] = (pos["e1"] + lo3) / 2.0
-                            pos["layers"] = 2
-                        elif (not is_long) and h >= up3 and up3 < pos["sl"]:
-                            pos["avg"] = (pos["e1"] + up3) / 2.0
-                            pos["layers"] = 2
-                    hit_sl = (l <= pos["sl"]) if is_long else (h >= pos["sl"])
-                    hit_tp = (h >= mid) if is_long else (l <= mid)
-                    if hit_sl or hit_tp:
-                        closed, exit_px = True, (pos["sl"] if hit_sl else mid)
-            else:
-                # Mesin 2 (Supertrend 1H)
-                hit_sl = (l <= pos["sl"]) if is_long else (h >= pos["sl"])
-                flip_exit = (pc["st_dir"][i] == -1) if is_long else (pc["st_dir"][i] == 1)
-                if hit_sl or flip_exit:
-                    closed, exit_px = True, (pos["sl"] if hit_sl else c)
+            if pos["layers"] == 1:
+                if is_long and l <= lo3 and lo3 > pos["sl"]:
+                    pos["avg"] = (pos["e1"] + lo3) / 2.0
+                    pos["layers"] = 2
+                elif (not is_long) and h >= up3 and up3 < pos["sl"]:
+                    pos["avg"] = (pos["e1"] + up3) / 2.0
+                    pos["layers"] = 2
 
-            if closed:
-                size_mult = (0.5 if pos["layers"] == 1 else 1.0) if pos["engine"] == "M1" else 1.0
+            hit_sl = (l <= pos["sl"]) if is_long else (h >= pos["sl"])
+            hit_tp = (h >= mid) if is_long else (l <= mid)
+
+            if hit_sl or hit_tp:
+                exit_px = pos["sl"] if hit_sl else mid
+                size_mult = 0.5 if pos["layers"] == 1 else 1.0
                 raw_r = (((exit_px - pos["avg"]) / pos["risk"]) if is_long else ((pos["avg"] - exit_px) / pos["risk"])) * size_mult
-                fee_r = ((FEE_TAKER_PCT * pos["avg"]) / pos["risk"]) * size_mult
+                fee_r = ((FEE_MAKER_PCT * pos["avg"]) / pos["risk"]) * size_mult
                 net_r = raw_r - fee_r
 
                 pnl_usd = pos["risk_usd"] * net_r
@@ -311,19 +293,18 @@ def run_event_simulation(precomp, start_ms, mode="COMBO", use_vip=False, dd_brak
                 else: cs["losses"] += 1
 
                 hold_h = (ts - pos["t_in"]) / 3_600_000.0
-                trades_log.append({"engine": pos["engine"], "status": status, "pnl_usd": pnl_usd, "hold_h": hold_h})
+                trades_log.append({"status": status, "pnl_usd": pnl_usd, "hold_h": hold_h})
                 del open_pos[sym]
 
-        # 2. SCAN SINYAL BARU JIKA SLOT MASIH TERSEDIA (< MAX_SLOTS)
+        # 2. SCAN SINYAL BARU JIKA SLOT TERSEDIA
         if len(open_pos) >= MAX_SLOTS:
             continue
 
-        # Cek Rem Crash/Pump BTC 4 Jam (>= 2.5%)
         btc_crash, btc_pump = False, False
         if btc_pc:
             bi = btc_pc["t_idx"].get(ts)
-            if bi is not None and bi >= 4:
-                chg = (btc_pc["k1h"]["c"][bi] - btc_pc["k1h"]["c"][bi - 4]) / btc_pc["k1h"]["c"][bi - 4]
+            if bi is not None and bi >= btc_4h_bars:
+                chg = (btc_pc["kl"]["c"][bi] - btc_pc["kl"]["c"][bi - btc_4h_bars]) / btc_pc["kl"]["c"][bi - btc_4h_bars]
                 btc_crash, btc_pump = (chg <= -0.025), (chg >= 0.025)
 
         candidates = []
@@ -333,78 +314,44 @@ def run_event_simulation(precomp, start_ms, mode="COMBO", use_vip=False, dd_brak
             i = pc["t_idx"].get(ts)
             if i is None or i < 205:
                 continue
-            ema200, atr, mid, std = pc["ema200"][i], pc["atr"][i], pc["mid"][i], pc["std"][i]
-            if any(x is None for x in (ema200, atr, mid, std)):
+            ema200, atr, mid, std, vwap = pc["ema200"][i], pc["atr"][i], pc["mid"][i], pc["std"][i], pc["vwap"][i]
+            if any(x is None for x in (ema200, atr, mid, std, vwap)):
                 continue
 
-            c_px = pc["k1h"]["c"][i]
+            c_px = pc["kl"]["c"][i]
             rsi_v = pc["rsi"][i]
-            q_pow = pc["quant"][i]
-
-            # Cek Sinyal Mesin 1 (2-Layer BB + Rem Crash BTC)
             up2, lo2 = mid + 2.0 * std, mid - 2.0 * std
-            m1_dir = None
-            if (not btc_crash) and c_px > ema200 and c_px < lo2 and rsi_v < 32.0:
-                m1_dir = "LONG"
-            elif (not btc_pump) and c_px < ema200 and c_px > up2 and rsi_v > 68.0:
-                m1_dir = "SHORT"
 
-            if m1_dir:
+            vwap_ok_long = (c_px < vwap) if use_vwap else True
+            vwap_ok_short = (c_px > vwap) if use_vwap else True
+
+            d = None
+            if (not btc_crash) and c_px > ema200 and c_px < lo2 and rsi_v < 32.0 and vwap_ok_long:
+                d = "LONG"
+            elif (not btc_pump) and c_px < ema200 and c_px > up2 and rsi_v > 68.0 and vwap_ok_short:
+                d = "SHORT"
+
+            if d:
                 sl_dist = max(atr * 3.0, c_px * 0.015)
                 candidates.append({
-                    "sym": sym, "engine": "M1", "d": m1_dir, "entry": c_px,
-                    "sl": (c_px - sl_dist) if m1_dir == "LONG" else (c_px + sl_dist),
-                    "risk": sl_dist, "risk_pct": 0.04 if mode == "M1_ONLY" else 0.035,
-                    "quant": q_pow, "vip": is_vip(sym),
+                    "sym": sym, "d": d, "entry": c_px,
+                    "sl": (c_px - sl_dist) if d == "LONG" else (c_px + sl_dist),
+                    "risk": sl_dist, "quant": pc["quant"][i], "vip": is_vip(sym),
                 })
-                continue
-
-            # Cek Sinyal Mesin 2 (Supertrend 1H Aligned 4H) jika mode COMBO
-            if mode == "COMBO" and pc["st_val"][i] is not None:
-                i4 = bisect.bisect_right(pc["k4h"]["t"], ts) - 1
-                if i4 >= 200 and pc["ema200_4h"][i4] is not None:
-                    c4 = pc["k4h"]["c"][i4]
-                    macro_bull = c4 > pc["ema200_4h"][i4]
-                    macro_bear = c4 < pc["ema200_4h"][i4]
-                    st_d, st_prev = pc["st_dir"][i], pc["st_dir"][i - 1]
-                    m2_dir = None
-                    if st_d == 1 and st_prev == -1 and c_px > ema200 and macro_bull:
-                        m2_dir = "LONG"
-                    elif st_d == -1 and st_prev == 1 and c_px < ema200 and macro_bear:
-                        m2_dir = "SHORT"
-
-                    if m2_dir:
-                        sl_dist = max(abs(c_px - pc["st_val"][i]), atr * 1.5, c_px * 0.01)
-                        candidates.append({
-                            "sym": sym, "engine": "M2", "d": m2_dir, "entry": c_px,
-                            "sl": (c_px - sl_dist) if m2_dir == "LONG" else (c_px + sl_dist),
-                            "risk": sl_dist, "risk_pct": 0.015,
-                            "quant": q_pow, "vip": is_vip(sym),
-                        })
 
         if not candidates:
             continue
 
-        # Urutkan antrean entry: VIP + Quant vs Full Quant
-        if use_vip:
-            candidates.sort(key=lambda x: (0 if x["vip"] else 1, -x["quant"]))
-        else:
-            candidates.sort(key=lambda x: -x["quant"])
-
-        # Isi slot yang kosong (maks 2 posisi bersamaan)
-        cur_dd = (peak - eq) / peak if peak > 0 else 0.0
-        dd_mult = 0.5 if (dd_brake and cur_dd >= 0.10) else 1.0
-
+        candidates.sort(key=lambda x: (0 if x["vip"] else 1, -x["quant"]))
         for cand in candidates:
             if len(open_pos) >= MAX_SLOTS:
                 break
             open_pos[cand["sym"]] = {
-                "engine": cand["engine"], "d": cand["d"], "e1": cand["entry"], "avg": cand["entry"],
+                "d": cand["d"], "e1": cand["entry"], "avg": cand["entry"],
                 "sl": cand["sl"], "risk": cand["risk"], "layers": 1,
-                "risk_usd": eq * cand["risk_pct"] * dd_mult, "t_in": ts,
+                "risk_usd": eq * risk_pct, "t_in": ts,
             }
 
-    # Rekap Metrik Lengkap
     tp = sum(1 for x in trades_log if x["status"] == "TP")
     sl = sum(1 for x in trades_log if x["status"] == "SL")
     tot = tp + sl
@@ -416,49 +363,49 @@ def run_event_simulation(precomp, start_ms, mode="COMBO", use_vip=False, dd_brak
     avg_hold = (sum(x["hold_h"] for x in trades_log) / tot) if tot > 0 else 0.0
     growth = (eq - INITIAL_CAPITAL) / INITIAL_CAPITAL * 100.0
 
-    # Estimasi waktu tembus $100 (berdasarkan laju compounding aktual)
     est_100 = "N/A"
     if eq > INITIAL_CAPITAL and DAYS > 0:
-        years_elapsed = DAYS / 365.0
-        cagr = (eq / INITIAL_CAPITAL) ** (1.0 / years_elapsed) - 1.0
+        cagr = (eq / INITIAL_CAPITAL) ** (365.0 / DAYS) - 1.0
         if cagr > 0:
-            yrs_to_100 = math.log(100.0 / INITIAL_CAPITAL) / math.log(1.0 + cagr)
-            est_100 = f"{yrs_to_100 * 12:.1f} bln"
+            est_100 = f"{math.log(100.0 / INITIAL_CAPITAL) / math.log(1.0 + cagr) * 12:.1f} bln"
 
     return {
-        "tot": tot, "per_week": per_week, "avg_hold": avg_hold, "wr": wr, "pf": pf,
-        "max_sl": max_sl, "max_dd": max_dd, "final_eq": eq, "growth": growth,
-        "est_100": est_100, "vip_cnt": sum(1 for s in precomp if is_vip(s)),
+        "per_week": per_week, "avg_hold": avg_hold, "wr": wr, "pf": pf,
+        "max_sl": max_sl, "max_dd": max_dd, "final_eq": eq, "growth": growth, "est_100": est_100,
     }
 
 def main():
     end_ms = int(time.time() * 1000)
     start_ms = end_ms - DAYS * 24 * 3_600_000
-    print(f"🏁 UJI FINAL REALISTIS ({DAYS} Hari | Max Slot {MAX_SLOTS} | Modal ${INITIAL_CAPITAL:.2f})...")
+    print(f"⚖️ UJI SEIMBANG 30m vs 1H ({DAYS} Hari | Max Slot {MAX_SLOTS} | Modal ${INITIAL_CAPITAL:.2f} | Maker 0.04%)...")
 
-    precomp = {}
+    pc_30m, pc_1h = {}, {}
     for sym in COINS:
-        print(f"  ⬇️ Mengambil data {sym} (4H & 1H)...")
-        k4 = fetch_klines_range(sym, 240, start_ms - 220 * 14_400_000, end_ms)
-        k1 = fetch_klines_range(sym, 60, start_ms - 220 * 3_600_000, end_ms)
-        if k4 and k1:
-            precomp[sym] = precompute_coin(k1, k4)
+        print(f"  ⬇️ Mengambil data {sym} (30m & 1H)...")
+        k30 = fetch_klines_range(sym, 30, start_ms - 220 * 1_800_000, end_ms)
+        k1h = fetch_klines_range(sym, 60, start_ms - 220 * 3_600_000, end_ms)
+        if k30: pc_30m[sym] = precompute_coin(k30)
+        if k1h: pc_1h[sym] = precompute_coin(k1h)
 
     tests = [
-        ("1. Standalone 2-Layer BB (4%) — Full Quant",               "M1_ONLY", False, False),
-        ("2. Standalone 2-Layer BB (4%) — Kasta VIP + Quant",        "M1_ONLY", True,  False),
-        ("3. Kombinasi 2 (BB+ST1H+DD Brake) — Full Quant",           "COMBO",   False, True),
-        ("4. Kombinasi 2 (BB+ST1H+DD Brake) — Kasta VIP + Quant",    "COMBO",   True,  True),
+        ("1. 30m | No VWAP | Risk 4%", pc_30m, 30, 0.04, False),
+        ("2. 30m | + VWAP  | Risk 4%", pc_30m, 30, 0.04, True),
+        ("3. 1H  | No VWAP | Risk 4%", pc_1h,  60, 0.04, False),
+        ("4. 1H  | + VWAP  | Risk 4%", pc_1h,  60, 0.04, True),
+        ("5. 30m | No VWAP | Risk 6%", pc_30m, 30, 0.06, False),
+        ("6. 30m | No VWAP | Risk 8%", pc_30m, 30, 0.08, False),
+        ("7. 1H  | No VWAP | Risk 6%", pc_1h,  60, 0.06, False),
+        ("8. 1H  | No VWAP | Risk 8%", pc_1h,  60, 0.08, False),
     ]
 
     lines = [
-        f"## 🏁 UJI FINAL REALISTIS ({DAYS} Hari | Max Slot {MAX_SLOTS} | Modal ${INITIAL_CAPITAL:.2f})",
+        f"## ⚖️ UJI SEIMBANG 30m vs 1H ({DAYS} Hari | Max Slot {MAX_SLOTS} | Modal ${INITIAL_CAPITAL:.2f} | Maker)",
         "",
-        "| Skenario | Trade/Mgg | Avg Hold | WR | PF | Max SL | Max DD | Saldo Akhir | Growth | Est. ke $100 |",
+        "| Skenario | Trade/Mgg | Avg Hold | WR | PF | Max SL | Max DD | Saldo Akhir | Growth | Est. $100 |",
         "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
-    for label, mode, use_vip, brake in tests:
-        s = run_event_simulation(precomp, start_ms, mode=mode, use_vip=use_vip, dd_brake=brake)
+    for label, pc_map, tf, r_pct, use_v in tests:
+        s = run_simulation(pc_map, start_ms, tf, r_pct, use_vwap=use_v)
         lines.append(
             f"| **{label}** | {s['per_week']:.1f}x | {s['avg_hold']:.1f}j | **{s['wr']:.1f}%** | **{s['pf']:.2f}** | {s['max_sl']}x | **-{s['max_dd']:.1f}%** | **${s['final_eq']:.2f}** | **{s['growth']:+.1f}%** | {s['est_100']} |"
         )
