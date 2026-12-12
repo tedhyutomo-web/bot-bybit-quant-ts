@@ -345,7 +345,6 @@ def run_simulation(precomp, specs, start_ms, risk_pct, fee_pct, use_vip, lev_mod
                 d = "SHORT"
 
             if d:
-            if d:
                 sl_dist = max(atr * 3.0, c_px * 0.015)
                 candidates.append({
                     "sym": sym, "d": d, "entry": c_px,
