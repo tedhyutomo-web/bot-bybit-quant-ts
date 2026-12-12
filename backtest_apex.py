@@ -245,7 +245,7 @@ def run_slot3_sim(precomp, specs, start_ms, coin_pool, risk_m2=0.030, slot3_mode
       - "BB"   : Jika eq >= $30 -> 2 Slot BB + 1 Slot ST
       - "ST"   : Jika eq >= $30 -> 1 Slot BB + 2 Slot ST
     """
-    all_ts = sorted({ts for s in TOP7_COINS if s in precomp for ts in precomp[s]["k1h"]["t"] if ts >= start_ms})
+    all_ts = sorted({ts for s in coin_pool if s in precomp for ts in precomp[s]["k1h"]["t"] if ts >= start_ms})
     btc_pc = precomp.get("BTCUSDT")
 
     eq, peak, max_dd = INITIAL_CAPITAL, INITIAL_CAPITAL, 0.0
@@ -352,7 +352,7 @@ def run_slot3_sim(precomp, specs, start_ms, coin_pool, risk_m2=0.030, slot3_mode
                     btc_crash, btc_pump = (chg <= -0.025), (chg >= 0.025)
 
             cands_m1 = []
-            for sym in TOP7_COINS:
+            for sym in coin_pool:
                 if sym not in precomp or sym in open_m1 or sym in open_m2: continue
                 pc = precomp[sym]
                 i = pc["t1_idx"].get(ts)
@@ -379,7 +379,7 @@ def run_slot3_sim(precomp, specs, start_ms, coin_pool, risk_m2=0.030, slot3_mode
         # 5. SCAN MESIN 2 (ST-1H ALIGNED 4H)
         if len(open_m2) < cur_m2_max:
             cands_m2 = []
-            for sym in TOP7_COINS:
+            for sym in coin_pool:
                 if sym not in precomp or sym in open_m1 or sym in open_m2: continue
                 pc = precomp[sym]
                 i = pc["t1_idx"].get(ts)
