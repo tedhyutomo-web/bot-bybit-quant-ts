@@ -13,8 +13,14 @@ BYBIT_BASE = os.getenv("BYBIT_API_BASE", "https://api.bybit.com").rstrip("/")
 RELAY_SECRET = os.getenv("RELAY_SECRET", "").strip()
 DAYS = int(os.getenv("BACKTEST_DAYS", "360"))
 
-TOP7_COINS = ["NEARUSDT", "ETHUSDT", "SUIUSDT", "XRPUSDT", "BNBUSDT", "LINKUSDT", "AVAXUSDT"]
-FETCH_COINS = TOP7_COINS + ["BTCUSDT"]
+COINS_7 = ["NEARUSDT", "ETHUSDT", "SUIUSDT", "XRPUSDT", "BNBUSDT", "LINKUSDT", "AVAXUSDT"]
+COINS_10 = COINS_7 + ["SOLUSDT", "ADAUSDT", "BTCUSDT"]
+COINS_MEME = ["1000PEPEUSDT", "DOGEUSDT", "WIFUSDT", "1000BONKUSDT", "1000FLOKIUSDT", "SHIB1000USDT"]
+COINS_23 = COINS_10 + [
+    "DOGEUSDT", "1000PEPEUSDT", "WIFUSDT", "APTUSDT", "ARBUSDT", "OPUSDT",
+    "TONUSDT", "LTCUSDT", "DOTUSDT", "ATOMUSDT", "FILUSDT", "INJUSDT", "AAVEUSDT",
+]
+FETCH_COINS = sorted(set(COINS_23 + COINS_MEME + ["BTCUSDT"]))
 
 INITIAL_CAPITAL = 14.50
 SLOT_3_THRESHOLD = 30.0
@@ -232,7 +238,7 @@ def precompute_coin(k1h, k4h):
 # ==============================================================================
 # SIMULATOR POIN #3 + SLOT 3 DINAMIS @ $30 (BB vs ST-1H)
 # ==============================================================================
-def run_slot3_sim(precomp, specs, start_ms, risk_m2=0.025, slot3_mode="NONE"):
+def run_slot3_sim(precomp, specs, start_ms, coin_pool, risk_m2=0.030, slot3_mode="BB"):
     """
     slot3_mode:
       - "NONE" : Fixed 2 Slot (1 BB + 1 ST)
@@ -438,22 +444,21 @@ def main():
             precomp[sym] = precompute_coin(k1, k4)
 
     tests = [
-        ("1. ST-1H 2.5% | Fixed 2 Slot (1 BB + 1 ST)",             0.025, "NONE"),
-        ("2. ST-1H 2.5% | Slot 3 @ $30 -> +1 BB (2 BB + 1 ST)",    0.025, "BB"),
-        ("3. ST-1H 2.5% | Slot 3 @ $30 -> +1 ST (1 BB + 2 ST)",    0.025, "ST"),
-        ("4. ST-1H 3.0% | Fixed 2 Slot (1 BB + 1 ST)",             0.030, "NONE"),
-        ("5. ST-1H 3.0% | Slot 3 @ $30 -> +1 BB (2 BB + 1 ST)",    0.030, "BB"),
-        ("6. ST-1H 3.0% | Slot 3 @ $30 -> +1 ST (1 BB + 2 ST)",    0.030, "ST"),
+        ("1. 7 Koin (Top 7 Terbaik)",       COINS_7),
+        ("2. 10 Koin (Top 10 Utama)",       COINS_10),
+        ("3. 23 Koin (Broad Market)",       COINS_23),
+        ("4. Meme Coins (1000PEPE dkk)",    COINS_MEME),
+        ("5. Bonus: 7 Koin + Meme Coins",   sorted(set(COINS_7 + COINS_MEME))),
     ]
 
     lines = [
-        f"## 🏁 UJI FINAL POIN #3: ST-1H 2.5% vs 3% & SLOT 3 @ ${SLOT_3_THRESHOLD:.0f} ({DAYS} Hari | Modal ${INITIAL_CAPITAL:.2f} | 10x)",
+        f"## 🧪 UJI FINAL POOL KOIN — MESIN #5 ({DAYS} Hari | BB 8% + ST 3% | Slot 3 @ ${SLOT_3_THRESHOLD:.0f} -> +1 BB | 10x)",
         "",
-        "| Skenario | Trd/Mgg (M1/M2) | Slot3 Aktif | WR | PF | Max SL | Max DD | Saldo Akhir | Growth | Est. $100 |",
+        "| Pool Koin | Trd/Mgg (M1/M2) | Slot3 | WR | PF | Max SL | Max DD | Saldo Akhir | Growth | Est. $100 |",
         "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
-    for label, rm2, s3mode in tests:
-        s = run_slot3_sim(precomp, specs, start_ms, risk_m2=rm2, slot3_mode=s3mode)
+    for label, pool in tests:
+        s = run_slot3_sim(precomp, specs, start_ms, coin_pool=pool, risk_m2=0.030, slot3_mode="BB")
         lines.append(
             f"| **{label}** | {s['per_week']:.1f}x ({s['m1']}/{s['m2']}) | {s['s3']} | **{s['wr']:.1f}%** | **{s['pf']:.2f}** | {s['max_sl']}x | **-{s['max_dd']:.1f}%** | **${s['final_eq']:.2f}** | **{s['growth']:+.1f}%** | {s['est_100']} |"
         )
