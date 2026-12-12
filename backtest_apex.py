@@ -20,7 +20,7 @@ COINS_23 = COINS_10 + [
     "DOGEUSDT", "1000PEPEUSDT", "WIFUSDT", "APTUSDT", "ARBUSDT", "OPUSDT",
     "TONUSDT", "LTCUSDT", "DOTUSDT", "ATOMUSDT", "FILUSDT", "INJUSDT", "AAVEUSDT",
 ]
-FETCH_COINS = sorted(set(COINS_23 + COINS_MEME + ["BTCUSDT"]))
+FETCH_COINS = COINS_7 + ["BTCUSDT"]
 
 INITIAL_CAPITAL = 14.50
 SLOT_3_THRESHOLD = 30.0
@@ -238,7 +238,7 @@ def precompute_coin(k1h, k4h):
 # ==============================================================================
 # SIMULATOR POIN #3 + SLOT 3 DINAMIS @ $30 (BB vs ST-1H)
 # ==============================================================================
-def run_slot3_sim(precomp, specs, start_ms, coin_pool, risk_m2=0.030, slot3_mode="BB"):
+def run_slot3_sim(precomp, specs, start_ms, coin_pool, risk_m2=0.030, slot3_mode="BB", leverage=10):
     """
     slot3_mode:
       - "NONE" : Fixed 2 Slot (1 BB + 1 ST)
@@ -256,7 +256,7 @@ def run_slot3_sim(precomp, specs, start_ms, coin_pool, risk_m2=0.030, slot3_mode
 
     def _size_order(sym, entry_px, sl_dist, risk_pct, dd_mult, total_slots):
         sp = specs.get(sym, {"min_qty": 0.0, "min_notional": MIN_ORDER_USD, "max_lev": 25})
-        eff_lev = min(LEVERAGE, sp["max_lev"])
+        eff_lev = min(leverage, sp["max_lev"])
         margin_per_slot = (eq / float(total_slots)) * 0.95
         coin_min_notional = max(sp["min_notional"], sp["min_qty"] * entry_px)
         max_notional = margin_per_slot * float(eff_lev)
@@ -444,21 +444,19 @@ def main():
             precomp[sym] = precompute_coin(k1, k4)
 
     tests = [
-        ("1. 7 Koin (Top 7 Terbaik)",       COINS_7),
-        ("2. 10 Koin (Top 10 Utama)",       COINS_10),
-        ("3. 23 Koin (Broad Market)",       COINS_23),
-        ("4. Meme Coins (1000PEPE dkk)",    COINS_MEME),
-        ("5. Bonus: 7 Koin + Meme Coins",   sorted(set(COINS_7 + COINS_MEME))),
+        ("1. Leverage 10x (Baseline | Liq Cap 8.50%)", 10),
+        ("2. Leverage 15x (Liq Cap 5.67%)",            15),
+        ("3. Leverage 20x (Liq Cap 4.25%)",            20),
     ]
 
     lines = [
-        f"## 🧪 UJI FINAL POOL KOIN — MESIN #5 ({DAYS} Hari | BB 8% + ST 3% | Slot 3 @ ${SLOT_3_THRESHOLD:.0f} -> +1 BB | 10x)",
+        f"## ⚙️ UJI LEVERAGE 10x vs 15x vs 20x — MESIN #5 ({DAYS} Hari | Top 7 Koin | BB 8% + ST 3% | Slot 3 @ ${SLOT_3_THRESHOLD:.0f})",
         "",
-        "| Pool Koin | Trd/Mgg (M1/M2) | Slot3 | WR | PF | Max SL | Max DD | Saldo Akhir | Growth | Est. $100 |",
+        "| Skenario Leverage | Trd/Mgg (M1/M2) | Slot3 | WR | PF | Max SL | Max DD | Saldo Akhir | Growth | Est. $100 |",
         "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
-    for label, pool in tests:
-        s = run_slot3_sim(precomp, specs, start_ms, coin_pool=pool, risk_m2=0.030, slot3_mode="BB")
+    for label, lev in tests:
+        s = run_slot3_sim(precomp, specs, start_ms, coin_pool=COINS_7, risk_m2=0.030, slot3_mode="BB", leverage=lev)
         lines.append(
             f"| **{label}** | {s['per_week']:.1f}x ({s['m1']}/{s['m2']}) | {s['s3']} | **{s['wr']:.1f}%** | **{s['pf']:.2f}** | {s['max_sl']}x | **-{s['max_dd']:.1f}%** | **${s['final_eq']:.2f}** | **{s['growth']:+.1f}%** | {s['est_100']} |"
         )
