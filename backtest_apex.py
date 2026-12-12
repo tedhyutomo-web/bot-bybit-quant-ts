@@ -238,7 +238,7 @@ def precompute_coin(k1h, k4h):
 # ==============================================================================
 # SIMULATOR POIN #3 + SLOT 3 DINAMIS @ $30 (BB vs ST-1H)
 # ==============================================================================
-def run_slot3_sim(precomp, specs, start_ms, coin_pool, risk_m2=0.030, slot3_mode="BB", leverage=10, risk_m1=0.08, pure_bb=False, maker_only=False):
+def run_slot3_sim(precomp, specs, start_ms, coin_pool, risk_m2=0.030, slot3_mode="BB", leverage=10, risk_m1=0.08, pure_bb=False, maker_only=False, use_vip=False):
     """
     slot3_mode:
       - "NONE" : Fixed 2 Slot (1 BB + 1 ST)
@@ -253,6 +253,21 @@ def run_slot3_sim(precomp, specs, start_ms, coin_pool, risk_m2=0.030, slot3_mode
     slot3_triggered = False
     open_m1, open_m2 = {}, {}
     trades_log = []
+    coin_stats = {}
+
+    def _vip_rank(sym):
+        if not use_vip:
+            return 0
+        st = coin_stats.get(sym)
+        if not st:
+            return 2
+        tot = st["w"] + st["l"]
+        wr = (st["w"] / tot * 100.0) if tot > 0 else 0.0
+        if (st["w"] - st["l"]) >= 3 and wr >= 70.0 and st["net"] > 0:
+            return 0  # VIP
+        if (st["w"] - st["l"]) >= 2 and wr >= 60.0 and st["net"] > 0:
+            return 1  # Pre-VIP
+        return 2      # Normal
 
     def _size_order(sym, entry_px, sl_dist, risk_pct, dd_mult, total_slots):
         sp = specs.get(sym, {"min_qty": 0.0, "min_notional": MIN_ORDER_USD, "max_lev": 25})
@@ -284,8 +299,10 @@ def run_slot3_sim(precomp, specs, start_ms, coin_pool, risk_m2=0.030, slot3_mode
             if cur_sl > max_sl: max_sl = cur_sl
         else:
             cur_sl = 0
+        cs = coin_stats.setdefault(sym, {"w": 0, "l": 0, "net": 0.0})
+        cs["w" if status == "TP" else "l"] += 1
+        cs["net"] += pnl_usd
         trades_log.append({"engine": engine, "sym": sym, "status": status, "pnl_usd": pnl_usd})
-
     for ts in all_ts:
         # 1. KAWAL MESIN 1 (2-LAYER BB | HYBRID ANTI-MISS)
         for sym in list(open_m1.keys()):
@@ -378,7 +395,7 @@ def run_slot3_sim(precomp, specs, start_ms, coin_pool, risk_m2=0.030, slot3_mode
                 if d:
                     cands_m1.append((sym, d, c_px, max(atr * 3.0, c_px * 0.015), pc["quant"][i]))
 
-            cands_m1.sort(key=lambda x: -x[4])
+            cands_m1.sort(key=lambda x: (_vip_rank(x[0]), -x[4]))
             for sym, d, c_px, sl_dist, _ in cands_m1:
                 if len(open_m1) >= cur_m1_max: break
                 sized = _size_order(sym, c_px, sl_dist, risk_m1, dd_mult, cur_total_slots)
@@ -408,7 +425,7 @@ def run_slot3_sim(precomp, specs, start_ms, coin_pool, risk_m2=0.030, slot3_mode
                     sl_dist = max(abs(c_px - pc["st_val"][i]), pc["atr"][i] * 1.5, c_px * 0.01)
                     cands_m2.append((sym, d, c_px, sl_dist, pc["quant"][i]))
 
-            cands_m2.sort(key=lambda x: -x[4])
+            cands_m2.sort(key=lambda x: (_vip_rank(x[0]), -x[4]))
             for sym, d, c_px, sl_dist, _ in cands_m2:
                 if len(open_m2) >= cur_m2_max: break
                 sized = _size_order(sym, c_px, sl_dist, risk_m2, dd_mult, cur_total_slots)
@@ -454,27 +471,38 @@ def main():
         if k4 and k1:
             precomp[sym] = precompute_coin(k1, k4)
 
+    # Format: (label, lev, risk_m1, risk_m2, pure_bb, maker_only, use_vip)
     tests = [
-        ("1. Super Defensif Hybrid | Min Lev (1x-Nx) | Risk 8%",  "MIN_COIN", 0.08, False),
-        ("2. Pure BB Hybrid        | 5x  (Poin #7)   | Risk 8%",  5,          0.08, False),
-        ("3. Pure BB Hybrid        | 10x (Poin #6)   | Risk 8%",  10,         0.08, False),
-        ("4. Pure BB Hybrid        | 15x (Scaled)    | Risk 12%", 15,         0.12, False),
-        ("5. Pure BB Hybrid        | 20x (Scaled)    | Risk 16%", 20,         0.16, False),
-        ("6. Super Defensif Maker  | Min Lev (Poin #9) | Risk 8%","MIN_COIN", 0.08, True),
-        ("7. Pure BB Maker         | 5x  (Poin #7)   | Risk 8%",  5,          0.08, True),
-        ("8. Pure BB Maker         | 10x (Ref)       | Risk 8%",  10,         0.08, True),
-        ("9. Pure BB Maker         | 15x (Scaled)    | Risk 12%", 15,         0.12, True),
-        ("10. Pure BB Maker        | 20x (Scaled)    | Risk 16%", 20,         0.16, True),
+        # KELOMPOK A: MESIN #5 (Dedicated Slot 1 BB + 1 ST, Slot 3 -> +1 BB) — SCALED RISK
+        ("A1. Mesin #5 Hybrid        | 10x | BB 8%  + ST 3.0%", 10, 0.08, 0.030, False, False, False),
+        ("A2. Mesin #5 Hybrid        | 15x | BB 12% + ST 4.5%", 15, 0.12, 0.045, False, False, False),
+        ("A3. Mesin #5 Hybrid        | 20x | BB 16% + ST 6.0%", 20, 0.16, 0.060, False, False, False),
+        # KELOMPOK B: PURE 2-LAYER BB QUANT (WR >70%, Slot 2->3) — SCALED RISK
+        ("B1. Pure BB Quant Hybrid   | 10x | Risk 8%",          10, 0.08, 0.0,   True,  False, False),
+        ("B2. Pure BB Quant Hybrid   | 15x | Risk 12%",         15, 0.12, 0.0,   True,  False, False),
+        ("B3. Pure BB Quant Hybrid   | 20x | Risk 16%",         20, 0.16, 0.0,   True,  False, False),
+        # KELOMPOK C: SUPER DEFENSIF VIP (WR >70%, Slot 2->3, Hybrid) — SCALED RISK
+        ("C1. Super Def VIP Hybrid   | 10x | Risk 8%",          10, 0.08, 0.0,   True,  False, True),
+        ("C2. Super Def VIP Hybrid   | 15x | Risk 12%",         15, 0.12, 0.0,   True,  False, True),
+        ("C3. Super Def VIP Hybrid   | 20x | Risk 16%",         20, 0.16, 0.0,   True,  False, True),
+        # KELOMPOK D: SUPER DEFENSIF VIP MAKER (Referensi Poin #9) — SCALED RISK
+        ("D1. Super Def VIP Maker    | 10x | Risk 8%",          10, 0.08, 0.0,   True,  True,  True),
+        ("D2. Super Def VIP Maker    | 15x | Risk 12%",         15, 0.12, 0.0,   True,  True,  True),
+        ("D3. Super Def VIP Maker    | 20x | Risk 16%",         20, 0.16, 0.0,   True,  True,  True),
     ]
 
     lines = [
-        f"## 🎯 UJI HIGH-WR (>70%) PURE 2-LAYER BB: SCALED RISK + DD BRAKE ({DAYS} Hari | Top 7 | Slot 2→3 @ ${SLOT_3_THRESHOLD:.0f})",
+        f"## ⚖️ ADU APPLE-TO-APPLE: MESIN #5 vs WR>70% QUANT vs SUPER DEFENSIF VIP ({DAYS} Hari | Top 7 | Slot 3 @ ${SLOT_3_THRESHOLD:.0f} | Auto DD Brake ON)",
         "",
-        "| Skenario | Trd/Mgg | Slot3 | WR | PF | Max SL | Max DD | Saldo Akhir | Growth | Est. $100 |",
+        "| Skenario (Semua Pakai Auto DD Brake 15%) | Trd/Mgg | Slot3 | WR | PF | Max SL | Max DD | Saldo Akhir | Growth | Est. $100 |",
         "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
-    for label, lev, rm1, mk in tests:
-        s = run_slot3_sim(precomp, specs, start_ms, coin_pool=COINS_7, leverage=lev, risk_m1=rm1, pure_bb=True, maker_only=mk)
+    for label, lev, rm1, rm2, pbb, mk, vip in tests:
+        s = run_slot3_sim(
+            precomp, specs, start_ms, coin_pool=COINS_7,
+            risk_m2=rm2, slot3_mode="BB", leverage=lev,
+            risk_m1=rm1, pure_bb=pbb, maker_only=mk, use_vip=vip,
+        )
         lines.append(
             f"| **{label}** | {s['per_week']:.1f}x | {s['s3']} | **{s['wr']:.1f}%** | **{s['pf']:.2f}** | {s['max_sl']}x | **-{s['max_dd']:.1f}%** | **${s['final_eq']:.2f}** | **{s['growth']:+.1f}%** | {s['est_100']} |"
         )
