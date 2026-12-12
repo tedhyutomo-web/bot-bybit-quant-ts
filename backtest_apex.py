@@ -6,7 +6,7 @@ import urllib.parse
 import urllib.request
 
 # ==============================================================================
-# UJI SEIMBANG: 30m vs 1H | NO VWAP vs +VWAP | RISK 4% vs 6% vs 8%
+# UJI FINAL 24 SKENARIO: 6% vs 8% | MAKER vs TAKER | VIP vs NO-VIP | LEV 1x/5x/10x
 # ==============================================================================
 BYBIT_BASE = os.getenv("BYBIT_API_BASE", "https://api.bybit.com").rstrip("/")
 RELAY_SECRET = os.getenv("RELAY_SECRET", "").strip()
@@ -17,15 +17,17 @@ COINS = [
     "ADAUSDT", "AVAXUSDT", "LINKUSDT", "SUIUSDT", "BNBUSDT",
 ]
 
-FEE_MAKER_PCT = 0.0004   # 0.04% pulang-pergi (Limit Maker PostOnly 0.02% x 2)
+FEE_MAKER_PCT = 0.0004   # 0.04% pulang-pergi (Limit PostOnly 0.02% x 2)
+FEE_TAKER_PCT = 0.0010   # 0.10% pulang-pergi (Market Taker konservatif)
 INITIAL_CAPITAL = 14.50
-MAX_SLOTS = 2
+MIN_ORDER_USD = 5.0      # Batas minimal notional order Bybit Linear
+SLOT_3_THRESHOLD = 30.0  # Saldo >= $30.00 -> Max Slot otomatis naik dari 2 ke 3
 
 # ==============================================================================
-# FETCH DATA HISTORIS BYBIT V5 (TERMASUK VOLUME UNTUK VWAP)
+# FETCH DATA HISTORIS BYBIT V5 (1H ONLY — CEPAT ~30 DETIK)
 # ==============================================================================
 def _headers():
-    h = {"Accept": "application/json", "User-Agent": "ApexBalancedBacktest/1.0"}
+    h = {"Accept": "application/json", "User-Agent": "ApexMatrix24Backtest/1.0"}
     if RELAY_SECRET:
         h["x-relay-secret"] = RELAY_SECRET
     return h
@@ -34,7 +36,7 @@ def fetch_klines_range(symbol, interval_min, start_ms, end_ms):
     all_rows = {}
     cur_end = end_ms
     step_ms = interval_min * 60 * 1000
-    for _ in range(25):
+    for _ in range(20):
         qs = urllib.parse.urlencode({
             "category": "linear", "symbol": symbol,
             "interval": str(interval_min), "limit": 1000, "end": cur_end
@@ -53,8 +55,7 @@ def fetch_klines_range(symbol, interval_min, start_ms, end_ms):
         oldest_ts = None
         for r in raw:
             ts = int(r[0])
-            # [ts, o, h, l, c, vol]
-            all_rows[ts] = (ts, float(r[1]), float(r[2]), float(r[3]), float(r[4]), float(r[5]))
+            all_rows[ts] = (ts, float(r[1]), float(r[2]), float(r[3]), float(r[4]))
             if oldest_ts is None or ts < oldest_ts:
                 oldest_ts = ts
         if oldest_ts is None or oldest_ts <= start_ms:
@@ -71,11 +72,32 @@ def fetch_klines_range(symbol, interval_min, start_ms, end_ms):
         "h": [x[2] for x in sorted_rows],
         "l": [x[3] for x in sorted_rows],
         "c": [x[4] for x in sorted_rows],
-        "v": [x[5] for x in sorted_rows],
     }
 
+def fetch_instrument_specs():
+    specs = {}
+    url = f"{BYBIT_BASE}/v5/market/instruments-info?category=linear"
+    req = urllib.request.Request(url, headers=_headers(), method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode())
+            for item in data.get("result", {}).get("list", []):
+                sym = item.get("symbol")
+                if sym in COINS:
+                    lot = item.get("lotSizeFilter", {})
+                    lev = item.get("leverageFilter", {})
+                    specs[sym] = {
+                        "min_qty": float(lot.get("minOrderQty", 0.0) or 0.0),
+                        "min_notional": float(lot.get("minNotionalValue", MIN_ORDER_USD) or MIN_ORDER_USD),
+                        "max_lev": int(float(lev.get("maxLeverage", 25) or 25)),
+                    }
+    except Exception as e:
+        print(f"⚠️ Gagal fetch specs Bybit (pakai default): {e}")
+    return specs
+
+
 # ==============================================================================
-# INDIKATOR KUANTITATIF & DAILY ANCHORED VWAP
+# INDIKATOR KUANTITATIF
 # ==============================================================================
 def ema_series(vals, period):
     n = len(vals)
@@ -175,25 +197,8 @@ def er_series(c, period=10):
         out[i] = (direction / vol) if vol > 1e-12 else 0.0
     return out
 
-def daily_vwap_series(t, h, l, c, v):
-    n = len(c)
-    out = [None] * n
-    cum_pv, cum_v, cur_day = 0.0, 0.0, None
-    for i in range(n):
-        day = t[i] // 86_400_000
-        if day != cur_day:
-            cum_pv, cum_v, cur_day = 0.0, 0.0, day
-        tp = (h[i] + l[i] + c[i]) / 3.0
-        cum_pv += tp * v[i]
-        cum_v += v[i]
-        out[i] = (cum_pv / cum_v) if cum_v > 1e-12 else c[i]
-    return out
-
-# ==============================================================================
-# PRA-HITUNG INDIKATOR PER KOIN
-# ==============================================================================
 def precompute_coin(kl):
-    h, l, c, t, v = kl["h"], kl["l"], kl["c"], kl["t"], kl["v"]
+    h, l, c, t = kl["h"], kl["l"], kl["c"], kl["t"]
     n = len(c)
     ema200 = ema_series(c, 200)
     rsi = rsi_series(c, 14)
@@ -201,7 +206,6 @@ def precompute_coin(kl):
     adx = adx_series(h, l, c, 14)
     chop = chop_series(h, l, c, 14)
     er = er_series(c, 10)
-    vwap = daily_vwap_series(t, h, l, c, v)
 
     mid_bb, std_bb, quant = [None] * n, [None] * n, [0.0] * n
     for i in range(19, n):
@@ -213,20 +217,20 @@ def precompute_coin(kl):
 
     return {
         "kl": kl, "t_idx": {ts: idx for idx, ts in enumerate(t)},
-        "ema200": ema200, "rsi": rsi, "atr": atr, "vwap": vwap,
+        "ema200": ema200, "rsi": rsi, "atr": atr,
         "mid": mid_bb, "std": std_bb, "quant": quant,
     }
 
 # ==============================================================================
-# SIMULATOR KRONOLOGIS (MAX SLOT 2 | MODAL $14.50 | VIP + QUANT)
+# SIMULATOR KRONOLOGIS: SLOT DINAMIS (2->3) + COMPOUNDING + LEVERAGE CAP
 # ==============================================================================
-def run_simulation(precomp, start_ms, tf_min, risk_pct, use_vwap=False):
+def run_simulation(precomp, specs, start_ms, risk_pct, fee_pct, use_vip, lev_mode):
     all_ts = sorted({ts for pc in precomp.values() for ts in pc["kl"]["t"] if ts >= start_ms})
     btc_pc = precomp.get("BTCUSDT")
-    btc_4h_bars = 8 if tf_min == 30 else 4  # 4 jam konsisten di 30m & 1H
 
     eq, peak, max_dd = INITIAL_CAPITAL, INITIAL_CAPITAL, 0.0
     max_sl, cur_sl = 0, 0
+    max_slots_used = 2
     open_pos, coin_stats, trades_log = {}, {}, []
 
     def is_vip(sym):
@@ -253,6 +257,7 @@ def run_simulation(precomp, start_ms, tf_min, risk_pct, use_vwap=False):
             is_long = pos["d"] == "LONG"
             up3, lo3 = mid + 3.0 * std, mid - 3.0 * std
 
+            # Cek Layer 2 (BB 3.0) jika belum terisi
             if pos["layers"] == 1:
                 if is_long and l <= lo3 and lo3 > pos["sl"]:
                     pos["avg"] = (pos["e1"] + lo3) / 2.0
@@ -267,11 +272,18 @@ def run_simulation(precomp, start_ms, tf_min, risk_pct, use_vwap=False):
             if hit_sl or hit_tp:
                 exit_px = pos["sl"] if hit_sl else mid
                 size_mult = 0.5 if pos["layers"] == 1 else 1.0
-                raw_r = (((exit_px - pos["avg"]) / pos["risk"]) if is_long else ((pos["avg"] - exit_px) / pos["risk"])) * size_mult
-                fee_r = ((FEE_MAKER_PCT * pos["avg"]) / pos["risk"]) * size_mult
-                net_r = raw_r - fee_r
+                active_notional = pos["notional"] * size_mult
 
-                pnl_usd = pos["risk_usd"] * net_r
+                pnl_pct = ((exit_px - pos["avg"]) / pos["avg"]) if is_long else ((pos["avg"] - exit_px) / pos["avg"])
+                gross_usd = active_notional * pnl_pct
+                fee_usd = active_notional * fee_pct
+                pnl_usd = gross_usd - fee_usd
+
+                # Batasi kerugian maksimal sebesar isolated margin yang dipakai
+                used_margin = active_notional / float(pos["leverage"])
+                if pnl_usd < -used_margin:
+                    pnl_usd = -used_margin
+
                 eq = max(0.01, eq + pnl_usd)
                 if eq > peak:
                     peak = eq
@@ -279,7 +291,7 @@ def run_simulation(precomp, start_ms, tf_min, risk_pct, use_vwap=False):
                 if dd > max_dd:
                     max_dd = dd
 
-                status = "TP" if net_r > 0 else "SL"
+                status = "TP" if pnl_usd > 0 else "SL"
                 if status == "SL":
                     cur_sl += 1
                     if cur_sl > max_sl:
@@ -292,19 +304,23 @@ def run_simulation(precomp, start_ms, tf_min, risk_pct, use_vwap=False):
                 if status == "TP": cs["wins"] += 1
                 else: cs["losses"] += 1
 
-                hold_h = (ts - pos["t_in"]) / 3_600_000.0
-                trades_log.append({"status": status, "pnl_usd": pnl_usd, "hold_h": hold_h})
+                trades_log.append({"status": status, "pnl_usd": pnl_usd})
                 del open_pos[sym]
 
-        # 2. SCAN SINYAL BARU JIKA SLOT TERSEDIA
-        if len(open_pos) >= MAX_SLOTS:
+        # 2. HITUNG SLOT DINAMIS BERDASARKAN SALDO SAAT INI
+        cur_max_slots = 3 if eq >= SLOT_3_THRESHOLD else 2
+        if cur_max_slots > max_slots_used:
+            max_slots_used = cur_max_slots
+
+        if len(open_pos) >= cur_max_slots:
             continue
 
+        # Rem Crash/Pump BTC 4 Jam (>= 2.5%)
         btc_crash, btc_pump = False, False
         if btc_pc:
             bi = btc_pc["t_idx"].get(ts)
-            if bi is not None and bi >= btc_4h_bars:
-                chg = (btc_pc["kl"]["c"][bi] - btc_pc["kl"]["c"][bi - btc_4h_bars]) / btc_pc["kl"]["c"][bi - btc_4h_bars]
+            if bi is not None and bi >= 4:
+                chg = (btc_pc["kl"]["c"][bi] - btc_pc["kl"]["c"][bi - 4]) / btc_pc["kl"]["c"][bi - 4]
                 btc_crash, btc_pump = (chg <= -0.025), (chg >= 0.025)
 
         candidates = []
@@ -314,42 +330,68 @@ def run_simulation(precomp, start_ms, tf_min, risk_pct, use_vwap=False):
             i = pc["t_idx"].get(ts)
             if i is None or i < 205:
                 continue
-            ema200, atr, mid, std, vwap = pc["ema200"][i], pc["atr"][i], pc["mid"][i], pc["std"][i], pc["vwap"][i]
-            if any(x is None for x in (ema200, atr, mid, std, vwap)):
+            ema200, atr, mid, std = pc["ema200"][i], pc["atr"][i], pc["mid"][i], pc["std"][i]
+            if any(x is None for x in (ema200, atr, mid, std)):
                 continue
 
             c_px = pc["kl"]["c"][i]
             rsi_v = pc["rsi"][i]
             up2, lo2 = mid + 2.0 * std, mid - 2.0 * std
 
-            vwap_ok_long = (c_px < vwap) if use_vwap else True
-            vwap_ok_short = (c_px > vwap) if use_vwap else True
-
             d = None
-            if (not btc_crash) and c_px > ema200 and c_px < lo2 and rsi_v < 32.0 and vwap_ok_long:
+            if (not btc_crash) and c_px > ema200 and c_px < lo2 and rsi_v < 32.0:
                 d = "LONG"
-            elif (not btc_pump) and c_px < ema200 and c_px > up2 and rsi_v > 68.0 and vwap_ok_short:
+            elif (not btc_pump) and c_px < ema200 and c_px > up2 and rsi_v > 68.0:
                 d = "SHORT"
 
+            if d:
             if d:
                 sl_dist = max(atr * 3.0, c_px * 0.015)
                 candidates.append({
                     "sym": sym, "d": d, "entry": c_px,
-                    "sl": (c_px - sl_dist) if d == "LONG" else (c_px + sl_dist),
-                    "risk": sl_dist, "quant": pc["quant"][i], "vip": is_vip(sym),
+                    "sl_dist": sl_dist,
+                    "quant": pc["quant"][i], "vip": is_vip(sym),
                 })
 
         if not candidates:
             continue
 
-        candidates.sort(key=lambda x: (0 if x["vip"] else 1, -x["quant"]))
+        if use_vip:
+            candidates.sort(key=lambda x: (0 if x["vip"] else 1, -x["quant"]))
+        else:
+            candidates.sort(key=lambda x: -x["quant"])
+
         for cand in candidates:
-            if len(open_pos) >= MAX_SLOTS:
+            if len(open_pos) >= cur_max_slots:
                 break
+
+            sp = specs.get(cand["sym"], {"min_qty": 0.0, "min_notional": MIN_ORDER_USD, "max_lev": 25})
+            margin_per_slot = (eq / float(cur_max_slots)) * 0.95
+            coin_min_notional = max(sp["min_notional"], sp["min_qty"] * cand["entry"])
+
+            # Tentukan leverage efektif per koin
+            if lev_mode == "MIN_COIN":
+                eff_lev = max(1, math.ceil(coin_min_notional / max(margin_per_slot, 0.01)))
+                if eff_lev > sp["max_lev"]:
+                    continue
+            else:
+                eff_lev = min(int(lev_mode), sp["max_lev"])
+
+            max_notional = margin_per_slot * float(eff_lev)
+            if max_notional < coin_min_notional:
+                continue  # Modal slot x leverage tidak cukup untuk min order koin ini
+
+            # Cek batas likuidasi isolated (85% dari jarak 1/eff_lev)
+            liq_dist = cand["entry"] * (0.85 / float(eff_lev))
+            eff_sl_dist = min(cand["sl_dist"], liq_dist)
+            sl_px = (cand["entry"] - eff_sl_dist) if cand["d"] == "LONG" else (cand["entry"] + eff_sl_dist)
+
+            target_notional = (eq * risk_pct) / max(eff_sl_dist / cand["entry"], 0.005)
+            notional = max(coin_min_notional, min(target_notional, max_notional))
+
             open_pos[cand["sym"]] = {
                 "d": cand["d"], "e1": cand["entry"], "avg": cand["entry"],
-                "sl": cand["sl"], "risk": cand["risk"], "layers": 1,
-                "risk_usd": eq * risk_pct, "t_in": ts,
+                "sl": sl_px, "layers": 1, "notional": notional, "leverage": eff_lev,
             }
 
     tp = sum(1 for x in trades_log if x["status"] == "TP")
@@ -360,7 +402,6 @@ def run_simulation(precomp, start_ms, tf_min, risk_pct, use_vwap=False):
     gl = abs(sum(x["pnl_usd"] for x in trades_log if x["pnl_usd"] < 0))
     pf = (gw / gl) if gl > 0 else 0.0
     per_week = tot / max(1.0, DAYS / 7.0)
-    avg_hold = (sum(x["hold_h"] for x in trades_log) / tot) if tot > 0 else 0.0
     growth = (eq - INITIAL_CAPITAL) / INITIAL_CAPITAL * 100.0
 
     est_100 = "N/A"
@@ -370,45 +411,40 @@ def run_simulation(precomp, start_ms, tf_min, risk_pct, use_vwap=False):
             est_100 = f"{math.log(100.0 / INITIAL_CAPITAL) / math.log(1.0 + cagr) * 12:.1f} bln"
 
     return {
-        "per_week": per_week, "avg_hold": avg_hold, "wr": wr, "pf": pf,
-        "max_sl": max_sl, "max_dd": max_dd, "final_eq": eq, "growth": growth, "est_100": est_100,
+        "per_week": per_week, "wr": wr, "pf": pf, "max_sl": max_sl,
+        "max_dd": max_dd, "final_eq": eq, "growth": growth,
+        "est_100": est_100, "slots_max": max_slots_used,
     }
 
 def main():
     end_ms = int(time.time() * 1000)
     start_ms = end_ms - DAYS * 24 * 3_600_000
-    print(f"⚖️ UJI SEIMBANG 30m vs 1H ({DAYS} Hari | Max Slot {MAX_SLOTS} | Modal ${INITIAL_CAPITAL:.2f} | Maker 0.04%)...")
+    print(f"🚀 UJI 24 SKENARIO FINAL ({DAYS} Hari | Modal ${INITIAL_CAPITAL:.2f} | Slot Dinamis 2->3 @ ${SLOT_3_THRESHOLD:.0f})...")
 
-    pc_30m, pc_1h = {}, {}
+    specs = fetch_instrument_specs()
+    precomp = {}
     for sym in COINS:
-        print(f"  ⬇️ Mengambil data {sym} (30m & 1H)...")
-        k30 = fetch_klines_range(sym, 30, start_ms - 220 * 1_800_000, end_ms)
+        print(f"  ⬇️ Mengambil data {sym} (1H)...")
         k1h = fetch_klines_range(sym, 60, start_ms - 220 * 3_600_000, end_ms)
-        if k30: pc_30m[sym] = precompute_coin(k30)
-        if k1h: pc_1h[sym] = precompute_coin(k1h)
+        if k1h:
+            precomp[sym] = precompute_coin(k1h)
 
-    tests = [
-        ("1. 30m | No VWAP | Risk 4%", pc_30m, 30, 0.04, False),
-        ("2. 30m | + VWAP  | Risk 4%", pc_30m, 30, 0.04, True),
-        ("3. 1H  | No VWAP | Risk 4%", pc_1h,  60, 0.04, False),
-        ("4. 1H  | + VWAP  | Risk 4%", pc_1h,  60, 0.04, True),
-        ("5. 30m | No VWAP | Risk 6%", pc_30m, 30, 0.06, False),
-        ("6. 30m | No VWAP | Risk 8%", pc_30m, 30, 0.08, False),
-        ("7. 1H  | No VWAP | Risk 6%", pc_1h,  60, 0.06, False),
-        ("8. 1H  | No VWAP | Risk 8%", pc_1h,  60, 0.08, False),
-    ]
+    lines = [f"## 🚀 UJI 24 SKENARIO FINAL ({DAYS} Hari | Modal ${INITIAL_CAPITAL:.2f} | Slot 2→3 @ ${SLOT_3_THRESHOLD:.0f})"]
 
-    lines = [
-        f"## ⚖️ UJI SEIMBANG 30m vs 1H ({DAYS} Hari | Max Slot {MAX_SLOTS} | Modal ${INITIAL_CAPITAL:.2f} | Maker)",
-        "",
-        "| Skenario | Trade/Mgg | Avg Hold | WR | PF | Max SL | Max DD | Saldo Akhir | Growth | Est. $100 |",
-        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
-    ]
-    for label, pc_map, tf, r_pct, use_v in tests:
-        s = run_simulation(pc_map, start_ms, tf, r_pct, use_vwap=use_v)
-        lines.append(
-            f"| **{label}** | {s['per_week']:.1f}x | {s['avg_hold']:.1f}j | **{s['wr']:.1f}%** | **{s['pf']:.2f}** | {s['max_sl']}x | **-{s['max_dd']:.1f}%** | **${s['final_eq']:.2f}** | **{s['growth']:+.1f}%** | {s['est_100']} |"
-        )
+    for lev_mode, lev_label in [("MIN_COIN", "Min Leverage per Koin (Auto 1x–Nx)"), (5, "5x (Rata 5x)"), (10, "10x (Rata 10x)")]:
+        lines.extend([
+            "",
+            f"### ⚙️ Leverage: {lev_label}",
+            "| Risk | Fee | Kasta | Trd/Mgg | WR | PF | Max SL | Max DD | Slot | Saldo Akhir | Growth | Est. $100 |",
+            "| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+        ])
+        for risk_pct in (0.06, 0.08):
+            for fee_name, fee_val in (("Maker", FEE_MAKER_PCT), ("Taker", FEE_TAKER_PCT)):
+                for vip_name, use_vip in (("VIP", True), ("Quant", False)):
+                    s = run_simulation(precomp, specs, start_ms, risk_pct, fee_val, use_vip, lev_mode)
+                    lines.append(
+                        f"| **{int(risk_pct*100)}%** | {fee_name} | {vip_name} | {s['per_week']:.1f}x | **{s['wr']:.1f}%** | **{s['pf']:.2f}** | {s['max_sl']}x | **-{s['max_dd']:.1f}%** | {s['slots_max']} | **${s['final_eq']:.2f}** | **{s['growth']:+.1f}%** | {s['est_100']} |"
+                    )
 
     report = "\n".join(lines)
     print("\n" + report)
