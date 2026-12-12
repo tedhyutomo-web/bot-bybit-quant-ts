@@ -224,7 +224,7 @@ def precompute_coin(kl):
 # ==============================================================================
 # SIMULATOR KRONOLOGIS: SLOT DINAMIS (2->3) + COMPOUNDING + LEVERAGE CAP
 # ==============================================================================
-def run_simulation(precomp, specs, start_ms, risk_pct, fee_pct, use_vip, lev_mode):
+def run_simulation(precomp, specs, start_ms, risk_pct, exec_mode, use_vip, lev_mode):
     all_ts = sorted({ts for pc in precomp.values() for ts in pc["kl"]["t"] if ts >= start_ms})
     btc_pc = precomp.get("BTCUSDT")
 
@@ -276,7 +276,20 @@ def run_simulation(precomp, specs, start_ms, risk_pct, fee_pct, use_vip, lev_mod
 
                 pnl_pct = ((exit_px - pos["avg"]) / pos["avg"]) if is_long else ((pos["avg"] - exit_px) / pos["avg"])
                 gross_usd = active_notional * pnl_pct
-                fee_usd = active_notional * fee_pct
+
+                # Hitung fee riil (Maker 0.02% | Taker 0.055%) sesuai mode eksekusi
+                if exec_mode == "FULL_MAKER":
+                    eff_fee = 0.0004
+                elif exec_mode == "FULL_TAKER":
+                    eff_fee = 0.0011
+                elif exec_mode == "HYBRID_MAKER_L1":
+                    eff_fee = 0.0002 + (0.00055 if hit_sl else 0.0002)
+                else:  # HYBRID_TAKER_L1 (L1 Taker, L2 Maker, TP Maker, SL Taker)
+                    entry_fee = 0.00055 if pos["layers"] == 1 else 0.000375
+                    exit_fee = 0.00055 if hit_sl else 0.0002
+                    eff_fee = entry_fee + exit_fee
+
+                fee_usd = active_notional * eff_fee
                 pnl_usd = gross_usd - fee_usd
 
                 # Batasi kerugian maksimal sebesar isolated margin yang dipakai
@@ -345,6 +358,15 @@ def run_simulation(precomp, specs, start_ms, risk_pct, fee_pct, use_vip, lev_mod
                 d = "SHORT"
 
             if d:
+                # Simulasi Limit Maker L1 Miss: harus tersentuh (retrace 0.05%) di candle berikutnya
+                if exec_mode == "HYBRID_MAKER_L1":
+                    if i + 1 >= len(pc["kl"]["c"]):
+                        continue
+                    next_l, next_h = pc["kl"]["l"][i + 1], pc["kl"]["h"][i + 1]
+                    filled = (next_l <= c_px * 0.9995) if d == "LONG" else (next_h >= c_px * 1.0005)
+                    if not filled:
+                        continue  # Order Limit Maker L1 tidak tersentuh (missed)
+
                 sl_dist = max(atr * 3.0, c_px * 0.015)
                 candidates.append({
                     "sym": sym, "d": d, "entry": c_px,
@@ -428,22 +450,23 @@ def main():
         if k1h:
             precomp[sym] = precompute_coin(k1h)
 
-    lines = [f"## 🚀 UJI 24 SKENARIO FINAL ({DAYS} Hari | Modal ${INITIAL_CAPITAL:.2f} | Slot 2→3 @ ${SLOT_3_THRESHOLD:.0f})"]
-
-    for lev_mode, lev_label in [("MIN_COIN", "Min Leverage per Koin (Auto 1x–Nx)"), (5, "5x (Rata 5x)"), (10, "10x (Rata 10x)")]:
-        lines.extend([
-            "",
-            f"### ⚙️ Leverage: {lev_label}",
-            "| Risk | Fee | Kasta | Trd/Mgg | WR | PF | Max SL | Max DD | Slot | Saldo Akhir | Growth | Est. $100 |",
-            "| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
-        ])
-        for risk_pct in (0.06, 0.08):
-            for fee_name, fee_val in (("Maker", FEE_MAKER_PCT), ("Taker", FEE_TAKER_PCT)):
-                for vip_name, use_vip in (("VIP", True), ("Quant", False)):
-                    s = run_simulation(precomp, specs, start_ms, risk_pct, fee_val, use_vip, lev_mode)
-                    lines.append(
-                        f"| **{int(risk_pct*100)}%** | {fee_name} | {vip_name} | {s['per_week']:.1f}x | **{s['wr']:.1f}%** | **{s['pf']:.2f}** | {s['max_sl']}x | **-{s['max_dd']:.1f}%** | {s['slots_max']} | **${s['final_eq']:.2f}** | **{s['growth']:+.1f}%** | {s['est_100']} |"
-                    )
+    lines = [
+        f"## 🎯 SIMULASI EKSEKUSI RIIL: MAKER vs HYBRID vs TAKER ({DAYS} Hari | 10x | Risk 8% | Full Quant)",
+        "",
+        "| Mode Eksekusi | Trd/Mgg | WR | PF | Max SL | Max DD | Saldo Akhir | Growth | Est. $100 |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+    ]
+    exec_modes = [
+        ("1. Ideal Full Maker (0.04% — Teoritis)",                "FULL_MAKER"),
+        ("2. Hybrid Maker L1 (Rawan Miss 0.05% + SL Taker)",      "HYBRID_MAKER_L1"),
+        ("3. Hybrid Anti-Miss (L1 Taker + L2/TP Maker + SL Taker)", "HYBRID_TAKER_L1"),
+        ("4. Full Taker (0.11% — Worst Case)",                    "FULL_TAKER"),
+    ]
+    for label, emode in exec_modes:
+        s = run_simulation(precomp, specs, start_ms, 0.08, emode, False, 10)
+        lines.append(
+            f"| **{label}** | {s['per_week']:.1f}x | **{s['wr']:.1f}%** | **{s['pf']:.2f}** | {s['max_sl']}x | **-{s['max_dd']:.1f}%** | **${s['final_eq']:.2f}** | **{s['growth']:+.1f}%** | {s['est_100']} |"
+        )
 
     report = "\n".join(lines)
     print("\n" + report)
