@@ -238,7 +238,7 @@ def precompute_coin(k1h, k4h):
 # ==============================================================================
 # SIMULATOR POIN #3 + SLOT 3 DINAMIS @ $30 (BB vs ST-1H)
 # ==============================================================================
-def run_slot3_sim(precomp, specs, start_ms, coin_pool, risk_m2=0.030, slot3_mode="BB", leverage=10):
+def run_slot3_sim(precomp, specs, start_ms, coin_pool, risk_m2=0.030, slot3_mode="BB", leverage=10, risk_m1=0.08, pure_bb=False, maker_only=False):
     """
     slot3_mode:
       - "NONE" : Fixed 2 Slot (1 BB + 1 ST)
@@ -256,9 +256,13 @@ def run_slot3_sim(precomp, specs, start_ms, coin_pool, risk_m2=0.030, slot3_mode
 
     def _size_order(sym, entry_px, sl_dist, risk_pct, dd_mult, total_slots):
         sp = specs.get(sym, {"min_qty": 0.0, "min_notional": MIN_ORDER_USD, "max_lev": 25})
-        eff_lev = min(leverage, sp["max_lev"])
         margin_per_slot = (eq / float(total_slots)) * 0.95
         coin_min_notional = max(sp["min_notional"], sp["min_qty"] * entry_px)
+        if leverage == "MIN_COIN":
+            req_lev = math.ceil(coin_min_notional / max(margin_per_slot, 0.01))
+            eff_lev = max(1, min(req_lev, sp["max_lev"]))
+        else:
+            eff_lev = min(int(leverage), sp["max_lev"])
         max_notional = margin_per_slot * float(eff_lev)
         if max_notional < coin_min_notional:
             return None
@@ -307,8 +311,11 @@ def run_slot3_sim(precomp, specs, start_ms, coin_pool, risk_m2=0.030, slot3_mode
                 size_mult = 0.5 if pos["layers"] == 1 else 1.0
                 active_notional = pos["notional"] * size_mult
                 pnl_pct = ((exit_px - pos["avg"]) / pos["avg"]) if is_long else ((pos["avg"] - exit_px) / pos["avg"])
-                entry_fee = 0.00055 if pos["layers"] == 1 else 0.000375
-                exit_fee = 0.00055 if hit_sl else 0.0002
+                if maker_only:
+                    entry_fee, exit_fee = 0.0002, 0.0002
+                else:
+                    entry_fee = 0.00055 if pos["layers"] == 1 else 0.000375
+                    exit_fee = 0.00055 if hit_sl else 0.0002
                 pnl_usd = active_notional * (pnl_pct - entry_fee - exit_fee)
                 used_margin = active_notional / float(pos["lev"])
                 _record_close("M1", sym, max(-used_margin, pnl_usd))
@@ -333,8 +340,12 @@ def run_slot3_sim(precomp, specs, start_ms, coin_pool, risk_m2=0.030, slot3_mode
                 del open_m2[sym]
 
         # 3. HITUNG SLOT DINAMIS & AUTO DD BRAKE (>= 15% -> HALF SIZE)
-        cur_m1_max = 2 if (slot3_mode == "BB" and eq >= SLOT_3_THRESHOLD) else 1
-        cur_m2_max = 2 if (slot3_mode == "ST" and eq >= SLOT_3_THRESHOLD) else 1
+        if pure_bb:
+            cur_m1_max = 3 if eq >= SLOT_3_THRESHOLD else 2
+            cur_m2_max = 0
+        else:
+            cur_m1_max = 2 if (slot3_mode == "BB" and eq >= SLOT_3_THRESHOLD) else 1
+            cur_m2_max = 2 if (slot3_mode == "ST" and eq >= SLOT_3_THRESHOLD) else 1
         cur_total_slots = cur_m1_max + cur_m2_max
         if cur_total_slots == 3:
             slot3_triggered = True
@@ -370,7 +381,7 @@ def run_slot3_sim(precomp, specs, start_ms, coin_pool, risk_m2=0.030, slot3_mode
             cands_m1.sort(key=lambda x: -x[4])
             for sym, d, c_px, sl_dist, _ in cands_m1:
                 if len(open_m1) >= cur_m1_max: break
-                sized = _size_order(sym, c_px, sl_dist, 0.08, dd_mult, cur_total_slots)
+                sized = _size_order(sym, c_px, sl_dist, risk_m1, dd_mult, cur_total_slots)
                 if not sized: continue
                 lev, eff_sl, notional = sized
                 sl_px = (c_px - eff_sl) if d == "LONG" else (c_px + eff_sl)
@@ -444,21 +455,28 @@ def main():
             precomp[sym] = precompute_coin(k1, k4)
 
     tests = [
-        ("1. Leverage 10x (Baseline | Liq Cap 8.50%)", 10),
-        ("2. Leverage 15x (Liq Cap 5.67%)",            15),
-        ("3. Leverage 20x (Liq Cap 4.25%)",            20),
+        ("1. Super Defensif Hybrid | Min Lev (1x-Nx) | Risk 8%",  "MIN_COIN", 0.08, False),
+        ("2. Pure BB Hybrid        | 5x  (Poin #7)   | Risk 8%",  5,          0.08, False),
+        ("3. Pure BB Hybrid        | 10x (Poin #6)   | Risk 8%",  10,         0.08, False),
+        ("4. Pure BB Hybrid        | 15x (Scaled)    | Risk 12%", 15,         0.12, False),
+        ("5. Pure BB Hybrid        | 20x (Scaled)    | Risk 16%", 20,         0.16, False),
+        ("6. Super Defensif Maker  | Min Lev (Poin #9) | Risk 8%","MIN_COIN", 0.08, True),
+        ("7. Pure BB Maker         | 5x  (Poin #7)   | Risk 8%",  5,          0.08, True),
+        ("8. Pure BB Maker         | 10x (Ref)       | Risk 8%",  10,         0.08, True),
+        ("9. Pure BB Maker         | 15x (Scaled)    | Risk 12%", 15,         0.12, True),
+        ("10. Pure BB Maker        | 20x (Scaled)    | Risk 16%", 20,         0.16, True),
     ]
 
     lines = [
-        f"## ⚙️ UJI LEVERAGE 10x vs 15x vs 20x — MESIN #5 ({DAYS} Hari | Top 7 Koin | BB 8% + ST 3% | Slot 3 @ ${SLOT_3_THRESHOLD:.0f})",
+        f"## 🎯 UJI HIGH-WR (>70%) PURE 2-LAYER BB: SCALED RISK + DD BRAKE ({DAYS} Hari | Top 7 | Slot 2→3 @ ${SLOT_3_THRESHOLD:.0f})",
         "",
-        "| Skenario Leverage | Trd/Mgg (M1/M2) | Slot3 | WR | PF | Max SL | Max DD | Saldo Akhir | Growth | Est. $100 |",
+        "| Skenario | Trd/Mgg | Slot3 | WR | PF | Max SL | Max DD | Saldo Akhir | Growth | Est. $100 |",
         "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
-    for label, lev in tests:
-        s = run_slot3_sim(precomp, specs, start_ms, coin_pool=COINS_7, risk_m2=0.030, slot3_mode="BB", leverage=lev)
+    for label, lev, rm1, mk in tests:
+        s = run_slot3_sim(precomp, specs, start_ms, coin_pool=COINS_7, leverage=lev, risk_m1=rm1, pure_bb=True, maker_only=mk)
         lines.append(
-            f"| **{label}** | {s['per_week']:.1f}x ({s['m1']}/{s['m2']}) | {s['s3']} | **{s['wr']:.1f}%** | **{s['pf']:.2f}** | {s['max_sl']}x | **-{s['max_dd']:.1f}%** | **${s['final_eq']:.2f}** | **{s['growth']:+.1f}%** | {s['est_100']} |"
+            f"| **{label}** | {s['per_week']:.1f}x | {s['s3']} | **{s['wr']:.1f}%** | **{s['pf']:.2f}** | {s['max_sl']}x | **-{s['max_dd']:.1f}%** | **${s['final_eq']:.2f}** | **{s['growth']:+.1f}%** | {s['est_100']} |"
         )
 
     report = "\n".join(lines)
