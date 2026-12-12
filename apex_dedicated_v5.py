@@ -301,6 +301,12 @@ def get_positions_and_orders():
 def get_perf_and_dd_brake(equity):
     r = bybit_signed_req("GET", "/v5/position/closed-pnl", {"category": "linear", "limit": 50})
     lst = r["result"].get("list", []) if r["ok"] else []
+    rh = bybit_signed_req("GET", "/v5/order/history", {"category": "linear", "orderStatus": "Filled", "limit": 50})
+    eng_entries = [
+        {"sym": o.get("symbol", ""), "ts": int(o.get("createdTime") or 0), "eng": str(o.get("orderLinkId") or "").split("_")[0]}
+        for o in (rh["result"].get("list", []) if rh["ok"] else [])
+        if str(o.get("orderLinkId") or "").startswith(("M1_", "M2_"))
+    ]
 
     # Rekonstruksi puncak saldo historis (peak equity) secara stateless untuk Auto DD Brake 15%
     peak = max(PEAK_EQUITY_FLOOR, equity)
@@ -320,6 +326,7 @@ def get_perf_and_dd_brake(equity):
             "timestampMs": ts, "symbol": sym,
             "side": "LONG" if it.get("side") == "Sell" else "SHORT",
             "status": "TP" if pnl > 0 else "SL",
+            "engine": next((e["eng"] for e in eng_entries if e["sym"] == sym and e["ts"] <= ts), "-"),
             "entryPrice": float(it.get("avgEntryPrice") or 0),
             "exitPrice": float(it.get("avgExitPrice") or 0),
             "qty": float(it.get("closedSize") or it.get("qty") or 0),
@@ -364,12 +371,19 @@ def place_m1_tp_postonly(sym, pos_dir, qty_str, mid_px, ticker, inst):
     px_str = round_step(mid_px, tick)
     if not LIVE_EXECUTION:
         return f"🧪 [DRY-RUN M1 TP] {side} {sym} @ {px_str} (Qty:{qty_str} PostOnly)"
-    r = bybit_signed_req("POST", "/v5/order/create", {
+    payload = {
         "category": "linear", "symbol": sym, "side": side, "orderType": "Limit",
         "qty": qty_str, "price": px_str, "timeInForce": "PostOnly", "reduceOnly": True,
         "orderLinkId": f"M1_TP_{int(time.time()*1000)}",
-    })
-    return f"🎯 [M1 TP POSTONLY] {sym} @ {px_str} Qty:{qty_str}" if r["ok"] else f"⚠️ [GAGAL M1 TP] {sym}: {r['retMsg']}"
+    }
+    r = bybit_signed_req("POST", "/v5/order/create", payload)
+    if r["ok"]:
+        return f"🎯 [M1 TP POSTONLY] {sym} @ {px_str} Qty:{qty_str}"
+    # Auto-retry 1x dengan GTC jika PostOnly tertolak pergerakan cepat
+    payload["timeInForce"] = "GTC"
+    payload["orderLinkId"] = f"M1_TPG_{int(time.time()*1000)}"
+    r2 = bybit_signed_req("POST", "/v5/order/create", payload)
+    return f"🎯 [M1 TP GTC] {sym} @ {px_str} Qty:{qty_str}" if r2["ok"] else f"⚠️ [GAGAL M1 TP] {sym}: {r2['retMsg']}"
 
 def manage_active_positions(positions, orders, market_data, tickers, instruments):
     logs, has_action = [], False
@@ -390,6 +404,7 @@ def manage_active_positions(positions, orders, market_data, tickers, instruments
         md = market_data.get(sym)
         inst = instruments.get(sym)
         if not md or not inst:
+            logs.append(f"📌 [EXTERNAL] {sym} {d} | Qty:{pos['size']} | PnL:${pos['unrealisedPnl']:+.2f} (Di luar Top 7, tidak disentuh V5)")
             continue
         qty_str = round_step(pos["size"], inst["qtyStep"])
         pnl_pct = ((pos["markPrice"] - pos["avgPrice"]) / pos["avgPrice"] * 100.0) if d == "LONG" else ((pos["avgPrice"] - pos["markPrice"]) / pos["avgPrice"] * 100.0)
@@ -430,9 +445,9 @@ def setup_margin_and_lev(sym, lev):
         "category": "linear", "symbol": sym, "buyLeverage": str(lev), "sellLeverage": str(lev)
     })
 
-def calc_sizing(sym, entry_px, sl_dist, risk_pct, dd_mult, equity, total_slots, inst):
+def calc_sizing(sym, entry_px, sl_dist, risk_pct, dd_mult, equity, available, total_slots, inst):
     eff_lev = min(LEVERAGE, inst["maxLev"])
-    margin_per_slot = (equity / float(total_slots)) * 0.95
+    margin_per_slot = min((equity / float(total_slots)) * 0.95, available * 0.90)
     coin_min_notional = max(inst["minNotional"], inst["minQty"] * entry_px)
     max_notional = margin_per_slot * float(eff_lev)
     if max_notional < coin_min_notional:
@@ -443,9 +458,9 @@ def calc_sizing(sym, entry_px, sl_dist, risk_pct, dd_mult, equity, total_slots, 
     notional = max(coin_min_notional, min(target_notional, max_notional))
     return eff_lev, eff_sl_dist, notional, coin_min_notional
 
-def execute_m1_entry(cand, equity, total_slots, dd_mult, inst, ticker):
+def execute_m1_entry(cand, equity, available, total_slots, dd_mult, inst, ticker):
     sym, d, px = cand["sym"], cand["d"], ticker["last"]
-    sized = calc_sizing(sym, px, cand["sl_dist"], RISK_M1_BB, dd_mult, equity, total_slots, inst)
+    sized = calc_sizing(sym, px, cand["sl_dist"], RISK_M1_BB, dd_mult, equity, available, total_slots, inst)
     if not sized:
         return False, f"⏭️ [SKIP M1] {sym} margin slot tidak cukup untuk min order"
     lev, eff_sl, full_notional, min_notional = sized
@@ -473,6 +488,7 @@ def execute_m1_entry(cand, equity, total_slots, dd_mult, inst, ticker):
     })
     if not r1["ok"]:
         return False, f"⚠️ [GAGAL M1 L1] {sym}: {r1['retMsg']}"
+    time.sleep(0.5)
 
     extra_notes = []
     # Pasang Layer 2 (Limit PostOnly di BB 3.0) jika nominal cukup & masih di sisi aman SL
@@ -490,9 +506,9 @@ def execute_m1_entry(cand, equity, total_slots, dd_mult, inst, ticker):
     place_m1_tp_postonly(sym, d, q1_str, cand["mid"], ticker, inst)
     return True, f"🚀 [LIVE M1] {d} {sym} L1 Market Qty:{q1_str} ({lev}x) | SL:{sl_str} | TP:{tp_str} | {' '.join(extra_notes)}"
 
-def execute_m2_entry(cand, equity, total_slots, dd_mult, inst, ticker):
+def execute_m2_entry(cand, equity, available, total_slots, dd_mult, inst, ticker):
     sym, d, px = cand["sym"], cand["d"], ticker["last"]
-    sized = calc_sizing(sym, px, cand["sl_dist"], RISK_M2_ST, dd_mult, equity, total_slots, inst)
+    sized = calc_sizing(sym, px, cand["sl_dist"], RISK_M2_ST, dd_mult, equity, available, total_slots, inst)
     if not sized:
         return False, f"⏭️ [SKIP M2] {sym} margin slot tidak cukup untuk min order"
     lev, eff_sl, notional, _ = sized
@@ -527,7 +543,7 @@ def main():
     positions, orders = get_positions_and_orders()
 
     # 1. Tarik Data BTC (Rem Crash/Pump 4 Jam >= 2.5%) & Top 7 Koin (1H & 4H Closed Candle)
-    btc_1h = fetch_klines("BTCUSDT", 60, 20)
+    btc_1h = fetch_klines("BTCUSDT", 60, 250)
     btc_crash, btc_pump, btc_chg = False, False, 0.0
     if btc_1h and len(btc_1h["c"]) >= 7:
         bc = btc_1h["c"][:-1]
@@ -609,16 +625,18 @@ def main():
             })
 
     # 5. Eksekusi Sesuai Prioritas Full Quant & Jatah Slot Masing-Masing Mesin
+    free_avail = wallet["available"]
     cands_m1.sort(key=lambda x: -x["quant"])
     for c in cands_m1:
         if m1_open >= m1_max:
             break
-        ok, msg = execute_m1_entry(c, eq, total_slots, perf["dd_mult"], instruments[c["sym"]], tickers[c["sym"]])
+        ok, msg = execute_m1_entry(c, eq, free_avail, total_slots, perf["dd_mult"], instruments[c["sym"]], tickers[c["sym"]])
         exec_logs.append(msg)
         if ok:
             m1_open += 1
             held_syms.add(c["sym"])
             has_action = True
+            free_avail = max(0.0, free_avail - (eq / float(total_slots)))
 
     cands_m2.sort(key=lambda x: -x["quant"])
     for c in cands_m2:
@@ -626,12 +644,13 @@ def main():
             break
         if c["sym"] in held_syms:
             continue
-        ok, msg = execute_m2_entry(c, eq, total_slots, perf["dd_mult"], instruments[c["sym"]], tickers[c["sym"]])
+        ok, msg = execute_m2_entry(c, eq, free_avail, total_slots, perf["dd_mult"], instruments[c["sym"]], tickers[c["sym"]])
         exec_logs.append(msg)
         if ok:
             m2_open += 1
             held_syms.add(c["sym"])
             has_action = True
+            free_avail = max(0.0, free_avail - (eq / float(total_slots)))
 
     # 6. Output Log, GitHub Summary & Sync Google Sheets
     brake_str = f"AKTIF (0.5x | DD -{perf['dd_pct']*100:.1f}%)" if perf["dd_brake"] else f"AMAN (DD -{perf['dd_pct']*100:.1f}%)"
