@@ -224,7 +224,7 @@ def precompute_coin(kl):
 # ==============================================================================
 # SIMULATOR KRONOLOGIS: SLOT DINAMIS (2->3) + COMPOUNDING + LEVERAGE CAP
 # ==============================================================================
-def run_simulation(precomp, specs, start_ms, risk_pct, exec_mode, use_vip, lev_mode):
+def run_simulation(precomp, specs, start_ms, risk_pct, exec_mode, use_vip, lev_mode, target_coins=None):
     all_ts = sorted({ts for pc in precomp.values() for ts in pc["kl"]["t"] if ts >= start_ms})
     btc_pc = precomp.get("BTCUSDT")
 
@@ -317,7 +317,7 @@ def run_simulation(precomp, specs, start_ms, risk_pct, exec_mode, use_vip, lev_m
                 if status == "TP": cs["wins"] += 1
                 else: cs["losses"] += 1
 
-                trades_log.append({"status": status, "pnl_usd": pnl_usd})
+                trades_log.append({"sym": sym, "status": status, "pnl_usd": pnl_usd})
                 del open_pos[sym]
 
         # 2. HITUNG SLOT DINAMIS BERDASARKAN SALDO SAAT INI
@@ -338,7 +338,7 @@ def run_simulation(precomp, specs, start_ms, risk_pct, exec_mode, use_vip, lev_m
 
         candidates = []
         for sym, pc in precomp.items():
-            if sym in open_pos:
+            if (target_coins and sym not in target_coins) or (sym in open_pos):
                 continue
             i = pc["t_idx"].get(ts)
             if i is None or i < 205:
@@ -432,11 +432,10 @@ def run_simulation(precomp, specs, start_ms, risk_pct, exec_mode, use_vip, lev_m
             est_100 = f"{math.log(100.0 / INITIAL_CAPITAL) / math.log(1.0 + cagr) * 12:.1f} bln"
 
     return {
-        "per_week": per_week, "wr": wr, "pf": pf, "max_sl": max_sl,
+        "tot": tot, "per_week": per_week, "wr": wr, "pf": pf, "max_sl": max_sl,
         "max_dd": max_dd, "final_eq": eq, "growth": growth,
-        "est_100": est_100, "slots_max": max_slots_used,
+        "est_100": est_100, "slots_max": max_slots_used, "trades": trades_log,
     }
-
 def main():
     end_ms = int(time.time() * 1000)
     start_ms = end_ms - DAYS * 24 * 3_600_000
@@ -451,21 +450,62 @@ def main():
             precomp[sym] = precompute_coin(k1h)
 
     lines = [
-        f"## 🎯 SIMULASI EKSEKUSI RIIL: MAKER vs HYBRID vs TAKER ({DAYS} Hari | 10x | Risk 8% | Full Quant)",
+        f"## 🔍 AUDIT PER KOIN: HYBRID ANTI-MISS ({DAYS} Hari | 10x | Risk 8% | Modal ${INITIAL_CAPITAL:.2f})",
         "",
-        "| Mode Eksekusi | Trd/Mgg | WR | PF | Max SL | Max DD | Saldo Akhir | Growth | Est. $100 |",
-        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+        "### 1. Kontribusi Per Koin (Dalam Portofolio 10 Koin | Max Slot 2)",
+        "| Koin | Total Trd | WR | PF | Net PnL ($) |",
+        "| :--- | :---: | :---: | :---: | :---: |",
     ]
-    exec_modes = [
-        ("1. Ideal Full Maker (0.04% — Teoritis)",                "FULL_MAKER"),
-        ("2. Hybrid Maker L1 (Rawan Miss 0.05% + SL Taker)",      "HYBRID_MAKER_L1"),
-        ("3. Hybrid Anti-Miss (L1 Taker + L2/TP Maker + SL Taker)", "HYBRID_TAKER_L1"),
-        ("4. Full Taker (0.11% — Worst Case)",                    "FULL_TAKER"),
-    ]
-    for label, emode in exec_modes:
-        s = run_simulation(precomp, specs, start_ms, 0.08, emode, False, 10)
+
+    port_all = run_simulation(precomp, specs, start_ms, 0.08, "HYBRID_TAKER_L1", False, 10)
+    by_coin = {}
+    for tr in port_all["trades"]:
+        c = by_coin.setdefault(tr["sym"], {"tp": 0, "sl": 0, "gw": 0.0, "gl": 0.0, "net": 0.0})
+        if tr["status"] == "TP":
+            c["tp"] += 1
+        else:
+            c["sl"] += 1
+        if tr["pnl_usd"] > 0:
+            c["gw"] += tr["pnl_usd"]
+        else:
+            c["gl"] += abs(tr["pnl_usd"])
+        c["net"] += tr["pnl_usd"]
+
+    for sym, st in sorted(by_coin.items(), key=lambda kv: kv[1]["net"], reverse=True):
+        tot = st["tp"] + st["sl"]
+        wr = (st["tp"] / tot * 100.0) if tot > 0 else 0.0
+        pf = (st["gw"] / st["gl"]) if st["gl"] > 0 else (99.0 if st["gw"] > 0 else 0.0)
+        lines.append(f"| **{sym}** | {tot} | **{wr:.1f}%** | **{pf:.2f}** | **${st['net']:+.2f}** |")
+
+    lines.extend([
+        "",
+        "### 2. Uji Mandiri Per Koin (1 Koin Sendirian | Modal $14.50)",
+        "| Koin | Trd/Mgg | WR | PF | Max SL | Max DD | Saldo Akhir | Growth |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+    ])
+    solo_res = []
+    for sym in precomp:
+        s = run_simulation(precomp, specs, start_ms, 0.08, "HYBRID_TAKER_L1", False, 10, target_coins={sym})
+        solo_res.append((sym, s))
+    solo_res.sort(key=lambda x: x[1]["final_eq"], reverse=True)
+
+    for sym, s in solo_res:
         lines.append(
-            f"| **{label}** | {s['per_week']:.1f}x | **{s['wr']:.1f}%** | **{s['pf']:.2f}** | {s['max_sl']}x | **-{s['max_dd']:.1f}%** | **${s['final_eq']:.2f}** | **{s['growth']:+.1f}%** | {s['est_100']} |"
+            f"| **{sym}** | {s['per_week']:.2f}x | **{s['wr']:.1f}%** | **{s['pf']:.2f}** | {s['max_sl']}x | **-{s['max_dd']:.1f}%** | **${s['final_eq']:.2f}** | **{s['growth']:+.1f}%** |"
+        )
+
+    top7 = {sym for sym, _ in solo_res[:7]}
+    top5 = {sym for sym, _ in solo_res[:5]}
+    lines.extend([
+        "",
+        "### 3. Perbandingan Portofolio: 10 Koin vs Top 7 vs Top 5 (Max Slot 2)",
+        "| Kelompok Koin | Trd/Mgg | WR | PF | Max SL | Max DD | Saldo Akhir | Growth | Est. $100 |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+    ])
+    for lbl, subset in [("Semua 10 Koin", None), ("Top 7 Koin Terbaik", top7), ("Top 5 Koin Terbaik", top5)]:
+        s = port_all if subset is None else run_simulation(precomp, specs, start_ms, 0.08, "HYBRID_TAKER_L1", False, 10, target_coins=subset)
+        lines.append(
+            f"| **{lbl}** | {s['per_week']:.1f}x | **{s['wr']:.1f}%** | **{s['pf']:.2f}** | {s['max_sl']}x | **-{s['max_dd']:.1f}%** | **${s['final_eq']:.2f}** | **{s['growth']:+.1f}%** | {s['est_100']} |"
         )
 
     report = "\n".join(lines)
