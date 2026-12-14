@@ -10,7 +10,7 @@ import urllib.request
 # BACKTEST TAHAP 2: APEX V5 vs 7 PETUGAS CUACA PASAR vs 7 GERBANG VOTING 2 ARAH
 # ==============================================================================
 # - Pool Koin    : Top 7 (NEAR, ETH, SUI, XRP, BNB, LINK, AVAX) + BTC Filter
-# - Modal Awal   : \$14.50 | Full Slot: 2 Slot -> 3 Slot @ \$30.00 | Lev 10x
+# - Modal Awal   : $14.50 | Full Slot: 2 Slot -> 3 Slot @ $30.00 | Lev 10x
 # - Auto DD Brake: >= 15% DD -> 0.5x Risk | Zero Look-Ahead (Closed 1H & 4H)
 # - Roster 7 Otak: BB_1H, ST_1H, ST_4H, EMA_PB_4H, RSI_1H, RSI_4H, ZSCORE_4H
 # ==============================================================================
@@ -403,3 +403,442 @@ def eval_gate_2way(strat_id, d1, d4, i1, i4, is_new_4h, btc_crash, btc_pump):
             sl_l = sl_s = max(atr1 * 3.0, c1 * 0.015)
             z = (c1 - mid) / std
             if (not btc_crash) and c1 > e200_1 and c1 < mid and z < -1.0:
+                long_s = q1 + abs(z) * 14.0 + max(0.0, 45.0 - rsi1) * 0.8
+                trig_l = (z < -2.0 and rsi1 < 32.0)
+            if (not btc_pump) and c1 < e200_1 and c1 > mid and z > 1.0:
+                short_s = q1 + abs(z) * 14.0 + max(0.0, rsi1 - 55.0) * 0.8
+                trig_s = (z > 2.0 and rsi1 > 68.0)
+
+    elif strat_id == "ST_1H":
+        stv = d1["st_val"][i1]
+        if stv is not None:
+            sl_l = sl_s = max(abs(c1 - stv), atr1 * 1.5, c1 * 0.01)
+            if d1["st_dir"][i1] == 1 and c1 > e200_1 and mbull:
+                trig_l = (d1["st_dir"][i1 - 1] == -1)
+                long_s = q1 * 1.2 + adx1 * 0.5 + (25.0 if trig_l else 6.0)
+            if d1["st_dir"][i1] == -1 and c1 < e200_1 and mbear:
+                trig_s = (d1["st_dir"][i1 - 1] == 1)
+                short_s = q1 * 1.2 + adx1 * 0.5 + (25.0 if trig_s else 6.0)
+
+    elif strat_id == "ST_4H":
+        stv4 = d4["st_val"][i4]
+        if stv4 is not None:
+            sl_l = sl_s = max(abs(c1 - stv4), atr4 * 1.5, c1 * 0.01)
+            if d4["st_dir"][i4] == 1 and mbull:
+                trig_l = (is_new_4h and d4["st_dir"][i4 - 1] == -1)
+                long_s = q4 * 1.3 + adx4 * 0.6 + (28.0 if trig_l else 8.0)
+            if d4["st_dir"][i4] == -1 and mbear:
+                trig_s = (is_new_4h and d4["st_dir"][i4 - 1] == 1)
+                short_s = q4 * 1.3 + adx4 * 0.6 + (28.0 if trig_s else 8.0)
+
+    elif strat_id == "EMA_PB_4H":
+        e20_4, e50_4 = d4["ema20"][i4], d4["ema50"][i4]
+        if e20_4 is not None and e50_4 is not None and adx4 > 18.0:
+            sl_l = sl_s = max(atr4 * 2.0, c1 * 0.012)
+            tp_rr = 2.5
+            if e20_4 > e50_4 > e200_4:
+                trig_l = (is_new_4h and adx4 > 22.0 and d4["l"][i4] <= e20_4 and c4 > e20_4 and c4 > d4["o"][i4])
+                dist_bonus = 15.0 if abs(c1 - e20_4) <= atr4 else 5.0
+                long_s = q4 * 1.15 + adx4 * 0.6 + dist_bonus + (20.0 if trig_l else 0.0)
+            if e20_4 < e50_4 < e200_4:
+                trig_s = (is_new_4h and adx4 > 22.0 and d4["h"][i4] >= e20_4 and c4 < e20_4 and c4 < d4["o"][i4])
+                dist_bonus = 15.0 if abs(c1 - e20_4) <= atr4 else 5.0
+                short_s = q4 * 1.15 + adx4 * 0.6 + dist_bonus + (20.0 if trig_s else 0.0)
+
+    elif strat_id == "RSI_1H":
+        rsi1_p = d1["rsi"][i1 - 1]
+        sl_l = sl_s = max(atr1 * 2.5, c1 * 0.015)
+        tp_rr = 2.0
+        if (not btc_crash) and c1 > e200_1 and rsi1 <= 45.0 and rsi1 >= rsi1_p:
+            trig_l = (rsi1_p < 35.0 and rsi1 >= 35.0)
+            long_s = q1 + (48.0 - rsi1) * 0.8 + (20.0 if trig_l else 0.0)
+        if (not btc_pump) and c1 < e200_1 and rsi1 >= 55.0 and rsi1 <= rsi1_p:
+            trig_s = (rsi1_p > 65.0 and rsi1 <= 65.0)
+            short_s = q1 + (rsi1 - 52.0) * 0.8 + (20.0 if trig_s else 0.0)
+
+    elif strat_id == "RSI_4H":
+        rsi4_p = d4["rsi"][i4 - 1]
+        sl_l = sl_s = max(atr4 * 2.5, c1 * 0.015)
+        tp_rr = 2.0
+        if (not btc_crash) and mbull and rsi4 <= 46.0 and rsi4 >= rsi4_p:
+            trig_l = (is_new_4h and rsi4_p < 35.0 and rsi4 >= 35.0)
+            long_s = q4 + (48.0 - rsi4) * 0.9 + (22.0 if trig_l else 0.0)
+        if (not btc_pump) and mbear and rsi4 >= 54.0 and rsi4 <= rsi4_p:
+            trig_s = (is_new_4h and rsi4_p > 65.0 and rsi4 <= 65.0)
+            short_s = q4 + (rsi4 - 52.0) * 0.9 + (22.0 if trig_s else 0.0)
+
+    elif strat_id == "ZSCORE_4H":
+        z4, m50 = d4["z50"][i4], d4["mean50"][i4]
+        if z4 is not None and m50 is not None:
+            sl_l = sl_s = max(atr4 * 3.0, c1 * 0.015)
+            if (not btc_crash) and mbull and c1 < m50 and z4 < -1.0:
+                trig_l = (is_new_4h and z4 < -2.0)
+                long_s = q4 + abs(z4) * 14.0 + (22.0 if trig_l else 0.0)
+            if (not btc_pump) and mbear and c1 > m50 and z4 > 1.0:
+                trig_s = (is_new_4h and z4 > 2.0)
+                short_s = q4 + abs(z4) * 14.0 + (22.0 if trig_s else 0.0)
+
+    if long_s > short_s and long_s >= 18.0:
+        return {"strat": strat_id, "d": "LONG", "score": long_s, "sl_dist": sl_l, "tp_rr": tp_rr, "trigger": trig_l}
+    if short_s > long_s and short_s >= 18.0:
+        return {"strat": strat_id, "d": "SHORT", "score": short_s, "sl_dist": sl_s, "tp_rr": tp_rr, "trigger": trig_s}
+    return None
+
+# ==============================================================================
+# 4. ENGINE SIMULATOR UTAMA (BENCHMARK APEX V5 vs SKENARIO 1 vs SKENARIO 2)
+# ==============================================================================
+def run_stage2_sim(data_map, specs, start_ms, sim_mode="APEX_V5"):
+    all_ts = sorted({ts for s in COINS_7 if s in data_map for ts in data_map[s]["1H"]["t"] if ts >= start_ms})
+    btc_1h = data_map["BTCUSDT"]["1H"] if "BTCUSDT" in data_map else None
+
+    eq, peak, max_dd = INITIAL_CAPITAL, INITIAL_CAPITAL, 0.0
+    max_sl, cur_sl = 0, 0
+    slot3_triggered = False
+    open_pos = {}
+    trades_log = []
+    strat_stats = {sid: {"n": 0, "tp": 0, "pnl": 0.0} for sid, _ in STRATEGIES_7}
+
+    def _open_trade(sym, strat_id, d, px, sl_dist, tp_rr, dd_mult, total_slots):
+        sp = specs.get(sym, {"min_qty": 0.0, "min_notional": MIN_ORDER_USD, "max_lev": 25})
+        eff_lev = min(LEVERAGE, sp["max_lev"])
+        risk_pct = 0.08 if strat_id == "BB_1H" else 0.03
+        margin_per_slot = (eq / float(total_slots)) * 0.95
+        coin_min_notional = max(sp["min_notional"], sp["min_qty"] * px)
+        max_notional = margin_per_slot * float(eff_lev)
+        if max_notional < coin_min_notional:
+            return False
+
+        liq_dist = px * (0.85 / float(eff_lev))
+        eff_sl = min(sl_dist, liq_dist)
+        target_notional = (eq * risk_pct * dd_mult) / max(eff_sl / px, 0.005)
+        notional = max(coin_min_notional, min(target_notional, max_notional))
+        sl_px = (px - eff_sl) if d == "LONG" else (px + eff_sl)
+        tp_px = None
+        if tp_rr is not None:
+            tp_px = (px + eff_sl * tp_rr) if d == "LONG" else (px - eff_sl * tp_rr)
+
+        open_pos[sym] = {
+            "strat": strat_id, "d": d, "e1": px, "avg": px,
+            "sl": sl_px, "tp": tp_px, "layers": 1, "notional": notional, "lev": eff_lev
+        }
+        return True
+
+    def _record_close(strat_id, pnl_usd):
+        nonlocal eq, peak, max_dd, max_sl, cur_sl
+        eq = max(0.01, eq + pnl_usd)
+        if eq > peak:
+            peak = eq
+        dd = (peak - eq) / peak * 100.0
+        if dd > max_dd:
+            max_dd = dd
+        status = "TP" if pnl_usd > 0 else "SL"
+        if status == "SL":
+            cur_sl += 1
+            if cur_sl > max_sl:
+                max_sl = cur_sl
+        else:
+            cur_sl = 0
+        trades_log.append({"strat": strat_id, "status": status, "pnl_usd": pnl_usd})
+        strat_stats[strat_id]["n"] += 1
+        strat_stats[strat_id]["pnl"] += pnl_usd
+        if status == "TP":
+            strat_stats[strat_id]["tp"] += 1
+
+    for ts in all_ts:
+        # 1. KELOLA SEMUA POSISI TERBUKA SESUAI MESIN PEMBUKANYA
+        for sym in list(open_pos.keys()):
+            d1 = data_map[sym]["1H"]
+            d4 = data_map[sym]["4H"]
+            i1 = d1["t_idx"].get(ts)
+            if i1 is None:
+                continue
+            i4 = bisect.bisect_right(d4["t"], ts - 10_800_000) - 1
+            if i4 < 0:
+                continue
+            is_new_4h = (d4["t"][i4] == ts - 10_800_000)
+
+            pos = open_pos[sym]
+            sid = pos["strat"]
+            h, l, c = d1["h"][i1], d1["l"][i1], d1["c"][i1]
+            is_long = pos["d"] == "LONG"
+
+            if sid == "BB_1H":
+                mid, std = d1["mid_bb"][i1], d1["std_bb"][i1]
+                if mid is None or std is None:
+                    continue
+                up3, lo3 = mid + 3.0 * std, mid - 3.0 * std
+                if pos["layers"] == 1:
+                    if is_long and l <= lo3 and lo3 > pos["sl"]:
+                        pos["avg"], pos["layers"] = (pos["e1"] + lo3) / 2.0, 2
+                    elif (not is_long) and h >= up3 and up3 < pos["sl"]:
+                        pos["avg"], pos["layers"] = (pos["e1"] + up3) / 2.0, 2
+                hit_sl = (l <= pos["sl"]) if is_long else (h >= pos["sl"])
+                hit_tp = (h >= mid) if is_long else (l <= mid)
+                if hit_sl or hit_tp:
+                    exit_px = pos["sl"] if hit_sl else mid
+                    size_mult = 0.5 if pos["layers"] == 1 else 1.0
+                    active_notional = pos["notional"] * size_mult
+                    pnl_pct = ((exit_px - pos["avg"]) / pos["avg"]) if is_long else ((pos["avg"] - exit_px) / pos["avg"])
+                    entry_fee = 0.00055 if pos["layers"] == 1 else 0.000375
+                    exit_fee = 0.00055 if hit_sl else 0.0002
+                    pnl_usd = active_notional * (pnl_pct - entry_fee - exit_fee)
+                    _record_close(sid, max(-(active_notional / pos["lev"]), pnl_usd))
+                    del open_pos[sym]
+                continue
+
+            hit_sl = (l <= pos["sl"]) if is_long else (h >= pos["sl"])
+            exit_px, exit_fee = None, 0.00055
+
+            if hit_sl:
+                exit_px = pos["sl"]
+            elif sid == "ST_1H":
+                if (is_long and d1["st_dir"][i1] == -1) or ((not is_long) and d1["st_dir"][i1] == 1):
+                    exit_px = c
+            elif sid == "ST_4H":
+                if is_new_4h and ((is_long and d4["st_dir"][i4] == -1) or ((not is_long) and d4["st_dir"][i4] == 1)):
+                    exit_px = c
+            elif sid in ("EMA_PB_4H", "RSI_1H", "RSI_4H"):
+                if pos["tp"] is not None and ((is_long and h >= pos["tp"]) or ((not is_long) and l <= pos["tp"])):
+                    exit_px, exit_fee = pos["tp"], 0.0002
+            elif sid == "ZSCORE_4H":
+                m50 = d4["mean50"][i4]
+                if m50 is not None and ((is_long and h >= m50) or ((not is_long) and l <= m50)):
+                    exit_px, exit_fee = m50, 0.0002
+
+            if exit_px is not None:
+                pnl_pct = ((exit_px - pos["e1"]) / pos["e1"]) if is_long else ((pos["e1"] - exit_px) / pos["e1"])
+                pnl_usd = pos["notional"] * (pnl_pct - 0.00055 - exit_fee)
+                _record_close(sid, max(-(pos["notional"] / pos["lev"]), pnl_usd))
+                del open_pos[sym]
+
+        # 2. KAPASITAS SLOT DINAMIS (2 -> 3 @ $30) & AUTO DD BRAKE (15%)
+        total_slots = 3 if eq >= SLOT_3_THRESHOLD else 2
+        if total_slots == 3:
+            slot3_triggered = True
+        if len(open_pos) >= total_slots or eq < 2.0:
+            continue
+
+        cur_dd = (peak - eq) / peak if peak > 0 else 0.0
+        dd_mult = 0.5 if cur_dd >= 0.15 else 1.0
+
+        btc_crash, btc_pump = False, False
+        if btc_1h:
+            bi = btc_1h["t_idx"].get(ts)
+            if bi is not None and bi >= 4:
+                chg = (btc_1h["c"][bi] - btc_1h["c"][bi - 4]) / btc_1h["c"][bi - 4]
+                btc_crash, btc_pump = (chg <= -0.025), (chg >= 0.025)
+
+        # ----------------------------------------------------------------------
+        # MODE 0: BENCHMARK APEX DEDICATED V5 (1 BB + 1 ST-1H -> 2 BB + 1 ST @ $30)
+        # ----------------------------------------------------------------------
+        if sim_mode == "APEX_V5":
+            m1_open = sum(1 for p in open_pos.values() if p["strat"] == "BB_1H")
+            m2_open = sum(1 for p in open_pos.values() if p["strat"] == "ST_1H")
+            m1_max = 2 if eq >= SLOT_3_THRESHOLD else 1
+            m2_max = 1
+
+            if m1_open < m1_max:
+                cands = []
+                for sym in COINS_7:
+                    if sym in open_pos or sym not in data_map:
+                        continue
+                    d1, d4 = data_map[sym]["1H"], data_map[sym]["4H"]
+                    i1 = d1["t_idx"].get(ts)
+                    if i1 is None or i1 < 205:
+                        continue
+                    i4 = bisect.bisect_right(d4["t"], ts - 10_800_000) - 1
+                    if i4 < 205:
+                        continue
+                    res = eval_officer_readiness("BB_1H", d1, d4, i1, i4, False, btc_crash, btc_pump, cur_dd)
+                    if res:
+                        cands.append((d1["quant"][i1], sym, res))
+                cands.sort(key=lambda x: -x[0])
+                for _, sym, r in cands:
+                    if m1_open >= m1_max:
+                        break
+                    if _open_trade(sym, "BB_1H", r["d"], r["px"], r["sl_dist"], r["tp_rr"], dd_mult, total_slots):
+                        m1_open += 1
+
+            if m2_open < m2_max:
+                cands = []
+                for sym in COINS_7:
+                    if sym in open_pos or sym not in data_map:
+                        continue
+                    d1, d4 = data_map[sym]["1H"], data_map[sym]["4H"]
+                    i1 = d1["t_idx"].get(ts)
+                    if i1 is None or i1 < 205:
+                        continue
+                    i4 = bisect.bisect_right(d4["t"], ts - 10_800_000) - 1
+                    if i4 < 205:
+                        continue
+                    res = eval_officer_readiness("ST_1H", d1, d4, i1, i4, False, btc_crash, btc_pump, cur_dd)
+                    if res:
+                        cands.append((d1["quant"][i1], sym, res))
+                cands.sort(key=lambda x: -x[0])
+                for _, sym, r in cands:
+                    if m2_open >= m2_max:
+                        break
+                    if _open_trade(sym, "ST_1H", r["d"], r["px"], r["sl_dist"], r["tp_rr"], dd_mult, total_slots):
+                        m2_open += 1
+
+        # ----------------------------------------------------------------------
+        # MODE 1: SKENARIO 1 — 7 PETUGAS SIAP KERJA BERDASARKAN CUACA PASAR
+        # ----------------------------------------------------------------------
+        elif sim_mode == "SCENARIO_1":
+            best_dispatches = []
+            for sym in COINS_7:
+                if sym in open_pos or sym not in data_map:
+                    continue
+                d1, d4 = data_map[sym]["1H"], data_map[sym]["4H"]
+                i1 = d1["t_idx"].get(ts)
+                if i1 is None or i1 < 205:
+                    continue
+                i4 = bisect.bisect_right(d4["t"], ts - 10_800_000) - 1
+                if i4 < 205:
+                    continue
+                is_new_4h = (d4["t"][i4] == ts - 10_800_000)
+
+                best_off = None
+                for sid, _ in STRATEGIES_7:
+                    res = eval_officer_readiness(sid, d1, d4, i1, i4, is_new_4h, btc_crash, btc_pump, cur_dd)
+                    if res and (best_off is None or res["score"] > best_off["score"]):
+                        best_off = res
+                if best_off:
+                    best_dispatches.append((best_off["score"], sym, best_off))
+
+            best_dispatches.sort(key=lambda x: -x[0])
+            for _, sym, r in best_dispatches:
+                if len(open_pos) >= total_slots:
+                    break
+                _open_trade(sym, r["strat"], r["d"], r["px"], r["sl_dist"], r["tp_rr"], dd_mult, total_slots)
+
+        # ----------------------------------------------------------------------
+        # MODE 2: SKENARIO 2 — 7 GERBANG VOTING 2 ARAH + BEST GATE TP/SL
+        # ----------------------------------------------------------------------
+        elif sim_mode == "SCENARIO_2":
+            voted_cands = []
+            for sym in COINS_7:
+                if sym in open_pos or sym not in data_map:
+                    continue
+                d1, d4 = data_map[sym]["1H"], data_map[sym]["4H"]
+                i1 = d1["t_idx"].get(ts)
+                if i1 is None or i1 < 205:
+                    continue
+                i4 = bisect.bisect_right(d4["t"], ts - 10_800_000) - 1
+                if i4 < 205:
+                    continue
+                is_new_4h = (d4["t"][i4] == ts - 10_800_000)
+
+                long_v, short_v = [], []
+                for sid, _ in STRATEGIES_7:
+                    v = eval_gate_2way(sid, d1, d4, i1, i4, is_new_4h, btc_crash, btc_pump)
+                    if not v:
+                        continue
+                    if v["d"] == "LONG":
+                        long_v.append(v)
+                    else:
+                        short_v.append(v)
+
+                # Syarat konsensus arah: unggul suara, minimal 3 gerbang sepakat, & ada min 1 trigger aktif
+                win_v = None
+                sum_l = sum(x["score"] for x in long_v)
+                sum_s = sum(x["score"] for x in short_v)
+                if len(long_v) >= 3 and (len(long_v) > len(short_v) or (len(long_v) == len(short_v) and sum_l > sum_s)):
+                    if any(x["trigger"] for x in long_v):
+                        win_v = long_v
+                elif len(short_v) >= 3 and (len(short_v) > len(long_v) or (len(short_v) == len(long_v) and sum_s > sum_l)):
+                    if any(x["trigger"] for x in short_v):
+                        win_v = short_v
+
+                if win_v:
+                    # Gerbang dengan nilai kuantitatif tertinggi di arah pemenang menentukan TP/SL
+                    win_v.sort(key=lambda x: -x["score"])
+                    best_gate = win_v[0]
+                    total_conviction = sum(x["score"] for x in win_v)
+                    voted_cands.append((total_conviction, sym, d1["c"][i1], best_gate))
+
+            voted_cands.sort(key=lambda x: -x[0])
+            for _, sym, c_px, bg in voted_cands:
+                if len(open_pos) >= total_slots:
+                    break
+                _open_trade(sym, bg["strat"], bg["d"], c_px, bg["sl_dist"], bg["tp_rr"], dd_mult, total_slots)
+
+    tp = sum(1 for x in trades_log if x["status"] == "TP")
+    sl = sum(1 for x in trades_log if x["status"] == "SL")
+    tot = tp + sl
+    wr = (tp / tot * 100.0) if tot > 0 else 0.0
+    gw = sum(x["pnl_usd"] for x in trades_log if x["pnl_usd"] > 0)
+    gl = abs(sum(x["pnl_usd"] for x in trades_log if x["pnl_usd"] < 0))
+    pf = (gw / gl) if gl > 0 else 0.0
+    growth = (eq - INITIAL_CAPITAL) / INITIAL_CAPITAL * 100.0
+    return {
+        "tot": tot, "wr": wr, "pf": pf, "max_sl": max_sl, "max_dd": max_dd,
+        "eq": eq, "growth": growth, "s3": "YA" if slot3_triggered else "TIDAK",
+        "strat_stats": strat_stats,
+    }
+
+# ==============================================================================
+# 5. EKSEKUSI & CETAK LAPORAN KE GITHUB SUMMARY
+# ==============================================================================
+def main():
+    end_ms = int(time.time() * 1000)
+    max_start_ms = end_ms - MAX_DAYS * 24 * 3_600_000
+    print(f"🏁 DUEL TAHAP 2: APEX V5 vs 7 PETUGAS vs 7 GERBANG (Top 7 | ${INITIAL_CAPITAL:.2f} | 10x)...")
+
+    specs = fetch_instrument_specs()
+    data_map = {}
+    for sym in FETCH_COINS:
+        print(f"  ⬇️ Mengambil data {sym} (4H & 1H)...")
+        k4 = fetch_klines_range(sym, 240, max_start_ms - 220 * 14_400_000, end_ms)
+        k1 = fetch_klines_range(sym, 60, max_start_ms - 220 * 3_600_000, end_ms)
+        if k4 and k1:
+            data_map[sym] = {"1H": precompute_tf(k1), "4H": precompute_tf(k4)}
+
+    if not data_map:
+        raise SystemExit("❌ Gagal mengambil data Bybit. Cek BYBIT_API_BASE & RELAY_SECRET.")
+
+    scenarios = [
+        ("APEX_V5",    "0. Benchmark: APEX DEDICATED V5 (Bot Live Saat Ini)"),
+        ("SCENARIO_1", "1. Skenario 1: 7 Petugas Siap Kerja Berdasarkan Cuaca Pasar"),
+        ("SCENARIO_2", "2. Skenario 2: 7 Gerbang Voting 2 Arah + Best Gate TP/SL"),
+    ]
+    horizons = [d for d in [90, 180, 270, 360] if d <= MAX_DAYS]
+
+    lines = [f"## 🏆 DUEL TAHAP 2: APEX V5 vs 7 PETUGAS vs 7 GERBANG (Top 7 | Full 2 -> 3 Slot @ `$30` | `10x`)"]
+    final_stats = {}
+
+    for mode, title in scenarios:
+        lines.append(f"\n### {title}")
+        lines.append("| Periode | Total Trade | Slot3 | WR | PF | Max SL | Max DD | Saldo Akhir | Growth |")
+        lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
+        for d in horizons:
+            s_ms = end_ms - d * 24 * 3_600_000
+            r = run_stage2_sim(data_map, specs, s_ms, sim_mode=mode)
+            lines.append(
+                f"| **{d} Hari** | {r['tot']} | {r['s3']} | **{r['wr']:.1f}%** | **{r['pf']:.2f}** | "
+                f"{r['max_sl']}x | **-{r['max_dd']:.1f}%** | **${r['eq']:.2f}** | **{r['growth']:+.1f}%** |"
+            )
+            if d == horizons[-1]:
+                final_stats[mode] = r["strat_stats"]
+
+    lines.append(f"\n### 📋 Kontribusi Masing-Masing dari 7 Strategi ({horizons[-1]} Hari)")
+    lines.append("| Strategi | Skenario 1: Petugas (Trd / WR / Net PnL) | Skenario 2: Gerbang Penentu TP/SL (Trd / WR / Net PnL) |")
+    lines.append("| :--- | :---: | :---: |")
+    for sid, label in STRATEGIES_7:
+        s1 = final_stats.get("SCENARIO_1", {}).get(sid, {"n": 0, "tp": 0, "pnl": 0.0})
+        s2 = final_stats.get("SCENARIO_2", {}).get(sid, {"n": 0, "tp": 0, "pnl": 0.0})
+        wr1 = (s1["tp"] / s1["n"] * 100.0) if s1["n"] > 0 else 0.0
+        wr2 = (s2["tp"] / s2["n"] * 100.0) if s2["n"] > 0 else 0.0
+        lines.append(
+            f"| **{label}** | `{s1['n']}x` ({wr1:.1f}% / `${s1['pnl']:+.2f}`) | `{s2['n']}x` ({wr2:.1f}% / `${s2['pnl']:+.2f}`) |"
+        )
+
+    report = "\n".join(lines)
+    print("\n" + report)
+    summary_path = os.getenv("GITHUB_STEP_SUMMARY", "").strip()
+    if summary_path:
+        with open(summary_path, "a", encoding="utf-8") as f:
+            f.write(report + "\n")
+
+if __name__ == "__main__":
+    main()
