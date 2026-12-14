@@ -328,15 +328,17 @@ def run_sim(precomp, specs, start_ms, days, mode="PURE_ST_1SLOT", risk_m2=0.030)
 
         # 3. KAPASITAS SLOT & AUTO DD BRAKE
         if mode == "PURE_ST_1SLOT":
-          cur_m1_max, cur_m2_max = 0, 1
-      elif mode == "PURE_ST_FULL":
-          cur_m1_max, cur_m2_max = 0, (3 if eq >= SLOT_3_THRESHOLD else 2)
-      elif mode == "PURE_BB_1SLOT":
-          cur_m1_max, cur_m2_max = 1, 0
-      elif mode == "PURE_BB_FULL":
-          cur_m1_max, cur_m2_max = (3 if eq >= SLOT_3_THRESHOLD else 2), 0
-      else:
-          cur_m1_max, cur_m2_max = (2 if eq >= SLOT_3_THRESHOLD else 1), 1
+            cur_m1_max, cur_m2_max = 0, 1
+        elif mode == "PURE_ST_FULL":
+            cur_m1_max, cur_m2_max = 0, (3 if eq >= SLOT_3_THRESHOLD else 2)
+        elif mode == "PURE_BB_1SLOT":
+            cur_m1_max, cur_m2_max = 1, 0
+        elif mode == "PURE_BB_FULL":
+            cur_m1_max, cur_m2_max = (3 if eq >= SLOT_3_THRESHOLD else 2), 0
+        else:
+            cur_m1_max, cur_m2_max = (2 if eq >= SLOT_3_THRESHOLD else 1), 1
+
+        cur_total_slots = cur_m1_max + cur_m2_max
 
         cur_total_slots = cur_m1_max + cur_m2_max
         cur_dd = (peak - eq) / peak if peak > 0 else 0.0
