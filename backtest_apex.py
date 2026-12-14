@@ -10,7 +10,7 @@ import urllib.request
 # BACKTEST PENYISIHAN 6 KANDIDAT STRATEGI BARU (1H & 4H) + 3 BENCHMARK
 # ==============================================================================
 # - Pool Koin    : Top 7 (NEAR, ETH, SUI, XRP, BNB, LINK, AVAX) + BTC Filter
-# - Modal Awal   : \$14.50 | Full Slot: 2 Slot -> 3 Slot @ \$30.00 | Lev 10x
+# - Modal Awal   : $14.50 | Full Slot: 2 Slot -> 3 Slot @ $30.00 | Lev 10x
 # - Risk / Trade : 3.0% (8.0% khusus benchmark 2-Layer BB) | Auto DD Brake 15%
 # - Horizon Uji  : 90, 180, dan 360 Hari (Kriteria Lolos: 360H > 0% & PF >= 1.10)
 # ==============================================================================
@@ -289,7 +289,7 @@ def precompute_tf(kl):
     }
 
 # ==============================================================================
-# 3. SIMULATOR APPLE-TO-APPLE (FULL 2 SLOT -> 3 SLOT @ \$30 | TOP 7 | 10X)
+# 3. SIMULATOR APPLE-TO-APPLE (FULL 2 SLOT -> 3 SLOT @ $30 | TOP 7 | 10X)
 # ==============================================================================
 def run_strategy_sim(data_map, specs, start_ms, strat_id, tf="1H"):
     all_ts = sorted({ts for s in COINS_7 if s in data_map for ts in data_map[s][tf]["t"] if ts >= start_ms})
@@ -354,4 +354,305 @@ def run_strategy_sim(data_map, specs, start_ms, strat_id, tf="1H"):
                     if is_long and l <= lo3 and lo3 > pos["sl"]:
                         pos["avg"], pos["layers"] = (pos["e1"] + lo3) / 2.0, 2
                     elif (not is_long) and h >= up3 and up3 < pos["sl"]:
-                        pos["avg"], pos["layers"] = (pos["e1"] + up3)
+                        pos["avg"], pos["layers"] = (pos["e1"] + up3) / 2.0, 2
+                hit_sl = (l <= pos["sl"]) if is_long else (h >= pos["sl"])
+                hit_tp = (h >= mid) if is_long else (l <= mid)
+                if hit_sl or hit_tp:
+                    exit_px = pos["sl"] if hit_sl else mid
+                    size_mult = 0.5 if pos["layers"] == 1 else 1.0
+                    active_notional = pos["notional"] * size_mult
+                    pnl_pct = ((exit_px - pos["avg"]) / pos["avg"]) if is_long else ((pos["avg"] - exit_px) / pos["avg"])
+                    entry_fee = 0.00055 if pos["layers"] == 1 else 0.000375
+                    exit_fee = 0.00055 if hit_sl else 0.0002
+                    pnl_usd = active_notional * (pnl_pct - entry_fee - exit_fee)
+                    _record_close(max(-(active_notional / pos["lev"]), pnl_usd))
+                    del open_pos[sym]
+                continue
+
+            # --- B. KELOLA SL / TP / TRAILING / DYNAMIC EXIT ---
+            hit_sl = (l <= pos["sl"]) if is_long else (h >= pos["sl"])
+            exit_px, exit_fee = None, 0.00055
+
+            if hit_sl:
+                exit_px = pos["sl"]
+            elif strat_id == "SUPERTREND":
+                if (is_long and d["st_dir"][i] == -1) or ((not is_long) and d["st_dir"][i] == 1):
+                    exit_px = c
+            elif strat_id in ("EMA_PULLBACK", "RSI_RECLAIM"):
+                if (is_long and h >= pos["tp"]) or ((not is_long) and l <= pos["tp"]):
+                    exit_px, exit_fee = pos["tp"], 0.0002
+            elif strat_id == "KELTNER_BO":
+                e20 = d["ema20"][i]
+                if e20 is not None and ((is_long and c < e20) or ((not is_long) and c > e20)):
+                    exit_px = c
+            elif strat_id == "MACD_CROSS":
+                m_v, s_v = d["macd"][i], d["macd_sig"][i]
+                if m_v is not None and s_v is not None:
+                    if (is_long and m_v < s_v) or ((not is_long) and m_v > s_v):
+                        exit_px = c
+            elif strat_id == "ZSCORE_REV":
+                m50 = d["mean50"][i]
+                if m50 is not None and ((is_long and h >= m50) or ((not is_long) and l <= m50)):
+                    exit_px, exit_fee = m50, 0.0002
+            elif strat_id == "ADX_ATR_BO":
+                atr_v = d["atr"][i]
+                if atr_v is not None:
+                    if is_long:
+                        pos["peak_px"] = max(pos["peak_px"], h)
+                        pos["sl"] = max(pos["sl"], pos["peak_px"] - 2.5 * atr_v)
+                    else:
+                        pos["peak_px"] = min(pos["peak_px"], l)
+                        pos["sl"] = min(pos["sl"], pos["peak_px"] + 2.5 * atr_v)
+
+            if exit_px is not None:
+                pnl_pct = ((exit_px - pos["e1"]) / pos["e1"]) if is_long else ((pos["e1"] - exit_px) / pos["e1"])
+                pnl_usd = pos["notional"] * (pnl_pct - 0.00055 - exit_fee)
+                _record_close(max(-(pos["notional"] / pos["lev"]), pnl_usd))
+                del open_pos[sym]
+
+        # 2. CEK KAPASITAS SLOT DINAMIS (2 SLOT -> 3 SLOT @ $30) & AUTO DD BRAKE
+        max_slots = 3 if eq >= SLOT_3_THRESHOLD else 2
+        if max_slots == 3:
+            slot3_triggered = True
+        if len(open_pos) >= max_slots or eq < 2.0:
+            continue
+
+        cur_dd = (peak - eq) / peak if peak > 0 else 0.0
+        dd_mult = 0.5 if cur_dd >= 0.15 else 1.0
+
+        btc_crash, btc_pump = False, False
+        if btc_tf:
+            bi = btc_tf["t_idx"].get(ts)
+            if bi is not None and bi >= btc_lb:
+                chg = (btc_tf["c"][bi] - btc_tf["c"][bi - btc_lb]) / btc_tf["c"][bi - btc_lb]
+                btc_crash, btc_pump = (chg <= -0.025), (chg >= 0.025)
+
+        # 3. SCAN KANDIDAT SINYAL
+        cands = []
+        for sym in COINS_7:
+            if sym not in data_map or sym in open_pos:
+                continue
+            d = data_map[sym][tf]
+            i = d["t_idx"].get(ts)
+            if i is None or i < 205:
+                continue
+
+            o_px, h_px, l_px, c_px = d["o"][i], d["h"][i], d["l"][i], d["c"][i]
+            e20, e50, e200 = d["ema20"][i], d["ema50"][i], d["ema200"][i]
+            atr, adx, rsi = d["atr"][i], d["adx"][i], d["rsi"][i]
+            if any(x is None for x in (e20, e50, e200, atr)):
+                continue
+
+            # Filter makro 4H tertutup (khusus saat main di 1H)
+            mbull, mbear = True, True
+            if tf == "1H":
+                d4 = data_map[sym]["4H"]
+                i4 = bisect.bisect_right(d4["t"], ts - 10_800_000) - 1
+                if i4 < 200 or d4["ema200"][i4] is None:
+                    continue
+                mbull = d4["c"][i4] > d4["ema200"][i4]
+                mbear = d4["c"][i4] < d4["ema200"][i4]
+
+            direction, sl_dist, tp_rr = None, None, None
+
+            if strat_id == "BB_2LAYER":
+                mid, std = d["mid_bb"][i], d["std_bb"][i]
+                if mid is not None and std is not None:
+                    up2, lo2 = mid + 2.0 * std, mid - 2.0 * std
+                    if (not btc_crash) and c_px > e200 and c_px < lo2 and rsi < 32.0:
+                        direction, sl_dist = "LONG", max(atr * 3.0, c_px * 0.015)
+                    elif (not btc_pump) and c_px < e200 and c_px > up2 and rsi > 68.0:
+                        direction, sl_dist = "SHORT", max(atr * 3.0, c_px * 0.015)
+
+            elif strat_id == "SUPERTREND":
+                stv = d["st_val"][i]
+                if stv is not None:
+                    if d["st_dir"][i] == 1 and d["st_dir"][i - 1] == -1 and c_px > e200 and mbull:
+                        direction, sl_dist = "LONG", max(abs(c_px - stv), atr * 1.5, c_px * 0.01)
+                    elif d["st_dir"][i] == -1 and d["st_dir"][i - 1] == 1 and c_px < e200 and mbear:
+                        direction, sl_dist = "SHORT", max(abs(c_px - stv), atr * 1.5, c_px * 0.01)
+
+            elif strat_id == "EMA_PULLBACK":
+                if adx > 22.0:
+                    if e20 > e50 > e200 and mbull and l_px <= e20 and c_px > e20 and c_px > o_px:
+                        direction, sl_dist, tp_rr = "LONG", max(atr * 2.0, c_px * 0.012), 2.5
+                    elif e20 < e50 < e200 and mbear and h_px >= e20 and c_px < e20 and c_px < o_px:
+                        direction, sl_dist, tp_rr = "SHORT", max(atr * 2.0, c_px * 0.012), 2.5
+
+            elif strat_id == "KELTNER_BO":
+                e20_p, atr_p = d["ema20"][i - 1], d["atr"][i - 1]
+                if e20_p is not None and atr_p is not None:
+                    kc_u, kc_l = e20 + 2.0 * atr, e20 - 2.0 * atr
+                    kc_up, kc_lp = e20_p + 2.0 * atr_p, e20_p - 2.0 * atr_p
+                    if c_px > kc_u and d["c"][i - 1] <= kc_up and c_px > e200 and mbull:
+                        direction, sl_dist = "LONG", max(atr * 2.0, c_px * 0.012)
+                    elif c_px < kc_l and d["c"][i - 1] >= kc_lp and c_px < e200 and mbear:
+                        direction, sl_dist = "SHORT", max(atr * 2.0, c_px * 0.012)
+
+            elif strat_id == "MACD_CROSS":
+                m_now, s_now = d["macd"][i], d["macd_sig"][i]
+                m_prv, s_prv = d["macd"][i - 1], d["macd_sig"][i - 1]
+                if None not in (m_now, s_now, m_prv, s_prv) and adx > 18.0:
+                    if m_now > s_now and m_prv <= s_prv and c_px > e200 and mbull:
+                        direction, sl_dist = "LONG", max(atr * 2.0, c_px * 0.012)
+                    elif m_now < s_now and m_prv >= s_prv and c_px < e200 and mbear:
+                        direction, sl_dist = "SHORT", max(atr * 2.0, c_px * 0.012)
+
+            elif strat_id == "RSI_RECLAIM":
+                rsi_p = d["rsi"][i - 1]
+                if (not btc_crash) and rsi_p < 35.0 and rsi >= 35.0 and c_px > e200:
+                    direction, sl_dist, tp_rr = "LONG", max(atr * 2.5, c_px * 0.015), 2.0
+                elif (not btc_pump) and rsi_p > 65.0 and rsi <= 65.0 and c_px < e200:
+                    direction, sl_dist, tp_rr = "SHORT", max(atr * 2.5, c_px * 0.015), 2.0
+
+            elif strat_id == "ZSCORE_REV":
+                z_v = d["z50"][i]
+                if z_v is not None:
+                    if (not btc_crash) and z_v < -2.0 and c_px > e200:
+                        direction, sl_dist = "LONG", max(atr * 3.0, c_px * 0.015)
+                    elif (not btc_pump) and z_v > 2.0 and c_px < e200:
+                        direction, sl_dist = "SHORT", max(atr * 3.0, c_px * 0.015)
+
+            elif strat_id == "ADX_ATR_BO":
+                hh, ll = d["hh20_prev"][i], d["ll20_prev"][i]
+                if hh is not None and ll is not None and adx > 20.0 and adx > d["adx"][i - 1]:
+                    if c_px > hh and c_px > e200 and mbull:
+                        direction, sl_dist = "LONG", max(atr * 2.5, c_px * 0.015)
+                    elif c_px < ll and c_px < e200 and mbear:
+                        direction, sl_dist = "SHORT", max(atr * 2.5, c_px * 0.015)
+
+            if direction:
+                cands.append((d["quant"][i], sym, direction, c_px, sl_dist, tp_rr))
+
+        # 4. EKSEKUSI KANDIDAT QUANT TERTINGGI HINGGA KAPASITAS SLOT PENUH
+        if cands:
+            cands.sort(key=lambda x: -x[0])
+            risk_pct = 0.08 if strat_id == "BB_2LAYER" else 0.03
+            for _, sym, direction, c_px, sl_dist, tp_rr in cands:
+                if len(open_pos) >= max_slots:
+                    break
+                sized = _size_order(sym, c_px, sl_dist, risk_pct, dd_mult, max_slots)
+                if not sized:
+                    continue
+                lev, eff_sl, notional = sized
+                sl_px = (c_px - eff_sl) if direction == "LONG" else (c_px + eff_sl)
+                tp_px = None
+                if tp_rr is not None:
+                    tp_px = (c_px + eff_sl * tp_rr) if direction == "LONG" else (c_px - eff_sl * tp_rr)
+                open_pos[sym] = {
+                    "d": direction, "e1": c_px, "avg": c_px, "sl": sl_px, "tp": tp_px,
+                    "peak_px": c_px, "layers": 1, "notional": notional, "lev": lev
+                }
+
+    tp = sum(1 for x in trades_log if x["status"] == "TP")
+    sl = sum(1 for x in trades_log if x["status"] == "SL")
+    tot = tp + sl
+    wr = (tp / tot * 100.0) if tot > 0 else 0.0
+    gw = sum(x["pnl_usd"] for x in trades_log if x["pnl_usd"] > 0)
+    gl = abs(sum(x["pnl_usd"] for x in trades_log if x["pnl_usd"] < 0))
+    pf = (gw / gl) if gl > 0 else 0.0
+    growth = (eq - INITIAL_CAPITAL) / INITIAL_CAPITAL * 100.0
+    return {
+        "tot": tot, "wr": wr, "pf": pf, "max_sl": max_sl,
+        "max_dd": max_dd, "eq": eq, "growth": growth,
+        "s3": "YA" if slot3_triggered else "TIDAK",
+    }
+
+# ==============================================================================
+# 4. EKSEKUSI & LAPORAN RINGKAS KE GITHUB SUMMARY
+# ==============================================================================
+def main():
+    end_ms = int(time.time() * 1000)
+    max_start_ms = end_ms - MAX_DAYS * 24 * 3_600_000
+    print(f"🏁 AUDIT 6 KANDIDAT STRATEGI BARU (1H & 4H) + 3 BENCHMARK (Top 7 | Full 2 -> 3 Slot @ $30 | 10x)...")
+
+    specs = fetch_instrument_specs()
+    data_map = {}
+    for sym in FETCH_COINS:
+        print(f"  ⬇️ Mengambil data {sym} (4H & 1H)...")
+        k4 = fetch_klines_range(sym, 240, max_start_ms - 220 * 14_400_000, end_ms)
+        k1 = fetch_klines_range(sym, 60, max_start_ms - 220 * 3_600_000, end_ms)
+        if k4 and k1:
+            data_map[sym] = {"1H": precompute_tf(k1), "4H": precompute_tf(k4)}
+
+    if not data_map:
+        raise SystemExit("❌ Gagal mengambil data Bybit. Cek BYBIT_API_BASE & RELAY_SECRET.")
+
+    benchmarks = [
+        ("BB_2LAYER",  "1H", "Benchmark 1: 2-Layer BB (1H — Full Slot)"),
+        ("SUPERTREND", "1H", "Benchmark 2: Supertrend 1H Aligned 4H (Full Slot)"),
+        ("SUPERTREND", "4H", "Benchmark 3: Supertrend 4H Makro (Full Slot)"),
+    ]
+    candidates = [
+        ("EMA_PULLBACK", "1. EMA Trend Pullback"),
+        ("KELTNER_BO",   "2. Keltner Channel Breakout"),
+        ("MACD_CROSS",   "3. MACD Momentum Cross"),
+        ("RSI_RECLAIM",  "4. RSI Reclaim Confirmation"),
+        ("ZSCORE_REV",   "5. Z-Score Swing Reversion"),
+        ("ADX_ATR_BO",   "6. ADX-Filtered ATR Breakout"),
+    ]
+
+    s90 = end_ms - 90 * 24 * 3_600_000
+    s180 = end_ms - 180 * 24 * 3_600_000
+    s360 = end_ms - MAX_DAYS * 24 * 3_600_000
+
+    def _eval_row(sid, tf, label):
+        r90 = run_strategy_sim(data_map, specs, s90, sid, tf)
+        r180 = run_strategy_sim(data_map, specs, s180, sid, tf)
+        r360 = run_strategy_sim(data_map, specs, s360, sid, tf)
+        lolos = (r360["growth"] > 0.0) and (r360["pf"] >= 1.10) and (r360["tot"] >= 15)
+        badge = "✅ LOLOS" if lolos else "❌ GUGUR"
+        row = (
+            f"| **{label}** | {r360['tot']} | {r360['s3']} | {r360['wr']:.1f}% | **{r360['pf']:.2f}** | "
+            f"{r360['max_sl']}x | -{r360['max_dd']:.1f}% | {r90['growth']:+.1f}% | "
+            f"{r180['growth']:+.1f}% | **${r360['eq']:.2f} ({r360['growth']:+.1f}%)** | {badge} |"
+        )
+        return row, lolos, r360
+
+    header = (
+        "| Strategi | Trd 360H | Slot3 | WR | PF | Max SL | Max DD | 90H | 180H | 360H (Saldo/Growth) | Status |\n"
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |"
+    )
+
+    lines = [f"## 🧪 AUDIT PENYISIHAN KANDIDAT BARU: 1H vs 4H (Top 7 | Full 2 -> 3 Slot @ `$30` | Modal `${INITIAL_CAPITAL:.2f}` | `10x`)"]
+    winners = []
+
+    lines.append("\n### A. Benchmark 3 Strategi Terbukti (Pembanding)")
+    lines.append(header)
+    for sid, tf, lbl in benchmarks:
+        row, lolos, r360 = _eval_row(sid, tf, lbl)
+        lines.append(row)
+
+    lines.append("\n### B. 6 Kandidat Baru — Timeframe `1H` (Aligned Makro 4H)")
+    lines.append(header)
+    for sid, lbl in candidates:
+        row, lolos, r360 = _eval_row(sid, "1H", f"{lbl} (`1H`)")
+        lines.append(row)
+        if lolos:
+            winners.append((f"{lbl} (`1H`)", r360))
+
+    lines.append("\n### C. 6 Kandidat Baru — Timeframe `4H`")
+    lines.append(header)
+    for sid, lbl in candidates:
+        row, lolos, r360 = _eval_row(sid, "4H", f"{lbl} (`4H`)")
+        lines.append(row)
+        if lolos:
+            winners.append((f"{lbl} (`4H`)", r360))
+
+    lines.append("\n### 🏆 Rekap Kandidat Baru yang Lolos 1 Tahun (`Growth > 0%`, `PF >= 1.10`, `>= 15 Trade`)")
+    if winners:
+        winners.sort(key=lambda x: -x[1]["growth"])
+        for idx, (name, r) in enumerate(winners, 1):
+            lines.append(f"{idx}. **{name}** — Growth `{r['growth']:+.1f}%` (`${r['eq']:.2f}`), WR `{r['wr']:.1f}%`, PF `{r['pf']:.2f}`, Max DD `-{r['max_dd']:.1f}%`, Slot3: `{r['s3']}`")
+    else:
+        lines.append("- Belum ada kandidat baru yang memenuhi kriteria ketat 1 tahun.")
+
+    report = "\n".join(lines)
+    print("\n" + report)
+    summary_path = os.getenv("GITHUB_STEP_SUMMARY", "").strip()
+    if summary_path:
+        with open(summary_path, "a", encoding="utf-8") as f:
+            f.write(report + "\n")
+
+if __name__ == "__main__":
+    main()
