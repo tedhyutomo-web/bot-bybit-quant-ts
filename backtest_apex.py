@@ -7,7 +7,7 @@ import urllib.parse
 import urllib.request
 
 # ==============================================================================
-# BACKTEST VARIASI REM RISIKO SKENARIO 2 vs APEX V5 (1H & 4H)
+# DUEL FINAL: TIERED DD + STREAK BRAKE (MURNI) & UJI MIN 3 vs MIN 4 GERBANG
 # ==============================================================================
 # - Pool Koin    : Top 7 (NEAR, ETH, SUI, XRP, BNB, LINK, AVAX) + BTC Filter
 # - Modal Awal   : $14.50 | Lev 10x | Zero Look-Ahead (Closed 1H & 4H)
@@ -42,7 +42,7 @@ STRATEGIES_7 = [
 # 1. FETCH DATA BYBIT V5 VIA RELAY
 # ==============================================================================
 def _headers():
-    h = {"Accept": "application/json", "User-Agent": "ApexRiskBrakeTest/1.0"}
+    h = {"Accept": "application/json", "User-Agent": "ApexFinalDuel/1.0"}
     if RELAY_SECRET:
         h["x-relay-secret"] = RELAY_SECRET
     return h
@@ -275,12 +275,12 @@ def precompute_tf(kl):
     }
 
 # ==============================================================================
-# 3. EVALUATOR SINYAL BENCHMARK (APEX V5 1H & 4H) & 7 GERBANG VOTING (S2)
+# 3. EVALUATOR SINYAL BENCHMARK APEX V5 & 7 GERBANG VOTING
 # ==============================================================================
-def eval_apex_engine(strat_id, d1, d4, i1, i4, is_new_4h, btc_crash, btc_pump):
+def eval_apex_engine(strat_id, d1, d4, i1, i4, btc_crash, btc_pump):
     c1, atr1, e200_1, rsi1 = d1["c"][i1], d1["atr"][i1], d1["ema200"][i1], d1["rsi"][i1]
-    c4, atr4, e200_4 = d4["c"][i4], d4["atr"][i4], d4["ema200"][i4]
-    if any(x is None for x in (atr1, e200_1, atr4, e200_4)):
+    c4, e200_4 = d4["c"][i4], d4["ema200"][i4]
+    if any(x is None for x in (atr1, e200_1, e200_4)):
         return None
 
     mbull, mbear = (c4 > e200_4), (c4 < e200_4)
@@ -303,18 +303,9 @@ def eval_apex_engine(strat_id, d1, d4, i1, i4, is_new_4h, btc_crash, btc_pump):
             elif d1["st_dir"][i1] == -1 and d1["st_dir"][i1 - 1] == 1 and c1 < e200_1 and mbear:
                 d, sl_dist = "SHORT", max(abs(c1 - stv), atr1 * 1.5, c1 * 0.01)
 
-    elif strat_id == "ST_4H" and is_new_4h:
-        stv4 = d4["st_val"][i4]
-        if stv4 is not None:
-            if d4["st_dir"][i4] == 1 and d4["st_dir"][i4 - 1] == -1 and mbull:
-                d, sl_dist = "LONG", max(abs(c1 - stv4), atr4 * 1.5, c1 * 0.01)
-            elif d4["st_dir"][i4] == -1 and d4["st_dir"][i4 - 1] == 1 and mbear:
-                d, sl_dist = "SHORT", max(abs(c1 - stv4), atr4 * 1.5, c1 * 0.01)
-
     if not d:
         return None
-    q_rank = d4["quant"][i4] if strat_id == "ST_4H" else d1["quant"][i1]
-    return {"strat": strat_id, "d": d, "px": c1, "sl_dist": sl_dist, "tp_rr": None, "rank": q_rank}
+    return {"strat": strat_id, "d": d, "px": c1, "sl_dist": sl_dist, "rank": d1["quant"][i1]}
 
 
 def eval_gate_2way(strat_id, d1, d4, i1, i4, is_new_4h, btc_crash, btc_pump):
@@ -420,23 +411,16 @@ def eval_gate_2way(strat_id, d1, d4, i1, i4, is_new_4h, btc_crash, btc_pump):
     return None
 
 # ==============================================================================
-# 4. KONFIGURASI 8 SKENARIO UJI (2 BENCHMARK APEX V5 + 6 VARIASI REM RISIKO S2)
+# 4. SKENARIO DUEL FINAL + PEMBUKTIAN MIN 3 vs MIN 4 GATE
 # ==============================================================================
 SCENARIOS = [
-    {"id": "APEX_V5_1H", "label": "0A. Benchmark APEX V5 (M1: BB 1H + M2: ST-1H)",          "kind": "APEX", "m2": "ST_1H"},
-    {"id": "APEX_V5_4H", "label": "0B. Benchmark APEX V5 Tren 4H (M1: BB 1H + M2: ST-4H)",  "kind": "APEX", "m2": "ST_4H"},
-    {"id": "S2_BASE",    "label": "1. S2 Baseline (DD Brake V5 Standar 15% -> 0.5x)",        "kind": "S2",
-     "max_same_dir": 99, "cap_bb_low": False, "tiered_dd": False, "dyn_quorum_dd": None, "streak_cd_h": 0},
-    {"id": "S2_CORR",    "label": "2. S2 + Rem Korelasi (Maks 2 Searah & 1 BB <$30)",       "kind": "S2",
-     "max_same_dir": 2,  "cap_bb_low": True,  "tiered_dd": False, "dyn_quorum_dd": None, "streak_cd_h": 0},
-    {"id": "S2_TIERED",  "label": "3. S2 + Tiered DD Brake (10%/15%+1Slot/20%)",            "kind": "S2",
-     "max_same_dir": 99, "cap_bb_low": False, "tiered_dd": "STRICT", "dyn_quorum_dd": None, "streak_cd_h": 0},
-    {"id": "S2_QUORUM",  "label": "4. S2 + Kuorum Adaptif (DD >= 10% -> Min 4 Gerbang)",    "kind": "S2",
-     "max_same_dir": 99, "cap_bb_low": False, "tiered_dd": False, "dyn_quorum_dd": 0.10, "streak_cd_h": 0},
-    {"id": "S2_STREAK",  "label": "5. S2 + Streak Brake (3x SL -> Jeda 6 Jam & 0.5x Risk)", "kind": "S2",
-     "max_same_dir": 99, "cap_bb_low": False, "tiered_dd": False, "dyn_quorum_dd": None, "streak_cd_h": 6},
-    {"id": "S2_COMBO",   "label": "6. S2 + Combo Seimbang (Korelasi+Tiered+Kuorum+Streak)", "kind": "S2",
-     "max_same_dir": 2,  "cap_bb_low": True,  "tiered_dd": "BALANCED", "dyn_quorum_dd": 0.12, "streak_cd_h": 4},
+    {"id": "APEX_V5",      "label": "0. Benchmark APEX V5 (M1: BB 1H + M2: ST-1H)",               "kind": "APEX"},
+    {"id": "S2_TIERED_3",  "label": "1. #3 Tiered DD Brake Murni (Min 3 Gate)",                   "kind": "S2", "min_q": 3, "tiered_dd": True,  "streak_cd_h": 0},
+    {"id": "S2_STREAK_3",  "label": "2. #5 Streak Brake 6H Murni (Min 3 Gate)",                   "kind": "S2", "min_q": 3, "tiered_dd": False, "streak_cd_h": 6},
+    {"id": "S2_TS6_3",     "label": "3. DUEL A: #3 Tiered DD + #5 Streak 6H (Min 3 Gate)",        "kind": "S2", "min_q": 3, "tiered_dd": True,  "streak_cd_h": 6},
+    {"id": "S2_TS4_3",     "label": "4. DUEL B: #3 Tiered DD + #5 Streak 4H (Min 3 Gate)",        "kind": "S2", "min_q": 3, "tiered_dd": True,  "streak_cd_h": 4},
+    {"id": "S2_TIERED_4",  "label": "5. UJI 4 GATE: #3 Tiered DD Murni (Min 4 Gate)",             "kind": "S2", "min_q": 4, "tiered_dd": True,  "streak_cd_h": 0},
+    {"id": "S2_TS6_4",     "label": "6. UJI 4 GATE: #3 Tiered DD + #5 Streak 6H (Min 4 Gate)",    "kind": "S2", "min_q": 4, "tiered_dd": True,  "streak_cd_h": 6},
 ]
 
 # ==============================================================================
@@ -460,6 +444,7 @@ def run_sim(data_map, specs, start_ms, cfg):
     streak_half_risk = False
     open_pos = {}
     trades_log = []
+    gate_stats = {sid: {"n": 0, "tp": 0, "pnl": 0.0} for sid, _ in STRATEGIES_7}
 
     def _open_trade(sym, strat_id, d, px, sl_dist, tp_rr, risk_mult, margin_slot_div):
         sp = specs.get(sym, {"min_qty": 0.0, "min_notional": MIN_ORDER_USD, "max_lev": 25})
@@ -486,7 +471,7 @@ def run_sim(data_map, specs, start_ms, cfg):
         }
         return True
 
-    def _record_close(pnl_usd, cur_ts):
+    def _record_close(strat_id, pnl_usd, cur_ts):
         nonlocal eq, peak, max_dd, max_sl, cur_sl, cooldown_until_ts, streak_half_risk
         eq = max(0.01, eq + pnl_usd)
         if eq > peak:
@@ -506,7 +491,11 @@ def run_sim(data_map, specs, start_ms, cfg):
         else:
             cur_sl = 0
             streak_half_risk = False
-        trades_log.append({"status": status, "pnl_usd": pnl_usd})
+        trades_log.append({"strat": strat_id, "status": status, "pnl_usd": pnl_usd})
+        gate_stats[strat_id]["n"] += 1
+        gate_stats[strat_id]["pnl"] += pnl_usd
+        if status == "TP":
+            gate_stats[strat_id]["tp"] += 1
 
     for ts in all_ts:
         # 1. KELOLA POSISI TERBUKA
@@ -546,7 +535,7 @@ def run_sim(data_map, specs, start_ms, cfg):
                     entry_fee = 0.00055 if pos["layers"] == 1 else 0.000375
                     exit_fee = 0.00055 if hit_sl else 0.0002
                     pnl_usd = active_notional * (pnl_pct - entry_fee - exit_fee)
-                    _record_close(max(-(active_notional / pos["lev"]), pnl_usd), ts)
+                    _record_close(sid, max(-(active_notional / pos["lev"]), pnl_usd), ts)
                     del open_pos[sym]
                 continue
 
@@ -572,7 +561,7 @@ def run_sim(data_map, specs, start_ms, cfg):
             if exit_px is not None:
                 pnl_pct = ((exit_px - pos["e1"]) / pos["e1"]) if is_long else ((pos["e1"] - exit_px) / pos["e1"])
                 pnl_usd = pos["notional"] * (pnl_pct - 0.00055 - exit_fee)
-                _record_close(max(-(pos["notional"] / pos["lev"]), pnl_usd), ts)
+                _record_close(sid, max(-(pos["notional"] / pos["lev"]), pnl_usd), ts)
                 del open_pos[sym]
 
         # 2. KAPASITAS SLOT DINAMIS (2 -> 3 @ $30 -> 4 @ $50) & REM RISIKO
@@ -586,24 +575,16 @@ def run_sim(data_map, specs, start_ms, cfg):
         allowed_slots = base_slots
         risk_mult = 0.5 if cur_dd >= 0.15 else 1.0
 
-        # Terapkan Tiered DD Brake jika aktif
-        t_mode = cfg.get("tiered_dd", False)
-        if t_mode == "STRICT":
+        # Tiered DD Brake (#3)
+        if cfg.get("tiered_dd", False):
             if cur_dd >= 0.20:
                 risk_mult, allowed_slots = 0.35, 1
             elif cur_dd >= 0.15:
                 risk_mult, allowed_slots = 0.50, 1
             elif cur_dd >= 0.10:
                 risk_mult = 0.70
-        elif t_mode == "BALANCED":
-            if cur_dd >= 0.20:
-                risk_mult, allowed_slots = 0.35, 1
-            elif cur_dd >= 0.15:
-                risk_mult, allowed_slots = 0.50, min(base_slots, 2)
-            elif cur_dd >= 0.10:
-                risk_mult = 0.70
 
-        # Terapkan Streak Brake jika aktif
+        # Streak Brake (#5)
         if cfg.get("streak_cd_h", 0) > 0:
             if ts < cooldown_until_ts:
                 continue
@@ -621,10 +602,9 @@ def run_sim(data_map, specs, start_ms, cfg):
                 btc_crash, btc_pump = (chg <= -0.025), (chg >= 0.025)
 
         # ----------------------------------------------------------------------
-        # MODE BENCHMARK: APEX V5 (1H atau 4H TREN)
+        # MODE BENCHMARK: APEX V5 (1H)
         # ----------------------------------------------------------------------
         if cfg["kind"] == "APEX":
-            m2_sid = cfg["m2"]
             if base_slots == 2:
                 m1_max, m2_max = 1, 1
             elif base_slots == 3:
@@ -633,7 +613,7 @@ def run_sim(data_map, specs, start_ms, cfg):
                 m1_max, m2_max = 2, 2
 
             m1_open = sum(1 for p in open_pos.values() if p["strat"] == "BB_1H")
-            m2_open = sum(1 for p in open_pos.values() if p["strat"] == m2_sid)
+            m2_open = sum(1 for p in open_pos.values() if p["strat"] == "ST_1H")
 
             if m1_open < m1_max:
                 cands = []
@@ -647,7 +627,7 @@ def run_sim(data_map, specs, start_ms, cfg):
                     i4 = bisect.bisect_right(d4["t"], ts - 10_800_000) - 1
                     if i4 < 205:
                         continue
-                    res = eval_apex_engine("BB_1H", d1, d4, i1, i4, False, btc_crash, btc_pump)
+                    res = eval_apex_engine("BB_1H", d1, d4, i1, i4, btc_crash, btc_pump)
                     if res:
                         cands.append((res["rank"], sym, res))
                 cands.sort(key=lambda x: -x[0])
@@ -669,26 +649,21 @@ def run_sim(data_map, specs, start_ms, cfg):
                     i4 = bisect.bisect_right(d4["t"], ts - 10_800_000) - 1
                     if i4 < 205:
                         continue
-                    is_new_4h = (d4["t"][i4] == ts - 10_800_000)
-                    res = eval_apex_engine(m2_sid, d1, d4, i1, i4, is_new_4h, btc_crash, btc_pump)
+                    res = eval_apex_engine("ST_1H", d1, d4, i1, i4, btc_crash, btc_pump)
                     if res:
                         cands.append((res["rank"], sym, res))
                 cands.sort(key=lambda x: -x[0])
                 for _, sym, r in cands:
                     if m2_open >= m2_max or len(open_pos) >= allowed_slots:
                         break
-                    if _open_trade(sym, m2_sid, r["d"], r["px"], r["sl_dist"], None, risk_mult, base_slots):
+                    if _open_trade(sym, "ST_1H", r["d"], r["px"], r["sl_dist"], None, risk_mult, base_slots):
                         m2_open += 1
 
         # ----------------------------------------------------------------------
-        # MODE SKENARIO 2: 7 GERBANG VOTING 2 ARAH + VARIASI REM RISIKO
+        # MODE SKENARIO 2: 7 GERBANG VOTING (MIN 3 vs MIN 4 GATE)
         # ----------------------------------------------------------------------
         else:
-            q_dd = cfg.get("dyn_quorum_dd")
-            min_quorum = 4 if (q_dd is not None and cur_dd >= q_dd) else 3
-            max_same_dir = cfg.get("max_same_dir", 99)
-            cap_bb_low = cfg.get("cap_bb_low", False)
-
+            min_quorum = cfg.get("min_q", 3)
             voted_cands = []
             for sym in COINS_7:
                 if sym in open_pos or sym not in data_map:
@@ -732,14 +707,6 @@ def run_sim(data_map, specs, start_ms, cfg):
             for _, sym, c_px, bg in voted_cands:
                 if len(open_pos) >= allowed_slots:
                     break
-                # Cek Rem Korelasi Arah & Batas BB < $30
-                same_dir_open = sum(1 for p in open_pos.values() if p["d"] == bg["d"])
-                if same_dir_open >= max_same_dir:
-                    continue
-                if cap_bb_low and bg["strat"] == "BB_1H" and eq < SLOT_3_THRESHOLD:
-                    if sum(1 for p in open_pos.values() if p["strat"] == "BB_1H") >= 1:
-                        continue
-
                 _open_trade(sym, bg["strat"], bg["d"], c_px, bg["sl_dist"], bg["tp_rr"], risk_mult, base_slots)
 
     tp = sum(1 for x in trades_log if x["status"] == "TP")
@@ -752,7 +719,7 @@ def run_sim(data_map, specs, start_ms, cfg):
     growth = (eq - INITIAL_CAPITAL) / INITIAL_CAPITAL * 100.0
     return {
         "tot": tot, "wr": wr, "pf": pf, "max_sl": max_sl, "max_dd": max_dd,
-        "eq": eq, "growth": growth, "max_slot": max_slot_reached,
+        "eq": eq, "growth": growth, "max_slot": max_slot_reached, "gate_stats": gate_stats,
     }
 
 # ==============================================================================
@@ -761,7 +728,7 @@ def run_sim(data_map, specs, start_ms, cfg):
 def main():
     end_ms = int(time.time() * 1000)
     max_start_ms = end_ms - MAX_DAYS * 24 * 3_600_000
-    print(f"🏁 UJI VARIASI REM RISIKO S2 vs APEX V5 (1H & 4H) | Slot 2 -> 3 @ $30 -> 4 @ $50...")
+    print("🏁 DUEL FINAL: #3 TIERED DD + #5 STREAK BRAKE & UJI MIN 3 vs MIN 4 GATE...")
 
     specs = fetch_instrument_specs()
     data_map = {}
@@ -785,7 +752,7 @@ def main():
 
     h_max = horizons[-1]
     lines = [
-        f"## 🛡️ UJI VARIASI REM RISIKO S2 vs APEX V5 (1H & 4H) — Slot `2 -> 3 @ $30 -> 4 @ $50` (`10x`)",
+        f"## 🏆 DUEL FINAL: TIERED DD + STREAK BRAKE & MIN 3 vs MIN 4 GATE (Slot `2 -> 3 @ $30 -> 4 @ $50` | `10x`)",
         "",
         f"### 1. Ringkasan Performa Utama ({h_max} Hari + Growth Multi-Horizon)",
         "| Skenario | Trd | MaxSlot | WR | PF | Max SL | Max DD | 90H | 180H | 270H | 360H (Saldo / Growth) |",
@@ -817,6 +784,19 @@ def main():
             else:
                 cols.append("-")
         lines.append(f"| **{cfg['label']}** | {cols[0]} | {cols[1]} | {cols[2]} | {cols[3]} |")
+
+    lines.append(f"\n### 3. Perbandingan Kontribusi 7 Gerbang: Min 3 Gate vs Min 4 Gate (DUEL A — {h_max} Hari)")
+    lines.append("| Gerbang Penentu TP/SL | DUEL A Min 3 Gate (Trd / WR / Net PnL) | UJI 4 GATE (Trd / WR / Net PnL) |")
+    lines.append("| :--- | :---: | :---: |")
+    gs3 = results["S2_TS6_3"][h_max]["gate_stats"]
+    gs4 = results["S2_TS6_4"][h_max]["gate_stats"]
+    for sid, label in STRATEGIES_7:
+        a, b = gs3[sid], gs4[sid]
+        wa = (a["tp"] / a["n"] * 100.0) if a["n"] > 0 else 0.0
+        wb = (b["tp"] / b["n"] * 100.0) if b["n"] > 0 else 0.0
+        lines.append(
+            f"| **{label}** | `{a['n']}x` ({wa:.1f}% / `${a['pnl']:+.2f}`) | `{b['n']}x` ({wb:.1f}% / `${b['pnl']:+.2f}`) |"
+        )
 
     report = "\n".join(lines)
     print("\n" + report)
