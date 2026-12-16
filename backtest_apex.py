@@ -3,33 +3,39 @@ import time
 import math
 import json
 import bisect
+import random
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 
 # ==============================================================================
-# UJI KUANTITATIF GABUNGAN (720 HARI / 2 TAHUN — ZERO LOOK-AHEAD):
-#   BAGIAN 1: 5 DETEKTOR PEMBALIKAN ARAH UNTUK TP DINAMIS ST-1H/ST-4H
-#             (DIUJI PADA MODAL SAAT INI $14.50 -> APEX V6 ASLI & APEX V5)
-#   BAGIAN 2: AUDIT JUMLAH SLOT IDEAL (2/3/4/5 SLOT) DI MODAL $50 & $100
-#             (APEX V6 ASLI — ALL-TIME PEAK + STREAK BRAKE 6H)
+# UJI KUANTITATIF KOMPREHENSIF — 4 METODE UJI STANDAR APEX V6 (720 HARI / 2 THN)
 # ==============================================================================
-# - Pool Koin    : Top 7 (NEAR, ETH, SUI, XRP, BNB, LINK, AVAX) + BTC Filter
-# - Leverage     : 10x Isolated | Zero Look-Ahead (Closed Candle 1H & 4H)
-# - Gerbang TP   : Detektor Pembalikan aktif saat posisi ST pernah mencapai >= +2.0R
+# 4 Metode Pengujian Wajib untuk Setiap Skenario:
+#   1. Out-of-Sample (Tahun 1 OOS vs Tahun 2 IS vs Full 2 Tahun Non-Stop)
+#   2. Walk-Forward Per Kuartal (7-8 Blok x 90 Hari — Reset Modal $14.50)
+#   3. Rolling Start-Date Test (12 Titik Start Bulanan x 360 Hari: Pos/Med/WorstDD)
+#   4. Monte Carlo 2.000x (Order-Shuffle DD/SL + Bootstrap 1 Thn Prob Profit)
+#
+# 3 Grup Pengujian (Modal Riil $14.50 | Lev 10x | APEX V6 Asli All-Time Peak):
+#   - UJI A (T0..T6): Kalibrasi Gerbang Detektor TP (BB Exhaustion & Chandelier + Partial 2.5R)
+#   - UJI B (S0..S3): Validasi Tangga 5 Slot dari Modal Riil $14.50
+#   - UJI C (P0..P4): 4 Varian Manajemen Profit & Trailing SL (st_val, Stepped R-Lock,
+#                     Partial TP 50% Ekstrem, & BTC Counter-Shock Tightener)
+# + Evaluasi Otomatis 4 Kriteria Lulus (Anti Jebakan Path-Dependency)
 # ==============================================================================
 
 BYBIT_BASE = os.getenv("BYBIT_API_BASE", "https://api.bybit.com").rstrip("/")
 RELAY_SECRET = os.getenv("RELAY_SECRET", "").strip()
 TOTAL_DAYS = max(720, int(os.getenv("STRESS_DAYS", "720")))
+MC_RUNS = int(os.getenv("MC_RUNS", "2000"))
 
 COINS_7 = ["NEARUSDT", "ETHUSDT", "SUIUSDT", "XRPUSDT", "BNBUSDT", "LINKUSDT", "AVAXUSDT"]
 FETCH_COINS = sorted(set(COINS_7 + ["BTCUSDT"]))
 
-CUR_CAPITAL = 14.50
+INIT_CAP = 14.50
 MIN_ORDER_USD = 5.0
 LEVERAGE = 10
-REVERSAL_GATE_R = 2.0  # Detektor pembalikan baru mengambil alih setelah profit >= +2.0R
 
 STRATEGIES_7 = [
     ("BB_1H",     "2-Layer BB (1H)"),
@@ -41,30 +47,34 @@ STRATEGIES_7 = [
     ("ZSCORE_4H", "Z-Score Reversion (4H)"),
 ]
 
-EXIT_SCENARIOS = [
-    {"id": "BASE",       "label": "0. Baseline: ST(10, 3.0) Flip Standar"},
-    {"id": "FAST_ST",    "label": "1. Gate >=2R -> Fast Supertrend (7, 1.8)"},
-    {"id": "CHANDELIER", "label": "2. Gate >=2R -> Chandelier (1.8 x ATR14)"},
-    {"id": "PSAR",       "label": "3. Gate >=2R -> Parabolic SAR (0.02, 0.2)"},
-    {"id": "EMA9",       "label": "4. Gate >=2R -> Fast EMA 9 Reclaim"},
-    {"id": "BB_EXHAUST", "label": "5. Gate >=2R -> BB Exhaustion + RSI Hook"},
+SLOT_DEFAULT = {"s3": 30.0, "s4": 50.0, "s5": 1e9}
+
+# --- UJI A: Kalibrasi Gerbang Detektor TP (T0..T6) ---
+SCENARIOS_A = [
+    {"id": "T0", "label": "T0. Baseline: ST(10, 3.0) Flip Standar",                "exit_mode": "BASE",       "gate_r": 99.0, "partial_rev": False, "mgmt": "NONE",        "slots": SLOT_DEFAULT},
+    {"id": "T1", "label": "T1. BB Exhaustion + RSI Hook (>= +3.0R)",               "exit_mode": "BB_EXHAUST", "gate_r": 3.0,  "partial_rev": False, "mgmt": "NONE",        "slots": SLOT_DEFAULT},
+    {"id": "T2", "label": "T2. BB Exhaustion + RSI Hook (>= +3.5R)",               "exit_mode": "BB_EXHAUST", "gate_r": 3.5,  "partial_rev": False, "mgmt": "NONE",        "slots": SLOT_DEFAULT},
+    {"id": "T3", "label": "T3. BB Exhaustion + RSI Hook (>= +4.0R)",               "exit_mode": "BB_EXHAUST", "gate_r": 4.0,  "partial_rev": False, "mgmt": "NONE",        "slots": SLOT_DEFAULT},
+    {"id": "T4", "label": "T4. Chandelier 1.8xATR14 (>= +3.0R)",                   "exit_mode": "CHANDELIER", "gate_r": 3.0,  "partial_rev": False, "mgmt": "NONE",        "slots": SLOT_DEFAULT},
+    {"id": "T5", "label": "T5. Chandelier 1.8xATR14 (>= +3.5R)",                   "exit_mode": "CHANDELIER", "gate_r": 3.5,  "partial_rev": False, "mgmt": "NONE",        "slots": SLOT_DEFAULT},
+    {"id": "T6", "label": "T6. Partial Exit 50% BB+RSI (>= +2.5R) + 50% ST",       "exit_mode": "BB_EXHAUST", "gate_r": 2.5,  "partial_rev": True,  "mgmt": "NONE",        "slots": SLOT_DEFAULT},
 ]
 
-SLOT_SCENARIOS_50 = [
-    {"id": "A1_FIX_2S",    "label": "A1. Tetap 2 Slot (Konsentrasi)",                "mode": "FIX",  "s0": 2, "s1": 2, "th": 1e9,   "scale_risk": False},
-    {"id": "A2_FIX_3S",    "label": "A2. Tetap 3 Slot (Kandidat Sweet Spot)",        "mode": "FIX",  "s0": 3, "s1": 3, "th": 1e9,   "scale_risk": False},
-    {"id": "A3_FIX_4S",    "label": "A3. Tetap 4 Slot (Hard Cap 4)",                 "mode": "FIX",  "s0": 4, "s1": 4, "th": 1e9,   "scale_risk": False},
-    {"id": "A4_4TO5_75",   "label": "A4. 4 Slot -> Buka 5 Slot @ $75",               "mode": "STEP", "s0": 4, "s1": 5, "th": 75.0,  "scale_risk": False},
-    {"id": "A5_4TO5_100",  "label": "A5. 4 Slot -> Buka 5 Slot @ $100",              "mode": "STEP", "s0": 4, "s1": 5, "th": 100.0, "scale_risk": False},
-    {"id": "A6_FIX_5S",    "label": "A6. Langsung 5 Slot Penuh",                     "mode": "FIX",  "s0": 5, "s1": 5, "th": 1e9,   "scale_risk": False},
-    {"id": "A7_5S_SCALED", "label": "A7. 4->5 Slot @ $75 (Risk Diskalakan 2.2%/6%)", "mode": "STEP", "s0": 4, "s1": 5, "th": 75.0,  "scale_risk": True},
+# --- UJI B: Validasi Tangga 5 Slot dari Modal Riil $14.50 (S0..S3) ---
+SCENARIOS_B = [
+    {"id": "S0", "label": "S0. 2->3@$30->4@$50 (Hard Cap 4 — Baseline)",           "exit_mode": "BASE", "gate_r": 99.0, "partial_rev": False, "mgmt": "NONE", "slots": {"s3": 30.0, "s4": 50.0, "s5": 1e9}},
+    {"id": "S1", "label": "S1. 2->3@$30->4@$50->5@$75 (Adaptasi A4)",              "exit_mode": "BASE", "gate_r": 99.0, "partial_rev": False, "mgmt": "NONE", "slots": {"s3": 30.0, "s4": 50.0, "s5": 75.0}},
+    {"id": "S2", "label": "S2. 2->3@$30->4@$50->5@$100 (Adaptasi A5)",             "exit_mode": "BASE", "gate_r": 99.0, "partial_rev": False, "mgmt": "NONE", "slots": {"s3": 30.0, "s4": 50.0, "s5": 100.0}},
+    {"id": "S3", "label": "S3. 2->3@$25->4@$45->5@$75 (Percepatan Mikro)",         "exit_mode": "BASE", "gate_r": 99.0, "partial_rev": False, "mgmt": "NONE", "slots": {"s3": 25.0, "s4": 45.0, "s5": 75.0}},
 ]
 
-SLOT_SCENARIOS_100 = [
-    {"id": "B1_FIX_3S",    "label": "B1. Modal $100 — Tetap 3 Slot",                 "mode": "FIX",  "s0": 3, "s1": 3, "th": 1e9,   "scale_risk": False},
-    {"id": "B2_FIX_4S",    "label": "B2. Modal $100 — Tetap 4 Slot (Hard Cap 4)",    "mode": "FIX",  "s0": 4, "s1": 4, "th": 1e9,   "scale_risk": False},
-    {"id": "B3_4TO5_150",  "label": "B3. Modal $100 — 4 Slot -> Buka 5 Slot @ $150", "mode": "STEP", "s0": 4, "s1": 5, "th": 150.0, "scale_risk": False},
-    {"id": "B4_FIX_5S",    "label": "B4. Modal $100 — Langsung 5 Slot Penuh",        "mode": "FIX",  "s0": 5, "s1": 5, "th": 1e9,   "scale_risk": False},
+# --- UJI C: 4 Varian Manajemen Profit / Trailing SL pada ST-1H & ST-4H (P0..P4) ---
+SCENARIOS_C = [
+    {"id": "P0", "label": "P0. Baseline: SL Statis + ST(10, 3.0) Flip",            "exit_mode": "BASE", "gate_r": 99.0, "partial_rev": False, "mgmt": "NONE",        "slots": SLOT_DEFAULT},
+    {"id": "P1", "label": "P1. Dynamic Supertrend Trailing SL (st_val -> Bybit)",  "exit_mode": "BASE", "gate_r": 99.0, "partial_rev": False, "mgmt": "TRAIL_ST",    "slots": SLOT_DEFAULT},
+    {"id": "P2", "label": "P2. Stepped R-Lock (2R->BE+Fee | 3R->1.25R | 4R->2.25R)","exit_mode": "BASE", "gate_r": 99.0, "partial_rev": False, "mgmt": "STEPPED_R", "slots": SLOT_DEFAULT},
+    {"id": "P3", "label": "P3. Partial TP 50% (+3R / BB2.5) + Sisa SL BE",         "exit_mode": "BASE", "gate_r": 99.0, "partial_rev": False, "mgmt": "PARTIAL_3R",  "slots": SLOT_DEFAULT},
+    {"id": "P4", "label": "P4. Partial TP 50% (+3R/BB2.5) + BTC Counter-Shock",    "exit_mode": "BASE", "gate_r": 99.0, "partial_rev": False, "mgmt": "PARTIAL_BTC", "slots": SLOT_DEFAULT},
 ]
 
 
@@ -86,7 +96,7 @@ def percentile(sorted_vals, p):
 # 1. FETCH DATA BYBIT V5 VIA RELAY (720 HARI + WARMUP)
 # ==============================================================================
 def _headers():
-    h = {"Accept": "application/json", "User-Agent": "ApexReversalSlotTest/1.0"}
+    h = {"Accept": "application/json", "User-Agent": "ApexCalib4Method/1.0"}
     if RELAY_SECRET:
         h["x-relay-secret"] = RELAY_SECRET
     return h
@@ -165,7 +175,7 @@ def fetch_instrument_specs():
 
 
 # ==============================================================================
-# 2. INDIKATOR KUANTITATIF (TERMASUK 5 DETEKTOR PEMBALIKAN)
+# 2. INDIKATOR KUANTITATIF (1H & 4H)
 # ==============================================================================
 def ema_series(vals, period):
     n = len(vals)
@@ -291,51 +301,7 @@ def supertrend_series(h, l, c, period=10, mult=3.0):
     return st_dir, st_val
 
 
-def psar_series(h, l, step=0.02, max_af=0.20):
-    """Parabolic SAR standar Wilder -> mengembalikan (psar_dir, psar_val)."""
-    n = len(h)
-    if n < 2:
-        return [0] * n, [None] * n
-    p_dir = [1] * n
-    p_val = [None] * n
-    bull = True
-    af = step
-    ep = h[0]
-    sar = l[0]
-    p_dir[0] = 1
-    p_val[0] = sar
-
-    for i in range(1, n):
-        prev_sar = sar
-        sar = prev_sar + af * (ep - prev_sar)
-        if bull:
-            sar = min(sar, l[i - 1], l[i - 2] if i >= 2 else l[i - 1])
-            if l[i] < sar:
-                bull = False
-                sar = ep
-                ep = l[i]
-                af = step
-            else:
-                if h[i] > ep:
-                    ep = h[i]
-                    af = min(max_af, af + step)
-        else:
-            sar = max(sar, h[i - 1], h[i - 2] if i >= 2 else h[i - 1])
-            if h[i] > sar:
-                bull = True
-                sar = ep
-                ep = h[i]
-                af = step
-            else:
-                if l[i] < ep:
-                    ep = l[i]
-                    af = min(max_af, af + step)
-        p_dir[i] = 1 if bull else -1
-        p_val[i] = sar
-    return p_dir, p_val
-
-
-def precompute_tf(kl, with_exit_inds=False):
+def precompute_tf(kl):
     o, h, l, c, t = kl["o"], kl["h"], kl["l"], kl["c"], kl["t"]
     n = len(c)
     ema20 = ema_series(c, 20)
@@ -364,7 +330,7 @@ def precompute_tf(kl, with_exit_inds=False):
             mean50[i] = m50
             z50[i] = ((c[i] - m50) / s50) if s50 > 1e-12 else 0.0
 
-    out = {
+    return {
         "t": t, "o": o, "h": h, "l": l, "c": c,
         "t_idx": {ts: idx for idx, ts in enumerate(t)},
         "ema20": ema20, "ema50": ema50, "ema200": ema200,
@@ -373,47 +339,11 @@ def precompute_tf(kl, with_exit_inds=False):
         "st_dir": st_dir, "st_val": st_val,
         "mean50": mean50, "z50": z50,
     }
-    if with_exit_inds:
-        st7_dir, st7_val = supertrend_series(h, l, c, 7, 1.8)
-        psar_dir, psar_val = psar_series(h, l, 0.02, 0.20)
-        out["ema9"] = ema_series(c, 9)
-        out["st7_dir"] = st7_dir
-        out["st7_val"] = st7_val
-        out["psar_dir"] = psar_dir
-        out["psar_val"] = psar_val
-    return out
 
 
 # ==============================================================================
-# 3. EVALUATOR SINYAL APEX V5 & APEX V6 (7-GATE) + PRECOMPUTE
+# 3. EVALUATOR 7 GERBANG VOTING (APEX V6) + PRECOMPUTE BTC SHOCK
 # ==============================================================================
-def eval_apex_engine(strat_id, d1, d4, i1, i4, btc_crash, btc_pump):
-    c1, atr1, e200_1, rsi1 = d1["c"][i1], d1["atr"][i1], d1["ema200"][i1], d1["rsi"][i1]
-    c4, e200_4 = d4["c"][i4], d4["ema200"][i4]
-    if any(x is None for x in (atr1, e200_1, e200_4)):
-        return None
-    mbull, mbear = (c4 > e200_4), (c4 < e200_4)
-    d, sl_dist = None, None
-    if strat_id == "BB_1H":
-        mid, std = d1["mid_bb"][i1], d1["std_bb"][i1]
-        if mid is not None and std is not None and std > 1e-12:
-            up2, lo2 = mid + 2.0 * std, mid - 2.0 * std
-            if (not btc_crash) and c1 > e200_1 and c1 < lo2 and rsi1 < 32.0:
-                d, sl_dist = "LONG", max(atr1 * 3.0, c1 * 0.015)
-            elif (not btc_pump) and c1 < e200_1 and c1 > up2 and rsi1 > 68.0:
-                d, sl_dist = "SHORT", max(atr1 * 3.0, c1 * 0.015)
-    elif strat_id == "ST_1H":
-        stv = d1["st_val"][i1]
-        if stv is not None:
-            if d1["st_dir"][i1] == 1 and d1["st_dir"][i1 - 1] == -1 and c1 > e200_1 and mbull:
-                d, sl_dist = "LONG", max(abs(c1 - stv), atr1 * 1.5, c1 * 0.01)
-            elif d1["st_dir"][i1] == -1 and d1["st_dir"][i1 - 1] == 1 and c1 < e200_1 and mbear:
-                d, sl_dist = "SHORT", max(abs(c1 - stv), atr1 * 1.5, c1 * 0.01)
-    if not d:
-        return None
-    return {"strat": strat_id, "d": d, "px": c1, "sl_dist": sl_dist, "rank": d1["quant"][i1]}
-
-
 def eval_gate_2way(strat_id, d1, d4, i1, i4, is_new_4h, btc_crash, btc_pump):
     c1, atr1, e200_1, rsi1 = d1["c"][i1], d1["atr"][i1], d1["ema200"][i1], d1["rsi"][i1]
     c4, atr4, e200_4, rsi4 = d4["c"][i4], d4["atr"][i4], d4["ema200"][i4], d4["rsi"][i4]
@@ -519,7 +449,7 @@ def eval_gate_2way(strat_id, d1, d4, i1, i4, is_new_4h, btc_crash, btc_pump):
 
 def precompute_signals(data_map, all_ts_full):
     btc_1h = data_map["BTCUSDT"]["1H"] if "BTCUSDT" in data_map else None
-    pre_bb, pre_st, pre_s2 = {}, {}, {}
+    pre_s2, btc_flags = {}, {}
 
     for ts in all_ts_full:
         btc_crash, btc_pump = False, False
@@ -528,8 +458,9 @@ def precompute_signals(data_map, all_ts_full):
             if bi is not None and bi >= 4:
                 chg = (btc_1h["c"][bi] - btc_1h["c"][bi - 4]) / btc_1h["c"][bi - 4]
                 btc_crash, btc_pump = (chg <= -0.025), (chg >= 0.025)
+        btc_flags[ts] = (btc_crash, btc_pump)
 
-        bb_list, st_list, s2_list = [], [], []
+        s2_list = []
         for sym in COINS_7:
             if sym not in data_map:
                 continue
@@ -541,13 +472,6 @@ def precompute_signals(data_map, all_ts_full):
             if i4 < 205:
                 continue
             is_new_4h = (d4["t"][i4] == ts - 10_800_000)
-
-            r_bb = eval_apex_engine("BB_1H", d1, d4, i1, i4, btc_crash, btc_pump)
-            if r_bb:
-                bb_list.append((r_bb["rank"], sym, r_bb))
-            r_st = eval_apex_engine("ST_1H", d1, d4, i1, i4, btc_crash, btc_pump)
-            if r_st:
-                st_list.append((r_st["rank"], sym, r_st))
 
             long_v, short_v = [], []
             for sid, _ in STRATEGIES_7:
@@ -574,62 +498,37 @@ def precompute_signals(data_map, all_ts_full):
                 best_gate = win_v[0]
                 s2_list.append((sum(x["score"] for x in win_v), sym, d1["c"][i1], best_gate))
 
-        if bb_list:
-            bb_list.sort(key=lambda x: -x[0])
-            pre_bb[ts] = bb_list
-        if st_list:
-            st_list.sort(key=lambda x: -x[0])
-            pre_st[ts] = st_list
         if s2_list:
             s2_list.sort(key=lambda x: -x[0])
             pre_s2[ts] = s2_list
 
-    return {"bb": pre_bb, "st": pre_st, "s2": pre_s2}
+    return pre_s2, btc_flags
 
 
 # ==============================================================================
-# 4. ENGINE SIMULATOR TERPADU (DETEKTOR PEMBALIKAN TP + AUDIT SLOT)
+# 4. ENGINE SIMULATOR APEX V6 (ZERO LOOK-AHEAD — MENDUKUNG UJI A, B, & C)
 # ==============================================================================
-def get_base_slots(eq, slot_cfg):
-    mode = slot_cfg["mode"]
-    if mode == "DEFAULT_145":
-        if eq >= 50.0:
-            return 4
-        if eq >= 30.0:
-            return 3
-        return 2
-    if mode == "FIX":
-        return slot_cfg["s0"]
-    return slot_cfg["s1"] if eq >= slot_cfg["th"] else slot_cfg["s0"]
+def calc_slots(eq, scfg):
+    if eq >= scfg["s5"]:
+        return 5
+    if eq >= scfg["s4"]:
+        return 4
+    if eq >= scfg["s3"]:
+        return 3
+    return 2
 
 
-def check_reversal_exit(exit_mode, pos, d1, i1):
-    """Mengecek sinyal pembalikan arah 1H setelah posisi ST mencapai >= +2.0R."""
-    if exit_mode == "BASE" or pos["peak_r"] < REVERSAL_GATE_R:
+def check_reversal_exit(exit_mode, gate_r, pos, d1, i1):
+    if exit_mode == "BASE" or pos["peak_r"] < gate_r:
         return False
-
     is_long = pos["d"] == "LONG"
     o, c = d1["o"][i1], d1["c"][i1]
-
-    if exit_mode == "FAST_ST":
-        return (is_long and d1["st7_dir"][i1] == -1) or ((not is_long) and d1["st7_dir"][i1] == 1)
 
     if exit_mode == "CHANDELIER":
         atr1 = d1["atr"][i1]
         if atr1 is None:
             return False
-        if is_long:
-            return c <= (pos["max_fav"] - 1.8 * atr1)
-        return c >= (pos["max_fav"] + 1.8 * atr1)
-
-    if exit_mode == "PSAR":
-        return (is_long and d1["psar_dir"][i1] == -1) or ((not is_long) and d1["psar_dir"][i1] == 1)
-
-    if exit_mode == "EMA9":
-        e9 = d1["ema9"][i1]
-        if e9 is None:
-            return False
-        return (is_long and c < e9) or ((not is_long) and c > e9)
+        return (c <= pos["max_fav"] - 1.8 * atr1) if is_long else (c >= pos["max_fav"] + 1.8 * atr1)
 
     if exit_mode == "BB_EXHAUST":
         mid, std = d1["mid_bb"][i1], d1["std_bb"][i1]
@@ -644,38 +543,41 @@ def check_reversal_exit(exit_mode, pos, d1, i1):
     return False
 
 
-def run_sim(data_map, specs, pre_sig, all_ts_full, start_ms, end_ms,
-            init_cap=14.50, kind="S2", exit_mode="BASE", slot_cfg=None):
-    if slot_cfg is None:
-        slot_cfg = {"mode": "DEFAULT_145", "scale_risk": False}
-
+def run_sim_v6(data_map, specs, pre_s2, btc_flags, all_ts_full, start_ms, end_ms, cfg):
     lo_i = bisect.bisect_left(all_ts_full, start_ms)
     hi_i = bisect.bisect_right(all_ts_full, end_ms)
     window_ts = all_ts_full[lo_i:hi_i]
 
-    eq, peak, max_dd = init_cap, init_cap, 0.0
+    eq, peak, max_dd = INIT_CAP, INIT_CAP, 0.0
     max_sl, cur_sl = 0, 0
-    max_slot_reached = get_base_slots(init_cap, slot_cfg)
+    max_slot_reached = 2
     cooldown_until_ts = 0
     streak_half_risk = False
     open_pos = {}
     trades_log = []
-    sl_timestamps = []
-
+    ret_fracs = []
     st_givebacks = []
-    st_wins_usd = []
-    st_rev_triggers = 0
-    sum_open_slots = 0
-    full_slot_hours = 0
+    st_hits = 0
+
+    exit_mode = cfg["exit_mode"]
+    gate_r = cfg["gate_r"]
+    partial_rev = cfg["partial_rev"]
+    mgmt = cfg["mgmt"]
+    slot_cfg = cfg["slots"]
+
+    def _update_eq(delta_usd):
+        nonlocal eq, peak, max_dd
+        eq = max(0.01, eq + delta_usd)
+        if eq > peak:
+            peak = eq
+        dd = (peak - eq) / peak * 100.0
+        if dd > max_dd:
+            max_dd = dd
 
     def _open_trade(sym, strat_id, d, px, sl_dist, tp_rr, risk_mult, margin_slot_div):
         sp = specs.get(sym, {"min_qty": 0.0, "min_notional": MIN_ORDER_USD, "max_lev": 25})
         eff_lev = min(LEVERAGE, sp["max_lev"])
-        if slot_cfg.get("scale_risk", False) and margin_slot_div >= 5:
-            risk_pct = 0.06 if strat_id == "BB_1H" else 0.022
-        else:
-            risk_pct = 0.08 if strat_id == "BB_1H" else 0.03
-
+        risk_pct = 0.08 if strat_id == "BB_1H" else 0.03
         margin_per_slot = (eq / float(margin_slot_div)) * 0.95
         coin_min_notional = max(sp["min_notional"], sp["min_qty"] * px)
         max_notional = margin_per_slot * float(eff_lev)
@@ -695,26 +597,24 @@ def run_sim(data_map, specs, pre_sig, all_ts_full, start_ms, end_ms,
             "strat": strat_id, "d": d, "e1": px, "avg": px,
             "sl": sl_px, "tp": tp_px, "r_dist": max(eff_sl, 1e-9),
             "max_fav": px, "peak_r": 0.0, "touched_bb": False,
-            "layers": 1, "notional": notional, "lev": eff_lev,
+            "layers": 1, "notional": notional, "min_notional": coin_min_notional,
+            "lev": eff_lev, "partial_done": False, "partial_pnl": 0.0,
+            "eq_open": max(0.01, eq), "used_special": False,
         }
         return True
 
-    def _record_close(pos, exit_px, pnl_usd, cur_ts, via_rev=False):
-        nonlocal eq, peak, max_dd, max_sl, cur_sl, cooldown_until_ts, streak_half_risk, st_rev_triggers
-        eq = max(0.01, eq + pnl_usd)
-        if eq > peak:
-            peak = eq
-        dd = (peak - eq) / peak * 100.0
-        if dd > max_dd:
-            max_dd = dd
+    def _record_final_close(pos, exit_px, rem_pnl, cur_ts):
+        nonlocal max_sl, cur_sl, cooldown_until_ts, streak_half_risk, st_hits
+        _update_eq(rem_pnl)
+        tot_pnl = pos["partial_pnl"] + rem_pnl
+        ret_fracs.append(max(-0.95, tot_pnl / pos["eq_open"]))
 
-        status = "TP" if pnl_usd > 0 else "SL"
+        status = "TP" if tot_pnl > 0 else "SL"
         if status == "SL":
             cur_sl += 1
-            sl_timestamps.append(cur_ts)
             if cur_sl > max_sl:
                 max_sl = cur_sl
-            if kind == "S2" and cur_sl >= 3:
+            if cur_sl >= 3:
                 cooldown_until_ts = max(cooldown_until_ts, cur_ts + 6 * 3_600_000)
                 streak_half_risk = True
         else:
@@ -722,10 +622,8 @@ def run_sim(data_map, specs, pre_sig, all_ts_full, start_ms, end_ms,
             streak_half_risk = False
 
         if pos["strat"] in ("ST_1H", "ST_4H"):
-            if via_rev:
-                st_rev_triggers += 1
-            if pnl_usd > 0:
-                st_wins_usd.append(pnl_usd)
+            if pos["used_special"]:
+                st_hits += 1
             if pos["peak_r"] >= 1.0:
                 is_long = pos["d"] == "LONG"
                 pk_pct = ((pos["max_fav"] - pos["e1"]) / pos["e1"]) if is_long else ((pos["e1"] - pos["max_fav"]) / pos["e1"])
@@ -734,10 +632,12 @@ def run_sim(data_map, specs, pre_sig, all_ts_full, start_ms, end_ms,
                     gb = max(0.0, min(150.0, (pk_pct - rl_pct) / pk_pct * 100.0))
                     st_givebacks.append(gb)
 
-        trades_log.append({"strat": pos["strat"], "status": status, "pnl_usd": pnl_usd})
+        trades_log.append({"status": status, "pnl_usd": tot_pnl})
 
     for ts in window_ts:
-        # 1. KELOLA POSISI TERBUKA
+        btc_crash, btc_pump = btc_flags.get(ts, (False, False))
+
+        # 1. KELOLA POSISI TERBUKA (ZERO LOOK-AHEAD: SL DICEK DULU SEBELUM UPDATE SL BARU)
         for sym in list(open_pos.keys()):
             d1 = data_map[sym]["1H"]
             d4 = data_map[sym]["4H"]
@@ -774,10 +674,20 @@ def run_sim(data_map, specs, pre_sig, all_ts_full, start_ms, end_ms,
                     entry_fee = 0.00055 if pos["layers"] == 1 else 0.000375
                     exit_fee = 0.00055 if hit_sl else 0.0002
                     pnl_usd = active_notional * (pnl_pct - entry_fee - exit_fee)
-                    _record_close(pos, exit_px, max(-(active_notional / pos["lev"]), pnl_usd), ts)
+                    _record_final_close(pos, exit_px, max(-(active_notional / pos["lev"]), pnl_usd), ts)
                     del open_pos[sym]
                 continue
 
+            # A. Cek Hard SL yang sudah aktif dari penutupan candle sebelumnya
+            hit_sl = (l <= pos["sl"]) if is_long else (h >= pos["sl"])
+            if hit_sl:
+                pnl_pct = ((pos["sl"] - pos["e1"]) / pos["e1"]) if is_long else ((pos["e1"] - pos["sl"]) / pos["e1"])
+                pnl_usd = pos["notional"] * (pnl_pct - 0.00055 - 0.00055)
+                _record_final_close(pos, pos["sl"], max(-(pos["notional"] / pos["lev"]), pnl_usd), ts)
+                del open_pos[sym]
+                continue
+
+            # B. Untuk gerbang tren ST_1H / ST_4H -> update tracking puncak & evaluasi exit/manajemen
             if sid in ("ST_1H", "ST_4H"):
                 if is_long and h > pos["max_fav"]:
                     pos["max_fav"] = h
@@ -787,6 +697,7 @@ def run_sim(data_map, specs, pre_sig, all_ts_full, start_ms, end_ms,
                 cur_r = fav_dist / pos["r_dist"]
                 if cur_r > pos["peak_r"]:
                     pos["peak_r"] = cur_r
+
                 mid, std = d1["mid_bb"][i1], d1["std_bb"][i1]
                 if mid is not None and std is not None:
                     if is_long and h >= (mid + 2.0 * std):
@@ -794,107 +705,162 @@ def run_sim(data_map, specs, pre_sig, all_ts_full, start_ms, end_ms,
                     elif (not is_long) and l <= (mid - 2.0 * std):
                         pos["touched_bb"] = True
 
-            hit_sl = (l <= pos["sl"]) if is_long else (h >= pos["sl"])
-            exit_px, exit_fee, via_rev = None, 0.00055, False
+                # UJI C — P3 / P4: Partial TP 50% di +3.0R atau Sentuh Outer BB 2.5 -> Sisa SL ke Breakeven
+                if mgmt in ("PARTIAL_3R", "PARTIAL_BTC") and (not pos["partial_done"]):
+                    hit_3r = pos["peak_r"] >= 3.0
+                    hit_bb25 = False
+                    bb25_px = None
+                    if mid is not None and std is not None:
+                        if is_long and h >= (mid + 2.5 * std):
+                            hit_bb25, bb25_px = True, (mid + 2.5 * std)
+                        elif (not is_long) and l <= (mid - 2.5 * std):
+                            hit_bb25, bb25_px = True, (mid - 2.5 * std)
+                    if (hit_3r or hit_bb25) and (pos["notional"] * 0.5 >= pos["min_notional"]):
+                        if hit_3r:
+                            p_px = (pos["e1"] + 3.0 * pos["r_dist"]) if is_long else (pos["e1"] - 3.0 * pos["r_dist"])
+                        else:
+                            p_px = bb25_px
+                        half_n = pos["notional"] * 0.5
+                        pnl_pct = ((p_px - pos["e1"]) / pos["e1"]) if is_long else ((pos["e1"] - p_px) / pos["e1"])
+                        half_pnl = half_n * (pnl_pct - 0.00055 - 0.0002)
+                        _update_eq(half_pnl)
+                        pos["partial_pnl"] += half_pnl
+                        pos["notional"] -= half_n
+                        pos["partial_done"] = True
+                        pos["used_special"] = True
+                        be_px = (pos["e1"] + 0.15 * pos["r_dist"]) if is_long else (pos["e1"] - 0.15 * pos["r_dist"])
+                        if is_long and be_px > pos["sl"] and be_px < c:
+                            pos["sl"] = be_px
+                        elif (not is_long) and be_px < pos["sl"] and be_px > c:
+                            pos["sl"] = be_px
 
-            if hit_sl:
-                exit_px = pos["sl"]
-            elif sid == "ST_1H":
-                if check_reversal_exit(exit_mode, pos, d1, i1):
-                    exit_px, via_rev = c, True
-                elif (is_long and d1["st_dir"][i1] == -1) or ((not is_long) and d1["st_dir"][i1] == 1):
-                    exit_px = c
-            elif sid == "ST_4H":
-                if check_reversal_exit(exit_mode, pos, d1, i1):
-                    exit_px, via_rev = c, True
-                elif is_new_4h and ((is_long and d4["st_dir"][i4] == -1) or ((not is_long) and d4["st_dir"][i4] == 1)):
-                    exit_px = c
-            elif sid in ("EMA_PB_4H", "RSI_1H", "RSI_4H"):
+                # UJI A — Detektor Pembalikan (Full Exit T1..T5 atau Partial Exit 50% T6)
+                exit_px = None
+                if check_reversal_exit(exit_mode, gate_r, pos, d1, i1):
+                    if partial_rev:
+                        if (not pos["partial_done"]) and (pos["notional"] * 0.5 >= pos["min_notional"]):
+                            half_n = pos["notional"] * 0.5
+                            pnl_pct = ((c - pos["e1"]) / pos["e1"]) if is_long else ((pos["e1"] - c) / pos["e1"])
+                            half_pnl = half_n * (pnl_pct - 0.00055 - 0.00055)
+                            _update_eq(half_pnl)
+                            pos["partial_pnl"] += half_pnl
+                            pos["notional"] -= half_n
+                            pos["partial_done"] = True
+                            pos["used_special"] = True
+                    else:
+                        exit_px = c
+                        pos["used_special"] = True
+
+                # Standard Supertrend Flip Exit
+                if exit_px is None:
+                    if sid == "ST_1H":
+                        if (is_long and d1["st_dir"][i1] == -1) or ((not is_long) and d1["st_dir"][i1] == 1):
+                            exit_px = c
+                    elif sid == "ST_4H":
+                        if is_new_4h and ((is_long and d4["st_dir"][i4] == -1) or ((not is_long) and d4["st_dir"][i4] == 1)):
+                            exit_px = c
+
+                if exit_px is not None:
+                    pnl_pct = ((exit_px - pos["e1"]) / pos["e1"]) if is_long else ((pos["e1"] - exit_px) / pos["e1"])
+                    pnl_usd = pos["notional"] * (pnl_pct - 0.00055 - 0.00055)
+                    _record_final_close(pos, exit_px, max(-(pos["notional"] / pos["lev"]), pnl_usd), ts)
+                    del open_pos[sym]
+                    continue
+
+                # UJI C — Update Trailing / Stepped / BTC Tightener SL di penutupan candle (untuk candle berikutnya)
+                if mgmt == "TRAIL_ST":
+                    stv = d1["st_val"][i1] if sid == "ST_1H" else (d4["st_val"][i4] if is_new_4h else None)
+                    if stv is not None:
+                        if is_long and stv > pos["sl"] and stv < c:
+                            pos["sl"] = stv
+                            pos["used_special"] = True
+                        elif (not is_long) and stv < pos["sl"] and stv > c:
+                            pos["sl"] = stv
+                            pos["used_special"] = True
+
+                elif mgmt == "STEPPED_R":
+                    lock_r = None
+                    if pos["peak_r"] >= 4.0:
+                        lock_r = 2.25
+                    elif pos["peak_r"] >= 3.0:
+                        lock_r = 1.25
+                    elif pos["peak_r"] >= 2.0:
+                        lock_r = 0.15
+                    if lock_r is not None:
+                        cand_sl = (pos["e1"] + lock_r * pos["r_dist"]) if is_long else (pos["e1"] - lock_r * pos["r_dist"])
+                        if is_long and cand_sl > pos["sl"] and cand_sl < c:
+                            pos["sl"] = cand_sl
+                            pos["used_special"] = True
+                        elif (not is_long) and cand_sl < pos["sl"] and cand_sl > c:
+                            pos["sl"] = cand_sl
+                            pos["used_special"] = True
+
+                elif mgmt == "PARTIAL_BTC":
+                    close_r = ((c - pos["e1"]) if is_long else (pos["e1"] - c)) / pos["r_dist"]
+                    atr1 = d1["atr"][i1]
+                    if close_r >= 1.0 and atr1 is not None:
+                        if is_long and btc_crash:
+                            be_px = pos["e1"] + 0.15 * pos["r_dist"]
+                            cand_sl = max(be_px, c - 1.5 * atr1)
+                            if cand_sl > pos["sl"] and cand_sl < c:
+                                pos["sl"] = cand_sl
+                                pos["used_special"] = True
+                        elif (not is_long) and btc_pump:
+                            be_px = pos["e1"] - 0.15 * pos["r_dist"]
+                            cand_sl = min(be_px, c + 1.5 * atr1)
+                            if cand_sl < pos["sl"] and cand_sl > c:
+                                pos["sl"] = cand_sl
+                                pos["used_special"] = True
+                continue
+
+            # C. Gerbang Non-ST (EMA_PB_4H, RSI_1H, RSI_4H, ZSCORE_4H)
+            exit_px, exit_fee = None, 0.0002
+            if sid in ("EMA_PB_4H", "RSI_1H", "RSI_4H"):
                 if pos["tp"] is not None and ((is_long and h >= pos["tp"]) or ((not is_long) and l <= pos["tp"])):
-                    exit_px, exit_fee = pos["tp"], 0.0002
+                    exit_px = pos["tp"]
             elif sid == "ZSCORE_4H":
                 m50 = d4["mean50"][i4]
                 if m50 is not None and ((is_long and h >= m50) or ((not is_long) and l <= m50)):
-                    exit_px, exit_fee = m50, 0.0002
+                    exit_px = m50
 
             if exit_px is not None:
                 pnl_pct = ((exit_px - pos["e1"]) / pos["e1"]) if is_long else ((pos["e1"] - exit_px) / pos["e1"])
                 pnl_usd = pos["notional"] * (pnl_pct - 0.00055 - exit_fee)
-                _record_close(pos, exit_px, max(-(pos["notional"] / pos["lev"]), pnl_usd), ts, via_rev=via_rev)
+                _record_final_close(pos, exit_px, max(-(pos["notional"] / pos["lev"]), pnl_usd), ts)
                 del open_pos[sym]
 
-        # 2. KAPASITAS SLOT & REM RISIKO
-        base_slots = get_base_slots(eq, slot_cfg)
+        # 2. KAPASITAS SLOT & TIERED DD BRAKE ASLI (ALL-TIME PEAK) + STREAK BRAKE 6H
+        base_slots = calc_slots(eq, slot_cfg)
         if base_slots > max_slot_reached:
             max_slot_reached = base_slots
+        if eq < 2.0:
+            continue
 
         cur_dd = (peak - eq) / peak if peak > 0 else 0.0
         allowed_slots = base_slots
-        risk_mult = 0.5 if cur_dd >= 0.15 else 1.0
+        risk_mult = 1.0
+        if cur_dd >= 0.20:
+            risk_mult, allowed_slots = 0.35, 1
+        elif cur_dd >= 0.15:
+            risk_mult, allowed_slots = 0.50, 1
+        elif cur_dd >= 0.10:
+            risk_mult = 0.70
 
-        if kind == "S2":
-            if cur_dd >= 0.20:
-                risk_mult, allowed_slots = 0.35, 1
-            elif cur_dd >= 0.15:
-                risk_mult, allowed_slots = 0.50, 1
-            elif cur_dd >= 0.10:
-                risk_mult = 0.70
+        if ts < cooldown_until_ts:
+            continue
+        if streak_half_risk:
+            risk_mult = min(risk_mult, 0.50)
 
-            if ts < cooldown_until_ts:
-                sum_open_slots += len(open_pos)
-                if len(open_pos) >= base_slots:
-                    full_slot_hours += 1
+        if len(open_pos) >= allowed_slots:
+            continue
+
+        # 3. EKSEKUSI SINYAL 7-GATE
+        for _, sym, c_px, bg in pre_s2.get(ts, ()):
+            if sym in open_pos:
                 continue
-            if streak_half_risk:
-                risk_mult = min(risk_mult, 0.50)
-
-        if eq >= 2.0 and len(open_pos) < allowed_slots:
-            if kind == "APEX":
-                if base_slots == 2:
-                    m1_max, m2_max = 1, 1
-                elif base_slots == 3:
-                    m1_max, m2_max = 2, 1
-                else:
-                    m1_max, m2_max = 2, 2
-                m1_open = sum(1 for p in open_pos.values() if p["strat"] == "BB_1H")
-                m2_open = sum(1 for p in open_pos.values() if p["strat"] == "ST_1H")
-
-                if m1_open < m1_max:
-                    for _, sym, r in pre_sig["bb"].get(ts, ()):
-                        if sym in open_pos:
-                            continue
-                        if m1_open >= m1_max or len(open_pos) >= allowed_slots:
-                            break
-                        if _open_trade(sym, "BB_1H", r["d"], r["px"], r["sl_dist"], None, risk_mult, base_slots):
-                            m1_open += 1
-                if m2_open < m2_max:
-                    for _, sym, r in pre_sig["st"].get(ts, ()):
-                        if sym in open_pos:
-                            continue
-                        if m2_open >= m2_max or len(open_pos) >= allowed_slots:
-                            break
-                        if _open_trade(sym, "ST_1H", r["d"], r["px"], r["sl_dist"], None, risk_mult, base_slots):
-                            m2_open += 1
-            else:
-                for _, sym, c_px, bg in pre_sig["s2"].get(ts, ()):
-                    if sym in open_pos:
-                        continue
-                    if len(open_pos) >= allowed_slots:
-                        break
-                    _open_trade(sym, bg["strat"], bg["d"], c_px, bg["sl_dist"], bg["tp_rr"], risk_mult, base_slots)
-
-        sum_open_slots += len(open_pos)
-        if len(open_pos) >= base_slots:
-            full_slot_hours += 1
-
-    # Hitung klaster SL maksimum dalam jendela 24 jam
-    max_sl_24h = 0
-    left = 0
-    for right in range(len(sl_timestamps)):
-        while sl_timestamps[right] - sl_timestamps[left] > 86_400_000:
-            left += 1
-        if (right - left + 1) > max_sl_24h:
-            max_sl_24h = right - left + 1
+            if len(open_pos) >= allowed_slots:
+                break
+            _open_trade(sym, bg["strat"], bg["d"], c_px, bg["sl_dist"], bg["tp_rr"], risk_mult, base_slots)
 
     tp = sum(1 for x in trades_log if x["status"] == "TP")
     sl = sum(1 for x in trades_log if x["status"] == "SL")
@@ -903,29 +869,176 @@ def run_sim(data_map, specs, pre_sig, all_ts_full, start_ms, end_ms,
     gw = sum(x["pnl_usd"] for x in trades_log if x["pnl_usd"] > 0)
     gl = abs(sum(x["pnl_usd"] for x in trades_log if x["pnl_usd"] < 0))
     pf = (gw / gl) if gl > 0 else (99.0 if gw > 0 else 0.0)
-    growth = (eq - init_cap) / init_cap * 100.0
-
+    growth = (eq - INIT_CAP) / INIT_CAP * 100.0
     avg_gb = (sum(st_givebacks) / len(st_givebacks)) if st_givebacks else 0.0
-    avg_st_win = (sum(st_wins_usd) / len(st_wins_usd)) if st_wins_usd else 0.0
-    n_h = max(1, len(window_ts))
 
     return {
         "tot": tot, "wr": wr, "pf": pf, "max_sl": max_sl, "max_dd": max_dd,
         "eq": eq, "growth": growth, "max_slot": max_slot_reached,
-        "avg_gb": avg_gb, "avg_st_win": avg_st_win, "rev_hits": st_rev_triggers,
-        "avg_slots": sum_open_slots / float(n_h),
-        "full_slot_pct": full_slot_hours / float(n_h) * 100.0,
-        "max_sl_24h": max_sl_24h,
+        "avg_gb": avg_gb, "st_hits": st_hits, "ret_fracs": ret_fracs,
     }
 
 
 # ==============================================================================
-# 5. EKSEKUSI & CETAK LAPORAN LENGKAP KE GITHUB SUMMARY
+# 5. MONTE CARLO (2.000x ORDER SHUFFLE & 2.000x BOOTSTRAP 1 TAHUN)
+# ==============================================================================
+def run_monte_carlo(ret_fracs, n_runs=2000, mode="SHUFFLE", sample_len=None, seed=42):
+    if not ret_fracs:
+        return {"prob_profit": 0.0, "g_p50": 0.0, "g_p5": 0.0, "dd_p95": 0.0, "sl_p95": 0.0, "prob_dd50": 0.0}
+    rng = random.Random(seed)
+    n_len = sample_len if (sample_len is not None and sample_len > 0) else len(ret_fracs)
+    growths, dds, sls = [], [], []
+    base = list(ret_fracs)
+
+    for _ in range(n_runs):
+        seq = list(base) if mode == "SHUFFLE" else rng.choices(base, k=n_len)
+        if mode == "SHUFFLE":
+            rng.shuffle(seq)
+        eq, peak, max_dd, cur_sl, max_sl = INIT_CAP, INIT_CAP, 0.0, 0, 0
+        for r in seq:
+            eq = max(0.01, eq * (1.0 + r))
+            if eq > peak:
+                peak = eq
+            dd = (peak - eq) / peak * 100.0
+            if dd > max_dd:
+                max_dd = dd
+            if r < 0:
+                cur_sl += 1
+                if cur_sl > max_sl:
+                    max_sl = cur_sl
+            else:
+                cur_sl = 0
+        growths.append((eq - INIT_CAP) / INIT_CAP * 100.0)
+        dds.append(max_dd)
+        sls.append(max_sl)
+
+    growths.sort()
+    dds.sort()
+    sls.sort()
+    return {
+        "prob_profit": sum(1 for g in growths if g > 0.0) / float(n_runs) * 100.0,
+        "g_p5": percentile(growths, 5),
+        "g_p50": percentile(growths, 50),
+        "dd_p95": percentile(dds, 95),
+        "sl_p95": percentile(sls, 95),
+        "prob_dd50": sum(1 for d in dds if d >= 50.0) / float(n_runs) * 100.0,
+    }
+
+
+# ==============================================================================
+# 6. EVALUATOR 4 METODE + 4 KRITERIA LULUS OTOMATIS
+# ==============================================================================
+def evaluate_scenario_4methods(data_map, specs, pre_s2, btc_flags, all_ts_full, actual_start_ms, actual_end_ms, cfg):
+    day_ms = 86_400_000
+    mid_ms = actual_end_ms - 360 * day_ms
+    actual_days = int((actual_end_ms - actual_start_ms) // day_ms)
+
+    # Metode 1: OOS (Tahun 1) vs IS (Tahun 2) vs Full 2 Tahun
+    ry1 = run_sim_v6(data_map, specs, pre_s2, btc_flags, all_ts_full, actual_start_ms, mid_ms, cfg)
+    ry2 = run_sim_v6(data_map, specs, pre_s2, btc_flags, all_ts_full, mid_ms, actual_end_ms, cfg)
+    r2y = run_sim_v6(data_map, specs, pre_s2, btc_flags, all_ts_full, actual_start_ms, actual_end_ms, cfg)
+
+    # Metode 2: Walk-Forward Per Kuartal (Blok 90 Hari, reset modal $14.50)
+    n_q = max(1, actual_days // 90)
+    q_base = actual_end_ms - n_q * 90 * day_ms
+    q_growths = []
+    for q in range(n_q):
+        qs = q_base + q * 90 * day_ms
+        qe = qs + 90 * day_ms
+        rq = run_sim_v6(data_map, specs, pre_s2, btc_flags, all_ts_full, qs, qe, cfg)
+        q_growths.append(rq["growth"])
+    wf_pos = sum(1 for g in q_growths if g > 0)
+    wf_avg = sum(q_growths) / float(len(q_growths))
+    wf_min = min(q_growths)
+
+    # Metode 3: Rolling Start-Date 12 Bulan (12 titik start x 360 Hari)
+    r_list = []
+    for k in range(12):
+        w_end = actual_end_ms - (11 - k) * 30 * day_ms
+        w_start = w_end - 360 * day_ms
+        if w_start < actual_start_ms:
+            continue
+        r_list.append(run_sim_v6(data_map, specs, pre_s2, btc_flags, all_ts_full, w_start, w_end, cfg))
+    r_gs = sorted(x["growth"] for x in r_list)
+    r_pos = sum(1 for g in r_gs if g > 0)
+    r_med = percentile(r_gs, 50)
+    r_min = r_gs[0] if r_gs else 0.0
+    r_wdd = max(x["max_dd"] for x in r_list) if r_list else 0.0
+
+    # Metode 4: Monte Carlo 2.000x (Order-Shuffle 2Thn & Bootstrap 1Thn)
+    mc_shuf = run_monte_carlo(r2y["ret_fracs"], n_runs=MC_RUNS, mode="SHUFFLE", seed=42)
+    mc_boot = run_monte_carlo(r2y["ret_fracs"], n_runs=MC_RUNS, mode="BOOTSTRAP",
+                              sample_len=max(1, len(r2y["ret_fracs"]) // 2), seed=101)
+
+    return {
+        "y1": ry1, "y2": ry2, "f2": r2y,
+        "wf_pos": wf_pos, "wf_n": n_q, "wf_avg": wf_avg, "wf_min": wf_min,
+        "r_pos": r_pos, "r_n": len(r_list), "r_med": r_med, "r_min": r_min, "r_wdd": r_wdd,
+        "mc_shuf": mc_shuf, "mc_boot": mc_boot,
+    }
+
+
+def check_4_criteria(res, base_res, group_name):
+    """Cek 4 kriteria lulus ketat sesuai syarat Anti Jebakan Path-Dependency."""
+    if res is base_res:
+        return "BASE"
+    c1_oos = res["y1"]["growth"] >= (85.0 if group_name == "A" else base_res["y1"]["growth"] - 0.01)
+    c2_is  = res["y2"]["growth"] >= base_res["y2"]["growth"] * 0.85
+    c3_dd  = (res["f2"]["max_dd"] <= base_res["f2"]["max_dd"] + 1.5) and (res["r_wdd"] <= base_res["r_wdd"] + 1.5)
+    c4_rol = (res["r_pos"] >= base_res["r_pos"]) and (res["r_med"] >= base_res["r_med"] - 0.1)
+
+    passed = sum([c1_oos, c2_is, c3_dd, c4_rol])
+    if passed == 4:
+        return "LULUS 4/4 ✅"
+    fails = []
+    if not c1_oos: fails.append("OOS")
+    if not c2_is:  fails.append("IS")
+    if not c3_dd:  fails.append("DD")
+    if not c4_rol: fails.append("ROLL")
+    return f"GAGAL {passed}/4 ({','.join(fails)})"
+
+
+def format_group_tables(title, scenarios, results_map, base_id, group_name):
+    base_res = results_map[base_id]
+    out = [
+        f"### {title}",
+        "| Skenario | Trd / WR / PF | Giveback / Hit | Thn 1 OOS | Thn 2 IS | Full 2Thn (Saldo / Growth) | Max DD | Walk-Forward (Hijau / Avg) | Rolling 12Bln (Pos / Med / WorstDD) | Status 4 Kriteria |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+    ]
+    for sc in scenarios:
+        r = results_map[sc["id"]]
+        f2 = r["f2"]
+        verdict = check_4_criteria(r, base_res, group_name)
+        out.append(
+            f"| **{sc['label']}** | {f2['tot']} / {f2['wr']:.1f}% / **{f2['pf']:.2f}** | "
+            f"`{f2['avg_gb']:.1f}%` / `{f2['st_hits']}x` | "
+            f"{r['y1']['growth']:+.1f}% | {r['y2']['growth']:+.1f}% | "
+            f"**${f2['eq']:.2f} ({f2['growth']:+.1f}%)** | -{f2['max_dd']:.1f}% | "
+            f"`{r['wf_pos']}/{r['wf_n']}` (`{r['wf_avg']:+.1f}%`) | "
+            f"`{r['r_pos']}/{r['r_n']}` / **{r['r_med']:+.1f}%** / `-{r['r_wdd']:.1f}%` | **{verdict}** |"
+        )
+
+    out.append(f"\n#### Metode 4 — Monte Carlo `{MC_RUNS:,}x` ({title.split('—')[0].strip()})")
+    out.append("| Skenario | Shuffle DD P95 | Shuffle SL P95 | Boot 1Thn Prob Profit | Boot 1Thn P5 (Worst 5%) | Boot 1Thn Median (P50) | Boot DD P95 | Prob DD>=50% |")
+    out.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
+    for sc in scenarios:
+        r = results_map[sc["id"]]
+        ms, mb = r["mc_shuf"], r["mc_boot"]
+        out.append(
+            f"| **{sc['id']}** | -{ms['dd_p95']:.1f}% | {ms['sl_p95']:.0f}x | "
+            f"**{mb['prob_profit']:.1f}%** | {mb['g_p5']:+.1f}% | **{mb['g_p50']:+.1f}%** | "
+            f"-{mb['dd_p95']:.1f}% | {mb['prob_dd50']:.1f}% |"
+        )
+    return out
+
+
+# ==============================================================================
+# 7. MAIN EXECUTION
 # ==============================================================================
 def main():
     end_ms = int(time.time() * 1000)
     full_start_ms = end_ms - TOTAL_DAYS * 86_400_000
-    print(f"🏁 UJI GABUNGAN: 5 DETEKTOR PEMBALIKAN TP ($14.50) + AUDIT SLOT ($50 & $100) — {TOTAL_DAYS} HARI...")
+    print(f"🏁 UJI 4 METODE LENGKAP (UJI A + UJI B + UJI C | Modal ${INIT_CAP:.2f} | {TOTAL_DAYS} Hari | MC {MC_RUNS}x)...")
 
     specs = fetch_instrument_specs()
     data_map = {}
@@ -934,10 +1047,7 @@ def main():
         k4 = fetch_klines_range(sym, 240, full_start_ms - 230 * 14_400_000, end_ms)
         k1 = fetch_klines_range(sym, 60, full_start_ms - 230 * 3_600_000, end_ms)
         if k4 and k1:
-            data_map[sym] = {
-                "1H": precompute_tf(k1, with_exit_inds=True),
-                "4H": precompute_tf(k4, with_exit_inds=False),
-            }
+            data_map[sym] = {"1H": precompute_tf(k1), "4H": precompute_tf(k4)}
 
     if not data_map:
         raise SystemExit("❌ Gagal mengambil data Bybit. Cek BYBIT_API_BASE & RELAY_SECRET.")
@@ -945,110 +1055,42 @@ def main():
     all_ts_full = sorted({ts for s in COINS_7 if s in data_map for ts in data_map[s]["1H"]["t"] if ts >= full_start_ms})
     actual_start_ms, actual_end_ms = all_ts_full[0], all_ts_full[-1]
     actual_days = int((actual_end_ms - actual_start_ms) // 86_400_000)
-    day_ms = 86_400_000
-    mid_ms = actual_end_ms - 360 * day_ms
 
-    print(f"⚙️ Precompute sinyal APEX V6 & V5 ({len(all_ts_full)} jam | {fmt_date(actual_start_ms)}..{fmt_date(actual_end_ms)})...")
-    pre_sig = precompute_signals(data_map, all_ts_full)
+    print(f"⚙️ Precompute sinyal 7-Gate ({len(all_ts_full)} jam | {fmt_date(actual_start_ms)}..{fmt_date(actual_end_ms)})...")
+    pre_s2, btc_flags = precompute_signals(data_map, all_ts_full)
+
+    # Evaluasi baseline T0 sekali, lalu pakai ulang untuk S0 & P0 (100% identik)
+    print("🔬 Menjalankan 4 metode uji untuk Baseline (T0/S0/P0)...")
+    res_base = evaluate_scenario_4methods(data_map, specs, pre_s2, btc_flags, all_ts_full, actual_start_ms, actual_end_ms, SCENARIOS_A[0])
+
+    res_a = {"T0": res_base}
+    for sc in SCENARIOS_A[1:]:
+        print(f"  ▶️ Uji A — {sc['id']}...")
+        res_a[sc["id"]] = evaluate_scenario_4methods(data_map, specs, pre_s2, btc_flags, all_ts_full, actual_start_ms, actual_end_ms, sc)
+
+    res_b = {"S0": res_base}
+    for sc in SCENARIOS_B[1:]:
+        print(f"  ▶️ Uji B — {sc['id']}...")
+        res_b[sc["id"]] = evaluate_scenario_4methods(data_map, specs, pre_s2, btc_flags, all_ts_full, actual_start_ms, actual_end_ms, sc)
+
+    res_c = {"P0": res_base}
+    for sc in SCENARIOS_C[1:]:
+        print(f"  ▶️ Uji C — {sc['id']}...")
+        res_c[sc["id"]] = evaluate_scenario_4methods(data_map, specs, pre_s2, btc_flags, all_ts_full, actual_start_ms, actual_end_ms, sc)
 
     lines = [
-        "## 🎯 UJI GABUNGAN: 5 DETEKTOR PEMBALIKAN TP (`$14.50`) + AUDIT JUMLAH SLOT (`$50` & `$100`)",
-        f"- **Rentang Data:** `{fmt_date(actual_start_ms)}` s/d `{fmt_date(actual_end_ms)}` (`{actual_days}` Hari) | **Lev:** `10x` | **Gerbang Reversal TP:** `>= +{REVERSAL_GATE_R:.1f}R`",
+        "## 🧪 VALIDASI FINAL 4 METODE: KALIBRASI TP (UJI A) + TANGGA 5 SLOT (UJI B) + TRAILING/PROFIT LOCK (UJI C)",
+        f"- **Rentang Data:** `{fmt_date(actual_start_ms)}` s/d `{fmt_date(actual_end_ms)}` (`{actual_days}` Hari) | **Modal Riil:** `${INIT_CAP:.2f}` | **Lev:** `10x` | **Mesin:** `APEX V6 Asli`",
+        "- **4 Metode Uji:** `1) Thn 1 OOS vs Thn 2 IS vs 2Thn` | `2) Walk-Forward Kuartalan (90H)` | `3) Rolling Start 12 Bln (360H)` | `4) Monte Carlo 2.000x`",
+        "- **4 Kriteria Lulus:** `OOS >= Base` + `IS >= 85% Base` + `MaxDD & WorstDD <= Base+1.5%` + `Rolling Pos & Med >= Base`",
         "",
         "---",
-        "### 1A. Uji 5 Detektor Pembalikan TP pada APEX V6 Asli — Modal Saat Ini (`$14.50` | Slot `2->3@$30->4@$50`)",
-        "| Skenario Detektor TP (ST-1H & ST-4H) | Trd (2Thn) | WR | PF | Max DD | Avg Giveback | Avg Win ST | Rev Hit | Thn 1 OOS | Thn 2 IS | Full 2Thn (Saldo / Growth) |",
-        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
-
-    for sc in EXIT_SCENARIOS:
-        em = sc["id"]
-        ry1 = run_sim(data_map, specs, pre_sig, all_ts_full, actual_start_ms, mid_ms, CUR_CAPITAL, "S2", em)
-        ry2 = run_sim(data_map, specs, pre_sig, all_ts_full, mid_ms, actual_end_ms, CUR_CAPITAL, "S2", em)
-        r2y = run_sim(data_map, specs, pre_sig, all_ts_full, actual_start_ms, actual_end_ms, CUR_CAPITAL, "S2", em)
-        lines.append(
-            f"| **{sc['label']}** | {r2y['tot']} | {r2y['wr']:.1f}% | **{r2y['pf']:.2f}** | -{r2y['max_dd']:.1f}% | "
-            f"`{r2y['avg_gb']:.1f}%` | `${r2y['avg_st_win']:.2f}` | `{r2y['rev_hits']}x` | "
-            f"{ry1['growth']:+.1f}% | **{ry2['growth']:+.1f}%** | **${r2y['eq']:.2f} ({r2y['growth']:+.1f}%)** |"
-        )
-
-    lines.append("\n### 1B. Uji 5 Detektor Pembalikan TP pada APEX V5 (M2 ST-1H) — Modal Saat Ini (`$14.50` | Slot `2->3@$30->4@$50`)")
-    lines.append("| Skenario Detektor TP (M2 ST-1H) | Trd (2Thn) | WR | PF | Max DD | Avg Giveback | Avg Win ST | Rev Hit | Thn 1 OOS | Thn 2 IS | Full 2Thn (Saldo / Growth) |")
-    lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
-
-    for sc in EXIT_SCENARIOS:
-        em = sc["id"]
-        ry1 = run_sim(data_map, specs, pre_sig, all_ts_full, actual_start_ms, mid_ms, CUR_CAPITAL, "APEX", em)
-        ry2 = run_sim(data_map, specs, pre_sig, all_ts_full, mid_ms, actual_end_ms, CUR_CAPITAL, "APEX", em)
-        r2y = run_sim(data_map, specs, pre_sig, all_ts_full, actual_start_ms, actual_end_ms, CUR_CAPITAL, "APEX", em)
-        lines.append(
-            f"| **{sc['label']}** | {r2y['tot']} | {r2y['wr']:.1f}% | **{r2y['pf']:.2f}** | -{r2y['max_dd']:.1f}% | "
-            f"`{r2y['avg_gb']:.1f}%` | `${r2y['avg_st_win']:.2f}` | `{r2y['rev_hits']}x` | "
-            f"{ry1['growth']:+.1f}% | **{ry2['growth']:+.1f}%** | **${r2y['eq']:.2f} ({r2y['growth']:+.1f}%)** |"
-        )
-
-    # --------------------------------------------------------------------------
-    # BAGIAN 2A: AUDIT JUMLAH SLOT — MODAL $50.00 (APEX V6 ASLI BASELINE)
-    # --------------------------------------------------------------------------
-    lines.append("\n---")
-    lines.append("### 2A. Audit Jumlah Slot (Grup A — Modal Awal `$50.00` | APEX V6 Asli | Full 2 Tahun & Rolling 12 Bln)")
-    lines.append("| Skenario Slot (`$50`) | Trd 2Thn | WR | PF | AvgSlot / Penuh | SL24H / MaxSL | Max DD | Thn 1 OOS | Thn 2 IS | Full 2Thn (Saldo / Growth) | Roll 12Bln (Pos / Med / WorstDD) |")
-    lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
-
-    for sc in SLOT_SCENARIOS_50:
-        ry1 = run_sim(data_map, specs, pre_sig, all_ts_full, actual_start_ms, mid_ms, 50.0, "S2", "BASE", sc)
-        ry2 = run_sim(data_map, specs, pre_sig, all_ts_full, mid_ms, actual_end_ms, 50.0, "S2", "BASE", sc)
-        r2y = run_sim(data_map, specs, pre_sig, all_ts_full, actual_start_ms, actual_end_ms, 50.0, "S2", "BASE", sc)
-
-        roll_res = []
-        for k in range(12):
-            w_end = actual_end_ms - (11 - k) * 30 * day_ms
-            w_start = w_end - 360 * day_ms
-            if w_start < actual_start_ms:
-                continue
-            roll_res.append(run_sim(data_map, specs, pre_sig, all_ts_full, w_start, w_end, 50.0, "S2", "BASE", sc))
-        gs = sorted(x["growth"] for x in roll_res)
-        r_pos = sum(1 for g in gs if g > 0)
-        r_med = percentile(gs, 50)
-        r_wdd = max(x["max_dd"] for x in roll_res)
-
-        lines.append(
-            f"| **{sc['label']}** | {r2y['tot']} | {r2y['wr']:.1f}% | **{r2y['pf']:.2f}** | "
-            f"`{r2y['avg_slots']:.2f}` / `{r2y['full_slot_pct']:.1f}%` | `{r2y['max_sl_24h']}x` / `{r2y['max_sl']}x` | "
-            f"**-{r2y['max_dd']:.1f}%** | {ry1['growth']:+.1f}% | {ry2['growth']:+.1f}% | "
-            f"**${r2y['eq']:.2f} ({r2y['growth']:+.1f}%)** | `{r_pos}/{len(roll_res)}` / `{r_med:+.1f}%` / `-{r_wdd:.1f}%` |"
-        )
-
-    # --------------------------------------------------------------------------
-    # BAGIAN 2B: VALIDASI JUMLAH SLOT — MODAL $100.00 (APEX V6 ASLI BASELINE)
-    # --------------------------------------------------------------------------
-    lines.append("\n### 2B. Validasi Jumlah Slot (Grup B — Modal Awal `$100.00` | APEX V6 Asli | Full 2 Tahun & Rolling 12 Bln)")
-    lines.append("| Skenario Slot (`$100`) | Trd 2Thn | WR | PF | AvgSlot / Penuh | SL24H / MaxSL | Max DD | Thn 1 OOS | Thn 2 IS | Full 2Thn (Saldo / Growth) | Roll 12Bln (Pos / Med / WorstDD) |")
-    lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
-
-    for sc in SLOT_SCENARIOS_100:
-        ry1 = run_sim(data_map, specs, pre_sig, all_ts_full, actual_start_ms, mid_ms, 100.0, "S2", "BASE", sc)
-        ry2 = run_sim(data_map, specs, pre_sig, all_ts_full, mid_ms, actual_end_ms, 100.0, "S2", "BASE", sc)
-        r2y = run_sim(data_map, specs, pre_sig, all_ts_full, actual_start_ms, actual_end_ms, 100.0, "S2", "BASE", sc)
-
-        roll_res = []
-        for k in range(12):
-            w_end = actual_end_ms - (11 - k) * 30 * day_ms
-            w_start = w_end - 360 * day_ms
-            if w_start < actual_start_ms:
-                continue
-            roll_res.append(run_sim(data_map, specs, pre_sig, all_ts_full, w_start, w_end, 100.0, "S2", "BASE", sc))
-        gs = sorted(x["growth"] for x in roll_res)
-        r_pos = sum(1 for g in gs if g > 0)
-        r_med = percentile(gs, 50)
-        r_wdd = max(x["max_dd"] for x in roll_res)
-
-        lines.append(
-            f"| **{sc['label']}** | {r2y['tot']} | {r2y['wr']:.1f}% | **{r2y['pf']:.2f}** | "
-            f"`{r2y['avg_slots']:.2f}` / `{r2y['full_slot_pct']:.1f}%` | `{r2y['max_sl_24h']}x` / `{r2y['max_sl']}x` | "
-            f"**-{r2y['max_dd']:.1f}%** | {ry1['growth']:+.1f}% | {ry2['growth']:+.1f}% | "
-            f"**${r2y['eq']:.2f} ({r2y['growth']:+.1f}%)** | `{r_pos}/{len(roll_res)}` / `{r_med:+.1f}%` / `-{r_wdd:.1f}%` |"
-        )
+    lines += format_group_tables("1. UJI A — Kalibrasi Gerbang Detektor TP (T0..T6)", SCENARIOS_A, res_a, "T0", "A")
+    lines += ["", "---"]
+    lines += format_group_tables("2. UJI B — Validasi Tangga 5 Slot dari Modal Riil $14.50 (S0..S3)", SCENARIOS_B, res_b, "S0", "B")
+    lines += ["", "---"]
+    lines += format_group_tables("3. UJI C — 4 Varian Manajemen Profit & Trailing SL (P0..P4)", SCENARIOS_C, res_c, "P0", "C")
 
     report = "\n".join(lines)
     print("\n" + report)
