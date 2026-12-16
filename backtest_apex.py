@@ -3,20 +3,20 @@ import time
 import math
 import json
 import bisect
-import random
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 
 # ==============================================================================
-# UJI KUANTITATIF GANDA:
-#   1) PERBAIKAN HIGH-WATER MARK (HWM) TRAP PADA APEX V6 (720 HARI / 2 TAHUN)
-#   2) SIMULASI PORTOFOLIO 2-MESIN (DIRECTIONAL APEX V6 + NON-DIRECTIONAL FUNDING)
+# UJI KUANTITATIF GABUNGAN (720 HARI / 2 TAHUN — ZERO LOOK-AHEAD):
+#   BAGIAN 1: 5 DETEKTOR PEMBALIKAN ARAH UNTUK TP DINAMIS ST-1H/ST-4H
+#             (DIUJI PADA MODAL SAAT INI $14.50 -> APEX V6 ASLI & APEX V5)
+#   BAGIAN 2: AUDIT JUMLAH SLOT IDEAL (2/3/4/5 SLOT) DI MODAL $50 & $100
+#             (APEX V6 ASLI — ALL-TIME PEAK + STREAK BRAKE 6H)
 # ==============================================================================
 # - Pool Koin    : Top 7 (NEAR, ETH, SUI, XRP, BNB, LINK, AVAX) + BTC Filter
-# - Modal Uji V6 : $14.50 | Lev 10x | Slot: 2 -> 3 @ $30 -> 4 @ $50
-# - Rentang Data : 720 Hari (2 Tahun: Tahun 1 OOS + Tahun 2 IS + 12 Rolling Start)
-# - Mesin 2      : Spot-Futures Cash & Carry (Funding Rate Real Bybit BTC+ETH)
+# - Leverage     : 10x Isolated | Zero Look-Ahead (Closed Candle 1H & 4H)
+# - Gerbang TP   : Detektor Pembalikan aktif saat posisi ST pernah mencapai >= +2.0R
 # ==============================================================================
 
 BYBIT_BASE = os.getenv("BYBIT_API_BASE", "https://api.bybit.com").rstrip("/")
@@ -25,13 +25,11 @@ TOTAL_DAYS = max(720, int(os.getenv("STRESS_DAYS", "720")))
 
 COINS_7 = ["NEARUSDT", "ETHUSDT", "SUIUSDT", "XRPUSDT", "BNBUSDT", "LINKUSDT", "AVAXUSDT"]
 FETCH_COINS = sorted(set(COINS_7 + ["BTCUSDT"]))
-FUNDING_COINS = ["BTCUSDT", "ETHUSDT"]
 
-INITIAL_CAPITAL = 14.50
-SLOT_3_THRESHOLD = 30.0
-SLOT_4_THRESHOLD = 50.0
+CUR_CAPITAL = 14.50
 MIN_ORDER_USD = 5.0
 LEVERAGE = 10
+REVERSAL_GATE_R = 2.0  # Detektor pembalikan baru mengambil alih setelah profit >= +2.0R
 
 STRATEGIES_7 = [
     ("BB_1H",     "2-Layer BB (1H)"),
@@ -43,11 +41,30 @@ STRATEGIES_7 = [
     ("ZSCORE_4H", "Z-Score Reversion (4H)"),
 ]
 
-HWM_VARIANTS = [
-    {"id": "HWM_ASLI",  "label": "1. APEX V6 Asli (All-Time Peak — Baseline)",      "peak_mode": "ALL_TIME", "roll_days": 0,  "unlock_tp": 0},
-    {"id": "ROLL_90D",  "label": "2. V6 + Rolling Peak 90 Hari (Auto-Decay)",       "peak_mode": "ROLLING",  "roll_days": 90, "unlock_tp": 0},
-    {"id": "ROLL_60D",  "label": "3. V6 + Rolling Peak 60 Hari (Cepat Pulih)",      "peak_mode": "ROLLING",  "roll_days": 60, "unlock_tp": 0},
-    {"id": "TP_UNLOCK", "label": "4. V6 + All-Time Peak + Recovery Unlock (2x TP)", "peak_mode": "ALL_TIME", "roll_days": 0,  "unlock_tp": 2},
+EXIT_SCENARIOS = [
+    {"id": "BASE",       "label": "0. Baseline: ST(10, 3.0) Flip Standar"},
+    {"id": "FAST_ST",    "label": "1. Gate >=2R -> Fast Supertrend (7, 1.8)"},
+    {"id": "CHANDELIER", "label": "2. Gate >=2R -> Chandelier (1.8 x ATR14)"},
+    {"id": "PSAR",       "label": "3. Gate >=2R -> Parabolic SAR (0.02, 0.2)"},
+    {"id": "EMA9",       "label": "4. Gate >=2R -> Fast EMA 9 Reclaim"},
+    {"id": "BB_EXHAUST", "label": "5. Gate >=2R -> BB Exhaustion + RSI Hook"},
+]
+
+SLOT_SCENARIOS_50 = [
+    {"id": "A1_FIX_2S",    "label": "A1. Tetap 2 Slot (Konsentrasi)",                "mode": "FIX",  "s0": 2, "s1": 2, "th": 1e9,   "scale_risk": False},
+    {"id": "A2_FIX_3S",    "label": "A2. Tetap 3 Slot (Kandidat Sweet Spot)",        "mode": "FIX",  "s0": 3, "s1": 3, "th": 1e9,   "scale_risk": False},
+    {"id": "A3_FIX_4S",    "label": "A3. Tetap 4 Slot (Hard Cap 4)",                 "mode": "FIX",  "s0": 4, "s1": 4, "th": 1e9,   "scale_risk": False},
+    {"id": "A4_4TO5_75",   "label": "A4. 4 Slot -> Buka 5 Slot @ $75",               "mode": "STEP", "s0": 4, "s1": 5, "th": 75.0,  "scale_risk": False},
+    {"id": "A5_4TO5_100",  "label": "A5. 4 Slot -> Buka 5 Slot @ $100",              "mode": "STEP", "s0": 4, "s1": 5, "th": 100.0, "scale_risk": False},
+    {"id": "A6_FIX_5S",    "label": "A6. Langsung 5 Slot Penuh",                     "mode": "FIX",  "s0": 5, "s1": 5, "th": 1e9,   "scale_risk": False},
+    {"id": "A7_5S_SCALED", "label": "A7. 4->5 Slot @ $75 (Risk Diskalakan 2.2%/6%)", "mode": "STEP", "s0": 4, "s1": 5, "th": 75.0,  "scale_risk": True},
+]
+
+SLOT_SCENARIOS_100 = [
+    {"id": "B1_FIX_3S",    "label": "B1. Modal $100 — Tetap 3 Slot",                 "mode": "FIX",  "s0": 3, "s1": 3, "th": 1e9,   "scale_risk": False},
+    {"id": "B2_FIX_4S",    "label": "B2. Modal $100 — Tetap 4 Slot (Hard Cap 4)",    "mode": "FIX",  "s0": 4, "s1": 4, "th": 1e9,   "scale_risk": False},
+    {"id": "B3_4TO5_150",  "label": "B3. Modal $100 — 4 Slot -> Buka 5 Slot @ $150", "mode": "STEP", "s0": 4, "s1": 5, "th": 150.0, "scale_risk": False},
+    {"id": "B4_FIX_5S",    "label": "B4. Modal $100 — Langsung 5 Slot Penuh",        "mode": "FIX",  "s0": 5, "s1": 5, "th": 1e9,   "scale_risk": False},
 ]
 
 
@@ -66,10 +83,10 @@ def percentile(sorted_vals, p):
 
 
 # ==============================================================================
-# 1. FETCH DATA BYBIT V5 (KLINES 2 TAHUN + FUNDING RATE HISTORIS 2 TAHUN)
+# 1. FETCH DATA BYBIT V5 VIA RELAY (720 HARI + WARMUP)
 # ==============================================================================
 def _headers():
-    h = {"Accept": "application/json", "User-Agent": "ApexHwmPortfolioTest/1.0"}
+    h = {"Accept": "application/json", "User-Agent": "ApexReversalSlotTest/1.0"}
     if RELAY_SECRET:
         h["x-relay-secret"] = RELAY_SECRET
     return h
@@ -125,43 +142,6 @@ def fetch_klines_range(symbol, interval_min, start_ms, end_ms):
     }
 
 
-def fetch_funding_history(symbol, start_ms, end_ms):
-    """Mengambil riwayat Funding Rate 8-jam aktual dari Bybit V5."""
-    all_rows = {}
-    cur_end = end_ms
-    for _ in range(16):
-        qs = urllib.parse.urlencode({
-            "category": "linear", "symbol": symbol,
-            "limit": 200, "endTime": cur_end
-        })
-        url = f"{BYBIT_BASE}/v5/market/funding/history?{qs}"
-        raw = None
-        for attempt in range(2):
-            req = urllib.request.Request(url, headers=_headers(), method="GET")
-            try:
-                with urllib.request.urlopen(req, timeout=15) as resp:
-                    data = json.loads(resp.read().decode())
-                    if data.get("retCode") == 0:
-                        raw = data.get("result", {}).get("list", [])
-                        break
-            except Exception:
-                time.sleep(0.3)
-        if not raw:
-            break
-        oldest_ts = None
-        for r in raw:
-            ts = int(r["fundingRateTimestamp"])
-            fr = float(r["fundingRate"])
-            all_rows[ts] = fr
-            if oldest_ts is None or ts < oldest_ts:
-                oldest_ts = ts
-        if oldest_ts is None or oldest_ts <= start_ms:
-            break
-        cur_end = oldest_ts - 1
-        time.sleep(0.05)
-    return {k: v for k, v in all_rows.items() if start_ms <= k <= end_ms}
-
-
 def fetch_instrument_specs():
     specs = {}
     url = f"{BYBIT_BASE}/v5/market/instruments-info?category=linear"
@@ -185,7 +165,7 @@ def fetch_instrument_specs():
 
 
 # ==============================================================================
-# 2. INDIKATOR KUANTITATIF (1H & 4H)
+# 2. INDIKATOR KUANTITATIF (TERMASUK 5 DETEKTOR PEMBALIKAN)
 # ==============================================================================
 def ema_series(vals, period):
     n = len(vals)
@@ -311,7 +291,51 @@ def supertrend_series(h, l, c, period=10, mult=3.0):
     return st_dir, st_val
 
 
-def precompute_tf(kl):
+def psar_series(h, l, step=0.02, max_af=0.20):
+    """Parabolic SAR standar Wilder -> mengembalikan (psar_dir, psar_val)."""
+    n = len(h)
+    if n < 2:
+        return [0] * n, [None] * n
+    p_dir = [1] * n
+    p_val = [None] * n
+    bull = True
+    af = step
+    ep = h[0]
+    sar = l[0]
+    p_dir[0] = 1
+    p_val[0] = sar
+
+    for i in range(1, n):
+        prev_sar = sar
+        sar = prev_sar + af * (ep - prev_sar)
+        if bull:
+            sar = min(sar, l[i - 1], l[i - 2] if i >= 2 else l[i - 1])
+            if l[i] < sar:
+                bull = False
+                sar = ep
+                ep = l[i]
+                af = step
+            else:
+                if h[i] > ep:
+                    ep = h[i]
+                    af = min(max_af, af + step)
+        else:
+            sar = max(sar, h[i - 1], h[i - 2] if i >= 2 else h[i - 1])
+            if h[i] > sar:
+                bull = True
+                sar = ep
+                ep = h[i]
+                af = step
+            else:
+                if l[i] < ep:
+                    ep = l[i]
+                    af = min(max_af, af + step)
+        p_dir[i] = 1 if bull else -1
+        p_val[i] = sar
+    return p_dir, p_val
+
+
+def precompute_tf(kl, with_exit_inds=False):
     o, h, l, c, t = kl["o"], kl["h"], kl["l"], kl["c"], kl["t"]
     n = len(c)
     ema20 = ema_series(c, 20)
@@ -340,7 +364,7 @@ def precompute_tf(kl):
             mean50[i] = m50
             z50[i] = ((c[i] - m50) / s50) if s50 > 1e-12 else 0.0
 
-    return {
+    out = {
         "t": t, "o": o, "h": h, "l": l, "c": c,
         "t_idx": {ts: idx for idx, ts in enumerate(t)},
         "ema20": ema20, "ema50": ema50, "ema200": ema200,
@@ -349,11 +373,47 @@ def precompute_tf(kl):
         "st_dir": st_dir, "st_val": st_val,
         "mean50": mean50, "z50": z50,
     }
+    if with_exit_inds:
+        st7_dir, st7_val = supertrend_series(h, l, c, 7, 1.8)
+        psar_dir, psar_val = psar_series(h, l, 0.02, 0.20)
+        out["ema9"] = ema_series(c, 9)
+        out["st7_dir"] = st7_dir
+        out["st7_val"] = st7_val
+        out["psar_dir"] = psar_dir
+        out["psar_val"] = psar_val
+    return out
 
 
 # ==============================================================================
-# 3. EVALUATOR 7 GERBANG VOTING (DUEL A) & PRECOMPUTE
+# 3. EVALUATOR SINYAL APEX V5 & APEX V6 (7-GATE) + PRECOMPUTE
 # ==============================================================================
+def eval_apex_engine(strat_id, d1, d4, i1, i4, btc_crash, btc_pump):
+    c1, atr1, e200_1, rsi1 = d1["c"][i1], d1["atr"][i1], d1["ema200"][i1], d1["rsi"][i1]
+    c4, e200_4 = d4["c"][i4], d4["ema200"][i4]
+    if any(x is None for x in (atr1, e200_1, e200_4)):
+        return None
+    mbull, mbear = (c4 > e200_4), (c4 < e200_4)
+    d, sl_dist = None, None
+    if strat_id == "BB_1H":
+        mid, std = d1["mid_bb"][i1], d1["std_bb"][i1]
+        if mid is not None and std is not None and std > 1e-12:
+            up2, lo2 = mid + 2.0 * std, mid - 2.0 * std
+            if (not btc_crash) and c1 > e200_1 and c1 < lo2 and rsi1 < 32.0:
+                d, sl_dist = "LONG", max(atr1 * 3.0, c1 * 0.015)
+            elif (not btc_pump) and c1 < e200_1 and c1 > up2 and rsi1 > 68.0:
+                d, sl_dist = "SHORT", max(atr1 * 3.0, c1 * 0.015)
+    elif strat_id == "ST_1H":
+        stv = d1["st_val"][i1]
+        if stv is not None:
+            if d1["st_dir"][i1] == 1 and d1["st_dir"][i1 - 1] == -1 and c1 > e200_1 and mbull:
+                d, sl_dist = "LONG", max(abs(c1 - stv), atr1 * 1.5, c1 * 0.01)
+            elif d1["st_dir"][i1] == -1 and d1["st_dir"][i1 - 1] == 1 and c1 < e200_1 and mbear:
+                d, sl_dist = "SHORT", max(abs(c1 - stv), atr1 * 1.5, c1 * 0.01)
+    if not d:
+        return None
+    return {"strat": strat_id, "d": d, "px": c1, "sl_dist": sl_dist, "rank": d1["quant"][i1]}
+
+
 def eval_gate_2way(strat_id, d1, d4, i1, i4, is_new_4h, btc_crash, btc_pump):
     c1, atr1, e200_1, rsi1 = d1["c"][i1], d1["atr"][i1], d1["ema200"][i1], d1["rsi"][i1]
     c4, atr4, e200_4, rsi4 = d4["c"][i4], d4["atr"][i4], d4["ema200"][i4], d4["rsi"][i4]
@@ -457,9 +517,10 @@ def eval_gate_2way(strat_id, d1, d4, i1, i4, is_new_4h, btc_crash, btc_pump):
     return None
 
 
-def precompute_s2_signals(data_map, all_ts_full):
+def precompute_signals(data_map, all_ts_full):
     btc_1h = data_map["BTCUSDT"]["1H"] if "BTCUSDT" in data_map else None
-    pre_s2 = {}
+    pre_bb, pre_st, pre_s2 = {}, {}, {}
+
     for ts in all_ts_full:
         btc_crash, btc_pump = False, False
         if btc_1h:
@@ -468,7 +529,7 @@ def precompute_s2_signals(data_map, all_ts_full):
                 chg = (btc_1h["c"][bi] - btc_1h["c"][bi - 4]) / btc_1h["c"][bi - 4]
                 btc_crash, btc_pump = (chg <= -0.025), (chg >= 0.025)
 
-        s2_list = []
+        bb_list, st_list, s2_list = [], [], []
         for sym in COINS_7:
             if sym not in data_map:
                 continue
@@ -480,6 +541,13 @@ def precompute_s2_signals(data_map, all_ts_full):
             if i4 < 205:
                 continue
             is_new_4h = (d4["t"][i4] == ts - 10_800_000)
+
+            r_bb = eval_apex_engine("BB_1H", d1, d4, i1, i4, btc_crash, btc_pump)
+            if r_bb:
+                bb_list.append((r_bb["rank"], sym, r_bb))
+            r_st = eval_apex_engine("ST_1H", d1, d4, i1, i4, btc_crash, btc_pump)
+            if r_st:
+                st_list.append((r_st["rank"], sym, r_st))
 
             long_v, short_v = [], []
             for sid, _ in STRATEGIES_7:
@@ -506,56 +574,108 @@ def precompute_s2_signals(data_map, all_ts_full):
                 best_gate = win_v[0]
                 s2_list.append((sum(x["score"] for x in win_v), sym, d1["c"][i1], best_gate))
 
+        if bb_list:
+            bb_list.sort(key=lambda x: -x[0])
+            pre_bb[ts] = bb_list
+        if st_list:
+            st_list.sort(key=lambda x: -x[0])
+            pre_st[ts] = st_list
         if s2_list:
             s2_list.sort(key=lambda x: -x[0])
             pre_s2[ts] = s2_list
-    return pre_s2
+
+    return {"bb": pre_bb, "st": pre_st, "s2": pre_s2}
 
 
 # ==============================================================================
-# 4. SIMULATOR APEX V6 DENGAN VARIASI HWM PEAK & EQUITY CURVE HARIAN
+# 4. ENGINE SIMULATOR TERPADU (DETEKTOR PEMBALIKAN TP + AUDIT SLOT)
 # ==============================================================================
-def calc_base_slots(eq):
-    if eq >= SLOT_4_THRESHOLD:
-        return 4
-    if eq >= SLOT_3_THRESHOLD:
-        return 3
-    return 2
+def get_base_slots(eq, slot_cfg):
+    mode = slot_cfg["mode"]
+    if mode == "DEFAULT_145":
+        if eq >= 50.0:
+            return 4
+        if eq >= 30.0:
+            return 3
+        return 2
+    if mode == "FIX":
+        return slot_cfg["s0"]
+    return slot_cfg["s1"] if eq >= slot_cfg["th"] else slot_cfg["s0"]
 
 
-def run_v6_hwm(data_map, specs, pre_s2, all_ts_full, start_ms, end_ms, vcfg):
+def check_reversal_exit(exit_mode, pos, d1, i1):
+    """Mengecek sinyal pembalikan arah 1H setelah posisi ST mencapai >= +2.0R."""
+    if exit_mode == "BASE" or pos["peak_r"] < REVERSAL_GATE_R:
+        return False
+
+    is_long = pos["d"] == "LONG"
+    o, c = d1["o"][i1], d1["c"][i1]
+
+    if exit_mode == "FAST_ST":
+        return (is_long and d1["st7_dir"][i1] == -1) or ((not is_long) and d1["st7_dir"][i1] == 1)
+
+    if exit_mode == "CHANDELIER":
+        atr1 = d1["atr"][i1]
+        if atr1 is None:
+            return False
+        if is_long:
+            return c <= (pos["max_fav"] - 1.8 * atr1)
+        return c >= (pos["max_fav"] + 1.8 * atr1)
+
+    if exit_mode == "PSAR":
+        return (is_long and d1["psar_dir"][i1] == -1) or ((not is_long) and d1["psar_dir"][i1] == 1)
+
+    if exit_mode == "EMA9":
+        e9 = d1["ema9"][i1]
+        if e9 is None:
+            return False
+        return (is_long and c < e9) or ((not is_long) and c > e9)
+
+    if exit_mode == "BB_EXHAUST":
+        mid, std = d1["mid_bb"][i1], d1["std_bb"][i1]
+        if mid is None or std is None or not pos["touched_bb"] or i1 < 1:
+            return False
+        up2, lo2 = mid + 2.0 * std, mid - 2.0 * std
+        r_now, r_prev = d1["rsi"][i1], d1["rsi"][i1 - 1]
+        if is_long:
+            return (c < o) and (c < up2) and (r_now < r_prev) and (r_prev > 65.0 or (r_prev - r_now) >= 4.0)
+        return (c > o) and (c > lo2) and (r_now > r_prev) and (r_prev < 35.0 or (r_now - r_prev) >= 4.0)
+
+    return False
+
+
+def run_sim(data_map, specs, pre_sig, all_ts_full, start_ms, end_ms,
+            init_cap=14.50, kind="S2", exit_mode="BASE", slot_cfg=None):
+    if slot_cfg is None:
+        slot_cfg = {"mode": "DEFAULT_145", "scale_risk": False}
+
     lo_i = bisect.bisect_left(all_ts_full, start_ms)
     hi_i = bisect.bisect_right(all_ts_full, end_ms)
     window_ts = all_ts_full[lo_i:hi_i]
 
-    eq = INITIAL_CAPITAL
-    all_time_peak = INITIAL_CAPITAL
-    max_dd = 0.0
-    max_sl, cur_sl, cur_tp = 0, 0, 0
-    max_slot_reached = 2
+    eq, peak, max_dd = init_cap, init_cap, 0.0
+    max_sl, cur_sl = 0, 0
+    max_slot_reached = get_base_slots(init_cap, slot_cfg)
     cooldown_until_ts = 0
     streak_half_risk = False
-    recovery_unlocked = False
-    brake_hours = 0
     open_pos = {}
     trades_log = []
+    sl_timestamps = []
 
-    roll_ms = vcfg["roll_days"] * 86_400_000
-    eq_hist = [(start_ms, INITIAL_CAPITAL)]
-    daily_curve = {}
-
-    def _get_ref_peak(cur_ts):
-        if vcfg["peak_mode"] == "ALL_TIME":
-            return all_time_peak
-        cutoff = cur_ts - roll_ms
-        while len(eq_hist) > 1 and eq_hist[0][0] < cutoff:
-            eq_hist.pop(0)
-        return max(eq, max(x[1] for x in eq_hist))
+    st_givebacks = []
+    st_wins_usd = []
+    st_rev_triggers = 0
+    sum_open_slots = 0
+    full_slot_hours = 0
 
     def _open_trade(sym, strat_id, d, px, sl_dist, tp_rr, risk_mult, margin_slot_div):
         sp = specs.get(sym, {"min_qty": 0.0, "min_notional": MIN_ORDER_USD, "max_lev": 25})
         eff_lev = min(LEVERAGE, sp["max_lev"])
-        risk_pct = 0.08 if strat_id == "BB_1H" else 0.03
+        if slot_cfg.get("scale_risk", False) and margin_slot_div >= 5:
+            risk_pct = 0.06 if strat_id == "BB_1H" else 0.022
+        else:
+            risk_pct = 0.08 if strat_id == "BB_1H" else 0.03
+
         margin_per_slot = (eq / float(margin_slot_div)) * 0.95
         coin_min_notional = max(sp["min_notional"], sp["min_qty"] * px)
         max_notional = margin_per_slot * float(eff_lev)
@@ -573,48 +693,50 @@ def run_v6_hwm(data_map, specs, pre_s2, all_ts_full, start_ms, end_ms, vcfg):
 
         open_pos[sym] = {
             "strat": strat_id, "d": d, "e1": px, "avg": px,
-            "sl": sl_px, "tp": tp_px, "layers": 1, "notional": notional, "lev": eff_lev
+            "sl": sl_px, "tp": tp_px, "r_dist": max(eff_sl, 1e-9),
+            "max_fav": px, "peak_r": 0.0, "touched_bb": False,
+            "layers": 1, "notional": notional, "lev": eff_lev,
         }
         return True
 
-    def _record_close(pnl_usd, cur_ts):
-        nonlocal eq, all_time_peak, max_dd, max_sl, cur_sl, cur_tp
-        nonlocal cooldown_until_ts, streak_half_risk, recovery_unlocked
+    def _record_close(pos, exit_px, pnl_usd, cur_ts, via_rev=False):
+        nonlocal eq, peak, max_dd, max_sl, cur_sl, cooldown_until_ts, streak_half_risk, st_rev_triggers
         eq = max(0.01, eq + pnl_usd)
-        eq_hist.append((cur_ts, eq))
-        if eq > all_time_peak:
-            all_time_peak = eq
-            recovery_unlocked = False
-        dd_true = (all_time_peak - eq) / all_time_peak * 100.0
-        if dd_true > max_dd:
-            max_dd = dd_true
+        if eq > peak:
+            peak = eq
+        dd = (peak - eq) / peak * 100.0
+        if dd > max_dd:
+            max_dd = dd
 
         status = "TP" if pnl_usd > 0 else "SL"
         if status == "SL":
             cur_sl += 1
-            cur_tp = 0
-            recovery_unlocked = False
+            sl_timestamps.append(cur_ts)
             if cur_sl > max_sl:
                 max_sl = cur_sl
-            if cur_sl >= 3:
+            if kind == "S2" and cur_sl >= 3:
                 cooldown_until_ts = max(cooldown_until_ts, cur_ts + 6 * 3_600_000)
                 streak_half_risk = True
         else:
             cur_sl = 0
-            cur_tp += 1
             streak_half_risk = False
-            if vcfg["unlock_tp"] > 0 and cur_tp >= vcfg["unlock_tp"]:
-                recovery_unlocked = True
-        trades_log.append({"status": status, "pnl_usd": pnl_usd})
 
-    last_day = None
+        if pos["strat"] in ("ST_1H", "ST_4H"):
+            if via_rev:
+                st_rev_triggers += 1
+            if pnl_usd > 0:
+                st_wins_usd.append(pnl_usd)
+            if pos["peak_r"] >= 1.0:
+                is_long = pos["d"] == "LONG"
+                pk_pct = ((pos["max_fav"] - pos["e1"]) / pos["e1"]) if is_long else ((pos["e1"] - pos["max_fav"]) / pos["e1"])
+                rl_pct = ((exit_px - pos["e1"]) / pos["e1"]) if is_long else ((pos["e1"] - exit_px) / pos["e1"])
+                if pk_pct > 1e-9:
+                    gb = max(0.0, min(150.0, (pk_pct - rl_pct) / pk_pct * 100.0))
+                    st_givebacks.append(gb)
+
+        trades_log.append({"strat": pos["strat"], "status": status, "pnl_usd": pnl_usd})
+
     for ts in window_ts:
-        day_key = ts // 86_400_000
-        if day_key != last_day:
-            daily_curve[day_key] = eq
-            eq_hist.append((ts, eq))
-            last_day = day_key
-
         # 1. KELOLA POSISI TERBUKA
         for sym in list(open_pos.keys()):
             d1 = data_map[sym]["1H"]
@@ -652,20 +774,40 @@ def run_v6_hwm(data_map, specs, pre_s2, all_ts_full, start_ms, end_ms, vcfg):
                     entry_fee = 0.00055 if pos["layers"] == 1 else 0.000375
                     exit_fee = 0.00055 if hit_sl else 0.0002
                     pnl_usd = active_notional * (pnl_pct - entry_fee - exit_fee)
-                    _record_close(max(-(active_notional / pos["lev"]), pnl_usd), ts)
+                    _record_close(pos, exit_px, max(-(active_notional / pos["lev"]), pnl_usd), ts)
                     del open_pos[sym]
                 continue
 
+            if sid in ("ST_1H", "ST_4H"):
+                if is_long and h > pos["max_fav"]:
+                    pos["max_fav"] = h
+                elif (not is_long) and l < pos["max_fav"]:
+                    pos["max_fav"] = l
+                fav_dist = (pos["max_fav"] - pos["e1"]) if is_long else (pos["e1"] - pos["max_fav"])
+                cur_r = fav_dist / pos["r_dist"]
+                if cur_r > pos["peak_r"]:
+                    pos["peak_r"] = cur_r
+                mid, std = d1["mid_bb"][i1], d1["std_bb"][i1]
+                if mid is not None and std is not None:
+                    if is_long and h >= (mid + 2.0 * std):
+                        pos["touched_bb"] = True
+                    elif (not is_long) and l <= (mid - 2.0 * std):
+                        pos["touched_bb"] = True
+
             hit_sl = (l <= pos["sl"]) if is_long else (h >= pos["sl"])
-            exit_px, exit_fee = None, 0.00055
+            exit_px, exit_fee, via_rev = None, 0.00055, False
 
             if hit_sl:
                 exit_px = pos["sl"]
             elif sid == "ST_1H":
-                if (is_long and d1["st_dir"][i1] == -1) or ((not is_long) and d1["st_dir"][i1] == 1):
+                if check_reversal_exit(exit_mode, pos, d1, i1):
+                    exit_px, via_rev = c, True
+                elif (is_long and d1["st_dir"][i1] == -1) or ((not is_long) and d1["st_dir"][i1] == 1):
                     exit_px = c
             elif sid == "ST_4H":
-                if is_new_4h and ((is_long and d4["st_dir"][i4] == -1) or ((not is_long) and d4["st_dir"][i4] == 1)):
+                if check_reversal_exit(exit_mode, pos, d1, i1):
+                    exit_px, via_rev = c, True
+                elif is_new_4h and ((is_long and d4["st_dir"][i4] == -1) or ((not is_long) and d4["st_dir"][i4] == 1)):
                     exit_px = c
             elif sid in ("EMA_PB_4H", "RSI_1H", "RSI_4H"):
                 if pos["tp"] is not None and ((is_long and h >= pos["tp"]) or ((not is_long) and l <= pos["tp"])):
@@ -678,55 +820,81 @@ def run_v6_hwm(data_map, specs, pre_s2, all_ts_full, start_ms, end_ms, vcfg):
             if exit_px is not None:
                 pnl_pct = ((exit_px - pos["e1"]) / pos["e1"]) if is_long else ((pos["e1"] - exit_px) / pos["e1"])
                 pnl_usd = pos["notional"] * (pnl_pct - 0.00055 - exit_fee)
-                _record_close(max(-(pos["notional"] / pos["lev"]), pnl_usd), ts)
+                _record_close(pos, exit_px, max(-(pos["notional"] / pos["lev"]), pnl_usd), ts, via_rev=via_rev)
                 del open_pos[sym]
 
-        # 2. KAPASITAS SLOT & TIERED DD BRAKE
-        base_slots = calc_base_slots(eq)
+        # 2. KAPASITAS SLOT & REM RISIKO
+        base_slots = get_base_slots(eq, slot_cfg)
         if base_slots > max_slot_reached:
             max_slot_reached = base_slots
-        if eq < 2.0:
-            continue
 
-        ref_peak = _get_ref_peak(ts)
-        ref_dd = (ref_peak - eq) / ref_peak if ref_peak > 0 else 0.0
+        cur_dd = (peak - eq) / peak if peak > 0 else 0.0
         allowed_slots = base_slots
-        risk_mult = 1.0
+        risk_mult = 0.5 if cur_dd >= 0.15 else 1.0
 
-        if ref_dd >= 0.20:
-            if recovery_unlocked:
-                risk_mult, allowed_slots = 0.65, min(base_slots, 2)
-            else:
+        if kind == "S2":
+            if cur_dd >= 0.20:
                 risk_mult, allowed_slots = 0.35, 1
-            brake_hours += 1
-        elif ref_dd >= 0.15:
-            if recovery_unlocked:
-                risk_mult, allowed_slots = 0.75, base_slots
-            else:
+            elif cur_dd >= 0.15:
                 risk_mult, allowed_slots = 0.50, 1
-            brake_hours += 1
-        elif ref_dd >= 0.10:
-            risk_mult = 0.85 if recovery_unlocked else 0.70
-            brake_hours += 1
+            elif cur_dd >= 0.10:
+                risk_mult = 0.70
 
-        if ts < cooldown_until_ts:
-            continue
-        if streak_half_risk:
-            risk_mult = min(risk_mult, 0.50)
-
-        if len(open_pos) >= allowed_slots:
-            continue
-
-        # 3. EKSEKUSI SINYAL 7-GATE
-        for _, sym, c_px, bg in pre_s2.get(ts, ()):
-            if sym in open_pos:
+            if ts < cooldown_until_ts:
+                sum_open_slots += len(open_pos)
+                if len(open_pos) >= base_slots:
+                    full_slot_hours += 1
                 continue
-            if len(open_pos) >= allowed_slots:
-                break
-            _open_trade(sym, bg["strat"], bg["d"], c_px, bg["sl_dist"], bg["tp_rr"], risk_mult, base_slots)
+            if streak_half_risk:
+                risk_mult = min(risk_mult, 0.50)
 
-    if window_ts:
-        daily_curve[window_ts[-1] // 86_400_000] = eq
+        if eq >= 2.0 and len(open_pos) < allowed_slots:
+            if kind == "APEX":
+                if base_slots == 2:
+                    m1_max, m2_max = 1, 1
+                elif base_slots == 3:
+                    m1_max, m2_max = 2, 1
+                else:
+                    m1_max, m2_max = 2, 2
+                m1_open = sum(1 for p in open_pos.values() if p["strat"] == "BB_1H")
+                m2_open = sum(1 for p in open_pos.values() if p["strat"] == "ST_1H")
+
+                if m1_open < m1_max:
+                    for _, sym, r in pre_sig["bb"].get(ts, ()):
+                        if sym in open_pos:
+                            continue
+                        if m1_open >= m1_max or len(open_pos) >= allowed_slots:
+                            break
+                        if _open_trade(sym, "BB_1H", r["d"], r["px"], r["sl_dist"], None, risk_mult, base_slots):
+                            m1_open += 1
+                if m2_open < m2_max:
+                    for _, sym, r in pre_sig["st"].get(ts, ()):
+                        if sym in open_pos:
+                            continue
+                        if m2_open >= m2_max or len(open_pos) >= allowed_slots:
+                            break
+                        if _open_trade(sym, "ST_1H", r["d"], r["px"], r["sl_dist"], None, risk_mult, base_slots):
+                            m2_open += 1
+            else:
+                for _, sym, c_px, bg in pre_sig["s2"].get(ts, ()):
+                    if sym in open_pos:
+                        continue
+                    if len(open_pos) >= allowed_slots:
+                        break
+                    _open_trade(sym, bg["strat"], bg["d"], c_px, bg["sl_dist"], bg["tp_rr"], risk_mult, base_slots)
+
+        sum_open_slots += len(open_pos)
+        if len(open_pos) >= base_slots:
+            full_slot_hours += 1
+
+    # Hitung klaster SL maksimum dalam jendela 24 jam
+    max_sl_24h = 0
+    left = 0
+    for right in range(len(sl_timestamps)):
+        while sl_timestamps[right] - sl_timestamps[left] > 86_400_000:
+            left += 1
+        if (right - left + 1) > max_sl_24h:
+            max_sl_24h = right - left + 1
 
     tp = sum(1 for x in trades_log if x["status"] == "TP")
     sl = sum(1 for x in trades_log if x["status"] == "SL")
@@ -735,135 +903,29 @@ def run_v6_hwm(data_map, specs, pre_s2, all_ts_full, start_ms, end_ms, vcfg):
     gw = sum(x["pnl_usd"] for x in trades_log if x["pnl_usd"] > 0)
     gl = abs(sum(x["pnl_usd"] for x in trades_log if x["pnl_usd"] < 0))
     pf = (gw / gl) if gl > 0 else (99.0 if gw > 0 else 0.0)
-    growth = (eq - INITIAL_CAPITAL) / INITIAL_CAPITAL * 100.0
-    brake_pct = (brake_hours / max(1, len(window_ts))) * 100.0
+    growth = (eq - init_cap) / init_cap * 100.0
+
+    avg_gb = (sum(st_givebacks) / len(st_givebacks)) if st_givebacks else 0.0
+    avg_st_win = (sum(st_wins_usd) / len(st_wins_usd)) if st_wins_usd else 0.0
+    n_h = max(1, len(window_ts))
+
     return {
         "tot": tot, "wr": wr, "pf": pf, "max_sl": max_sl, "max_dd": max_dd,
         "eq": eq, "growth": growth, "max_slot": max_slot_reached,
-        "brake_pct": brake_pct, "daily_curve": daily_curve,
+        "avg_gb": avg_gb, "avg_st_win": avg_st_win, "rev_hits": st_rev_triggers,
+        "avg_slots": sum_open_slots / float(n_h),
+        "full_slot_pct": full_slot_hours / float(n_h) * 100.0,
+        "max_sl_24h": max_sl_24h,
     }
 
 
 # ==============================================================================
-# 5. SIMULATOR MESIN 2: NON-DIRECTIONAL FUNDING ARBITRAGE (CASH & CARRY)
-# ==============================================================================
-def build_nondir_daily_curve(day_keys, funding_maps):
-    """
-    Simulasi Delta-Neutral Cash & Carry (67% Spot + 33% Short Futures 2x -> 100% Terlindung Nilai).
-    - Smart Switch: jika rata-rata funding 3 hari berbalik negatif, otomatis keluar ke USDT cash.
-    - Fallback ke estimasi konservatif +0.0085%/8H (~9.3% APR gross) bila endpoint funding diblokir relay.
-    """
-    active_syms = [s for s, m in funding_maps.items() if len(m) >= 500]
-    eq = 1.0
-    in_hedge = False
-    curve = {}
-    day_funding = {}
-
-    if active_syms:
-        per_day_vals = {}
-        for sym in active_syms:
-            for ts, fr in funding_maps[sym].items():
-                dk = ts // 86_400_000
-                per_day_vals.setdefault(dk, []).append(fr)
-        for dk, vals in per_day_vals.items():
-            day_funding[dk] = sum(vals) / float(len(active_syms))
-        source_note = f"Data Funding Rate Aktual Bybit ({' + '.join(active_syms)})"
-    else:
-        for dk in day_keys:
-            day_funding[dk] = 0.000085 * 3.0
-        source_note = "Estimasi Konservatif Baseline (0.0085%/8H | ~9.3% APR)"
-
-    recent_3d = []
-    hedge_ratio = 0.67
-    switch_fee = 0.0014 * hedge_ratio
-
-    for dk in day_keys:
-        df = day_funding.get(dk, 0.0)
-        recent_3d.append(df)
-        if len(recent_3d) > 3:
-            recent_3d.pop(0)
-        avg_3d = sum(recent_3d) / len(recent_3d)
-
-        if (not in_hedge) and avg_3d > 0.00010:
-            in_hedge = True
-            eq *= (1.0 - switch_fee)
-        elif in_hedge and avg_3d < -0.00005:
-            in_hedge = False
-            eq *= (1.0 - switch_fee)
-
-        if in_hedge:
-            eq *= (1.0 + df * hedge_ratio)
-        curve[dk] = eq
-
-    return curve, source_note
-
-
-def sim_portfolio_2engine(day_keys, dir_curve, nondir_curve, w_dir, rebal_days=90):
-    w_non = 1.0 - w_dir
-    cap_dir = 1.0 * w_dir
-    cap_non = 1.0 * w_non
-    peak = 1.0
-    max_dd = 0.0
-
-    prev_dk = day_keys[0]
-    daily_tot = {prev_dk: 1.0}
-    days_since_rebal = 0
-
-    for dk in day_keys[1:]:
-        r_dir = (dir_curve[dk] / dir_curve[prev_dk]) - 1.0 if dir_curve[prev_dk] > 0 else 0.0
-        r_non = (nondir_curve[dk] / nondir_curve[prev_dk]) - 1.0 if nondir_curve[prev_dk] > 0 else 0.0
-        if w_dir > 0.0:
-            cap_dir = max(0.0001, cap_dir * (1.0 + r_dir))
-        if w_non > 0.0:
-            cap_non = max(0.0001, cap_non * (1.0 + r_non))
-        tot = cap_dir + cap_non
-
-        days_since_rebal += 1
-        if rebal_days > 0 and days_since_rebal >= rebal_days and 0.0 < w_dir < 1.0:
-            cap_dir = tot * w_dir
-            cap_non = tot * w_non
-            days_since_rebal = 0
-
-        if tot > peak:
-            peak = tot
-        dd = (peak - tot) / peak * 100.0
-        if dd > max_dd:
-            max_dd = dd
-        daily_tot[dk] = tot
-        prev_dk = dk
-
-    end_val = daily_tot[day_keys[-1]]
-    tot_growth = (end_val - 1.0) * 100.0
-    years = max(0.5, (day_keys[-1] - day_keys[0]) / 365.0)
-    cagr = ((end_val ** (1.0 / years)) - 1.0) * 100.0
-    calmar = (cagr / max_dd) if max_dd > 0.1 else (cagr * 10.0)
-
-    q_green, q_total = 0, 0
-    step = 90
-    for idx in range(0, len(day_keys) - step, step):
-        v0 = daily_tot[day_keys[idx]]
-        v1 = daily_tot[day_keys[idx + step]]
-        q_total += 1
-        if v1 > v0:
-            q_green += 1
-
-    safe_withdraw_rate = max(0.01, (cagr / 100.0) * 0.75)
-    cap_for_10m_idr = 7500.0 / safe_withdraw_rate if cagr > 1.0 else 0.0
-
-    return {
-        "growth_2y": tot_growth, "cagr": cagr, "max_dd": max_dd,
-        "calmar": calmar, "q_green": q_green, "q_total": q_total,
-        "cap_10m": cap_for_10m_idr, "end_1000": 1000.0 * end_val,
-    }
-
-
-# ==============================================================================
-# 6. EKSEKUSI & CETAK LAPORAN KUANTITATIF KE GITHUB SUMMARY
+# 5. EKSEKUSI & CETAK LAPORAN LENGKAP KE GITHUB SUMMARY
 # ==============================================================================
 def main():
     end_ms = int(time.time() * 1000)
     full_start_ms = end_ms - TOTAL_DAYS * 86_400_000
-    print(f"🏁 UJI KUANTITATIF: PERBAIKAN HWM TRAP & PORTOFOLIO 2-MESIN ({TOTAL_DAYS} Hari)...")
+    print(f"🏁 UJI GABUNGAN: 5 DETEKTOR PEMBALIKAN TP ($14.50) + AUDIT SLOT ($50 & $100) — {TOTAL_DAYS} HARI...")
 
     specs = fetch_instrument_specs()
     data_map = {}
@@ -872,7 +934,10 @@ def main():
         k4 = fetch_klines_range(sym, 240, full_start_ms - 230 * 14_400_000, end_ms)
         k1 = fetch_klines_range(sym, 60, full_start_ms - 230 * 3_600_000, end_ms)
         if k4 and k1:
-            data_map[sym] = {"1H": precompute_tf(k1), "4H": precompute_tf(k4)}
+            data_map[sym] = {
+                "1H": precompute_tf(k1, with_exit_inds=True),
+                "4H": precompute_tf(k4, with_exit_inds=False),
+            }
 
     if not data_map:
         raise SystemExit("❌ Gagal mengambil data Bybit. Cek BYBIT_API_BASE & RELAY_SECRET.")
@@ -883,90 +948,107 @@ def main():
     day_ms = 86_400_000
     mid_ms = actual_end_ms - 360 * day_ms
 
-    print(f"⚙️ Precompute sinyal 7-Gate ({len(all_ts_full)} jam)...")
-    pre_s2 = precompute_s2_signals(data_map, all_ts_full)
-
-    print("⬇️ Mengambil data Funding Rate historis BTC & ETH untuk Mesin 2 (Non-Directional)...")
-    funding_maps = {s: fetch_funding_history(s, actual_start_ms, actual_end_ms) for s in FUNDING_COINS}
+    print(f"⚙️ Precompute sinyal APEX V6 & V5 ({len(all_ts_full)} jam | {fmt_date(actual_start_ms)}..{fmt_date(actual_end_ms)})...")
+    pre_sig = precompute_signals(data_map, all_ts_full)
 
     lines = [
-        "## 🔬 UJI KUANTITATIF: PERBAIKAN HWM TRAP & PORTOFOLIO 2-MESIN (2 TAHUN)",
-        f"- **Rentang Data:** `{fmt_date(actual_start_ms)}` s/d `{fmt_date(actual_end_ms)}` (`{actual_days}` Hari) | **Modal Uji V6:** `$14.50` | **Lev:** `10x` | **Slot:** `2 -> 3 @ $30 -> 4 @ $50`",
+        "## 🎯 UJI GABUNGAN: 5 DETEKTOR PEMBALIKAN TP (`$14.50`) + AUDIT JUMLAH SLOT (`$50` & `$100`)",
+        f"- **Rentang Data:** `{fmt_date(actual_start_ms)}` s/d `{fmt_date(actual_end_ms)}` (`{actual_days}` Hari) | **Lev:** `10x` | **Gerbang Reversal TP:** `>= +{REVERSAL_GATE_R:.1f}R`",
         "",
         "---",
-        "### 1A. Perbandingan 4 Variasi HWM Brake — Full 2 Tahun Non-Stop vs Tahun 1 OOS vs Tahun 2 IS",
-        "| Variasi Rem DD | Trd 2Thn | WR | PF | Waktu Direm | Max DD 2Thn | Thn 1 OOS | Thn 2 IS | Full 2Thn (Saldo / Growth) | Return/DD |",
-        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+        "### 1A. Uji 5 Detektor Pembalikan TP pada APEX V6 Asli — Modal Saat Ini (`$14.50` | Slot `2->3@$30->4@$50`)",
+        "| Skenario Detektor TP (ST-1H & ST-4H) | Trd (2Thn) | WR | PF | Max DD | Avg Giveback | Avg Win ST | Rev Hit | Thn 1 OOS | Thn 2 IS | Full 2Thn (Saldo / Growth) |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
 
-    full_results = {}
-    for vcfg in HWM_VARIANTS:
-        r_y1 = run_v6_hwm(data_map, specs, pre_s2, all_ts_full, actual_start_ms, mid_ms, vcfg)
-        r_y2 = run_v6_hwm(data_map, specs, pre_s2, all_ts_full, mid_ms, actual_end_ms, vcfg)
-        r_2y = run_v6_hwm(data_map, specs, pre_s2, all_ts_full, actual_start_ms, actual_end_ms, vcfg)
-        full_results[vcfg["id"]] = r_2y
-        ratio = r_2y["growth"] / max(1.0, r_2y["max_dd"])
+    for sc in EXIT_SCENARIOS:
+        em = sc["id"]
+        ry1 = run_sim(data_map, specs, pre_sig, all_ts_full, actual_start_ms, mid_ms, CUR_CAPITAL, "S2", em)
+        ry2 = run_sim(data_map, specs, pre_sig, all_ts_full, mid_ms, actual_end_ms, CUR_CAPITAL, "S2", em)
+        r2y = run_sim(data_map, specs, pre_sig, all_ts_full, actual_start_ms, actual_end_ms, CUR_CAPITAL, "S2", em)
         lines.append(
-            f"| **{vcfg['label']}** | {r_2y['tot']} | {r_2y['wr']:.1f}% | **{r_2y['pf']:.2f}** | "
-            f"`{r_2y['brake_pct']:.1f}%` | **-{r_2y['max_dd']:.1f}%** | {r_y1['growth']:+.1f}% | {r_y2['growth']:+.1f}% | "
-            f"**${r_2y['eq']:.2f} ({r_2y['growth']:+.1f}%)** | `{ratio:.2f}x` |"
+            f"| **{sc['label']}** | {r2y['tot']} | {r2y['wr']:.1f}% | **{r2y['pf']:.2f}** | -{r2y['max_dd']:.1f}% | "
+            f"`{r2y['avg_gb']:.1f}%` | `${r2y['avg_st_win']:.2f}` | `{r2y['rev_hits']}x` | "
+            f"{ry1['growth']:+.1f}% | **{ry2['growth']:+.1f}%** | **${r2y['eq']:.2f} ({r2y['growth']:+.1f}%)** |"
         )
 
-    lines.append("\n### 1B. Uji Rolling Start 12 Bulan (Masing-Masing 360 Hari) untuk 4 Variasi HWM")
-    lines.append("| Variasi Rem DD | Profit (x/12) | Min Start | Median Growth | Max Start | Worst DD | Worst SL |")
-    lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: |")
+    lines.append("\n### 1B. Uji 5 Detektor Pembalikan TP pada APEX V5 (M2 ST-1H) — Modal Saat Ini (`$14.50` | Slot `2->3@$30->4@$50`)")
+    lines.append("| Skenario Detektor TP (M2 ST-1H) | Trd (2Thn) | WR | PF | Max DD | Avg Giveback | Avg Win ST | Rev Hit | Thn 1 OOS | Thn 2 IS | Full 2Thn (Saldo / Growth) |")
+    lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
 
-    best_id, best_score = "HWM_ASLI", -1e9
-    for vcfg in HWM_VARIANTS:
-        r_list = []
+    for sc in EXIT_SCENARIOS:
+        em = sc["id"]
+        ry1 = run_sim(data_map, specs, pre_sig, all_ts_full, actual_start_ms, mid_ms, CUR_CAPITAL, "APEX", em)
+        ry2 = run_sim(data_map, specs, pre_sig, all_ts_full, mid_ms, actual_end_ms, CUR_CAPITAL, "APEX", em)
+        r2y = run_sim(data_map, specs, pre_sig, all_ts_full, actual_start_ms, actual_end_ms, CUR_CAPITAL, "APEX", em)
+        lines.append(
+            f"| **{sc['label']}** | {r2y['tot']} | {r2y['wr']:.1f}% | **{r2y['pf']:.2f}** | -{r2y['max_dd']:.1f}% | "
+            f"`{r2y['avg_gb']:.1f}%` | `${r2y['avg_st_win']:.2f}` | `{r2y['rev_hits']}x` | "
+            f"{ry1['growth']:+.1f}% | **{ry2['growth']:+.1f}%** | **${r2y['eq']:.2f} ({r2y['growth']:+.1f}%)** |"
+        )
+
+    # --------------------------------------------------------------------------
+    # BAGIAN 2A: AUDIT JUMLAH SLOT — MODAL $50.00 (APEX V6 ASLI BASELINE)
+    # --------------------------------------------------------------------------
+    lines.append("\n---")
+    lines.append("### 2A. Audit Jumlah Slot (Grup A — Modal Awal `$50.00` | APEX V6 Asli | Full 2 Tahun & Rolling 12 Bln)")
+    lines.append("| Skenario Slot (`$50`) | Trd 2Thn | WR | PF | AvgSlot / Penuh | SL24H / MaxSL | Max DD | Thn 1 OOS | Thn 2 IS | Full 2Thn (Saldo / Growth) | Roll 12Bln (Pos / Med / WorstDD) |")
+    lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
+
+    for sc in SLOT_SCENARIOS_50:
+        ry1 = run_sim(data_map, specs, pre_sig, all_ts_full, actual_start_ms, mid_ms, 50.0, "S2", "BASE", sc)
+        ry2 = run_sim(data_map, specs, pre_sig, all_ts_full, mid_ms, actual_end_ms, 50.0, "S2", "BASE", sc)
+        r2y = run_sim(data_map, specs, pre_sig, all_ts_full, actual_start_ms, actual_end_ms, 50.0, "S2", "BASE", sc)
+
+        roll_res = []
         for k in range(12):
             w_end = actual_end_ms - (11 - k) * 30 * day_ms
             w_start = w_end - 360 * day_ms
             if w_start < actual_start_ms:
                 continue
-            r_list.append(run_v6_hwm(data_map, specs, pre_s2, all_ts_full, w_start, w_end, vcfg))
-        gs = sorted(x["growth"] for x in r_list)
-        pos = sum(1 for g in gs if g > 0)
-        w_dd = max(x["max_dd"] for x in r_list)
-        w_sl = max(x["max_sl"] for x in r_list)
-        med = percentile(gs, 50)
+            roll_res.append(run_sim(data_map, specs, pre_sig, all_ts_full, w_start, w_end, 50.0, "S2", "BASE", sc))
+        gs = sorted(x["growth"] for x in roll_res)
+        r_pos = sum(1 for g in gs if g > 0)
+        r_med = percentile(gs, 50)
+        r_wdd = max(x["max_dd"] for x in roll_res)
+
         lines.append(
-            f"| **{vcfg['label']}** | `{pos}/{len(r_list)}` | {gs[0]:+.1f}% | **{med:+.1f}%** | "
-            f"{gs[-1]:+.1f}% | -{w_dd:.1f}% | {w_sl}x |"
-        )
-        r2 = full_results[vcfg["id"]]
-        score = (r2["growth"] / max(15.0, r2["max_dd"])) + (med / 50.0)
-        if score > best_score:
-            best_score = score
-            best_id = vcfg["id"]
-
-    best_dir = full_results[best_id]
-    day_keys = sorted(best_dir["daily_curve"].keys())
-    nondir_curve, fund_note = build_nondir_daily_curve(day_keys, funding_maps)
-
-    allocations = [
-        (1.00, "100% APEX V6 / 0% Cash&Carry (Murni Agresif)"),
-        (0.70, "70% APEX V6 / 30% Cash&Carry (Pertumbuhan Tinggi)"),
-        (0.50, "50% APEX V6 / 50% Cash&Carry (Seimbang)"),
-        (0.30, "30% APEX V6 / 70% Cash&Carry (Arus Kas / Living)"),
-        (0.00, "0% APEX V6 / 100% Cash&Carry (Murni Defensif)"),
-    ]
-
-    lines.append("\n---")
-    lines.append(f"### 2. Simulasi Kuantitatif Portofolio 2-Mesin (Mesin 1: `{best_id}` + Mesin 2: Cash & Carry)")
-    lines.append(f"- **Sumber Mesin 2:** {fund_note} | **Rebalancing:** Tiap `90` Hari | **Contoh Modal:** `$1,000`")
-    lines.append("| Alokasi Portofolio | Growth 2 Thn | CAGR/Thn | Max DD 2Thn | Calmar (CAGR/DD) | Kuartal Hijau | Saldo dari `$1,000` | Modal Est. Rp10Jt/Bln |")
-    lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
-
-    for w_dir, lbl in allocations:
-        p = sim_portfolio_2engine(day_keys, best_dir["daily_curve"], nondir_curve, w_dir, rebal_days=90)
-        cap_str = f"`${p['cap_10m']:,.0f}`" if p["cap_10m"] > 0 else "-"
-        lines.append(
-            f"| **{lbl}** | **{p['growth_2y']:+.1f}%** | **{p['cagr']:+.1f}%** | **-{p['max_dd']:.1f}%** | "
-            f"`{p['calmar']:.2f}x` | `{p['q_green']}/{p['q_total']}` | **`${p['end_1000']:,.0f}`** | {cap_str} |"
+            f"| **{sc['label']}** | {r2y['tot']} | {r2y['wr']:.1f}% | **{r2y['pf']:.2f}** | "
+            f"`{r2y['avg_slots']:.2f}` / `{r2y['full_slot_pct']:.1f}%` | `{r2y['max_sl_24h']}x` / `{r2y['max_sl']}x` | "
+            f"**-{r2y['max_dd']:.1f}%** | {ry1['growth']:+.1f}% | {ry2['growth']:+.1f}% | "
+            f"**${r2y['eq']:.2f} ({r2y['growth']:+.1f}%)** | `{r_pos}/{len(roll_res)}` / `{r_med:+.1f}%` / `-{r_wdd:.1f}%` |"
         )
 
-    lines.append("\n- *Catatan Modal Est. Rp10Jt/Bln: dihitung dari target penarikan aman `75%` CAGR setara `$7,500/tahun` (`~$625/bulan` @ Rp16.000/USD) agar pokok tetap bertumbuh melawan inflasi.*")
+    # --------------------------------------------------------------------------
+    # BAGIAN 2B: VALIDASI JUMLAH SLOT — MODAL $100.00 (APEX V6 ASLI BASELINE)
+    # --------------------------------------------------------------------------
+    lines.append("\n### 2B. Validasi Jumlah Slot (Grup B — Modal Awal `$100.00` | APEX V6 Asli | Full 2 Tahun & Rolling 12 Bln)")
+    lines.append("| Skenario Slot (`$100`) | Trd 2Thn | WR | PF | AvgSlot / Penuh | SL24H / MaxSL | Max DD | Thn 1 OOS | Thn 2 IS | Full 2Thn (Saldo / Growth) | Roll 12Bln (Pos / Med / WorstDD) |")
+    lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
+
+    for sc in SLOT_SCENARIOS_100:
+        ry1 = run_sim(data_map, specs, pre_sig, all_ts_full, actual_start_ms, mid_ms, 100.0, "S2", "BASE", sc)
+        ry2 = run_sim(data_map, specs, pre_sig, all_ts_full, mid_ms, actual_end_ms, 100.0, "S2", "BASE", sc)
+        r2y = run_sim(data_map, specs, pre_sig, all_ts_full, actual_start_ms, actual_end_ms, 100.0, "S2", "BASE", sc)
+
+        roll_res = []
+        for k in range(12):
+            w_end = actual_end_ms - (11 - k) * 30 * day_ms
+            w_start = w_end - 360 * day_ms
+            if w_start < actual_start_ms:
+                continue
+            roll_res.append(run_sim(data_map, specs, pre_sig, all_ts_full, w_start, w_end, 100.0, "S2", "BASE", sc))
+        gs = sorted(x["growth"] for x in roll_res)
+        r_pos = sum(1 for g in gs if g > 0)
+        r_med = percentile(gs, 50)
+        r_wdd = max(x["max_dd"] for x in roll_res)
+
+        lines.append(
+            f"| **{sc['label']}** | {r2y['tot']} | {r2y['wr']:.1f}% | **{r2y['pf']:.2f}** | "
+            f"`{r2y['avg_slots']:.2f}` / `{r2y['full_slot_pct']:.1f}%` | `{r2y['max_sl_24h']}x` / `{r2y['max_sl']}x` | "
+            f"**-{r2y['max_dd']:.1f}%** | {ry1['growth']:+.1f}% | {ry2['growth']:+.1f}% | "
+            f"**${r2y['eq']:.2f} ({r2y['growth']:+.1f}%)** | `{r_pos}/{len(roll_res)}` / `{r_med:+.1f}%` / `-{r_wdd:.1f}%` |"
+        )
 
     report = "\n".join(lines)
     print("\n" + report)
