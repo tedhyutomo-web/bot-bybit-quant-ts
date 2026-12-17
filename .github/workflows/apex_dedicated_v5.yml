@@ -29,4 +29,4 @@ jobs:
           INITIAL_CAPITAL_USDT: "11.7"
           PEAK_EQUITY_USDT: "11.7"
           ENABLE_LIVE_EXECUTION: "true" # Ubah ke "true" setelah 1-2x Dry-Run aman
-        run: python apex_dedicated_v5.py
+        run: python apex_v6.py
