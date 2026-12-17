@@ -1,10 +1,10 @@
-name: APEX Dedicated V5 (24/7)
+name: APEX V6 (24/7)
 
 on:
   workflow_dispatch:
 
 concurrency:
-  group: apex-dedicated-v5-live
+  group: apex-v6
   cancel-in-progress: false
 
 jobs:
@@ -19,7 +19,7 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Jalankan APEX Dedicated V5
+      - name: Jalankan APEX V6
         env:
           BYBIT_API_KEY: ${{ secrets.BYBIT_API_KEY }}
           BYBIT_API_SECRET: ${{ secrets.BYBIT_API_SECRET }}
@@ -29,4 +29,4 @@ jobs:
           INITIAL_CAPITAL_USDT: "11.7"
           PEAK_EQUITY_USDT: "11.7"
           ENABLE_LIVE_EXECUTION: "true" # Ubah ke "true" setelah 1-2x Dry-Run aman
-        run: python apex_dedicated_v5.py
+        run: python apex_v6.py
