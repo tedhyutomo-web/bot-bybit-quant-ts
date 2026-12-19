@@ -958,10 +958,29 @@ def main():
 
     live_pos, _ = get_positions_and_orders() if has_action else (positions, orders)
     live_wal = get_wallet() if has_action else wallet
+    live_wb = live_wal["walletBalance"]
+    live_base_slots = calc_base_slots_s1(live_wb)
+    live_risk = get_perf_and_risk_state(live_wb, live_base_slots) if has_action else risk
+
     post_sheets({
-        "action": "SYNC_LIVE", "tanggal": now_wita_str(),
+        "action": "SYNC_LIVE",
+        "tanggal": now_wita_str(),
         "mode_data": "LIVE" if LIVE_EXECUTION else "DRY-RUN",
-        "equity": round(live_wal["equity"], 2), "available": round(live_wal["available"], 2),
+        "equity": round(live_wal["equity"], 2),
+        "wallet_realized": round(live_wb, 2),
+        "available": round(live_wal["available"], 2),
+        "peak_balance": round(live_risk["peak"], 2),
+        "dd_pct": round(live_risk["dd_pct"] * 100.0, 2),
+        "risk_mult": live_risk["risk_mult"],
+        "unlock_mode": live_risk["unlock_mode_active"],
+        "recovery_unlocked": live_risk["recovery_unlocked"],
+        "base_slots": live_base_slots,
+        "allowed_slots": live_risk["allowed_slots"],
+        "cur_sl": live_risk["cur_sl"],
+        "cur_tp": live_risk["cur_tp"],
+        "streak_brake_6h": live_risk["cooldown_active"],
+        "btc_4h_status": "CRASH BLOCK" if btc_crash else ("PUMP BLOCK" if btc_pump else "AMAN"),
+        "btc_4h_chg": round(btc_chg * 100.0, 2),
         "positions": live_pos,
     })
 
