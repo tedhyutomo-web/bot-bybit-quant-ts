@@ -1,4 +1,4 @@
-name: APEX Dedicated V5 (24/7)
+name: APEX V6 (24/7)
 
 on:
   workflow_dispatch:
@@ -19,7 +19,7 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Jalankan APEX Dedicated V5
+      - name: Jalankan APEX V6
         env:
           BYBIT_API_KEY: ${{ secrets.BYBIT_API_KEY }}
           BYBIT_API_SECRET: ${{ secrets.BYBIT_API_SECRET }}
