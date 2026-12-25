@@ -9,42 +9,47 @@ import urllib.request
 from datetime import datetime, timezone
 
 # ==============================================================================
-# BACKTEST "TEORI KEHAMPAAN V3" — DETEKTOR LEDAKAN BERITA (TANPA JEDA JAM KAKU)
+# BACKTEST "SWEET SPOT TRAP BREAKOUT" (SQUEEZE + BUILD-UP + STOP-MARKET 1H)
 # ==============================================================================
-# Perbaikan dari V2:
-#   1. Hapus Jeda Jam Kaku (0H Global, 0H Per-Koin):
-#      Diganti "Price Reset" — setelah selesai trade, koin cukup menunggu harga
-#      kembali menyentuh EMA 28 (gelombang lama hampa) agar tidak melewatkan
-#      ledakan berita baru meski hanya berselang beberapa jam.
-#   2. Detektor Ledakan Berita (Extreme Anomaly) & 2-Candle Searah:
-#      - Mode 1-Candle Marubozu: Vol >= 3.0x/4.0x SMA20, Body >= 1.8/2.0 ATR,
-#        wick berlawanan <= 15% (dominasi penuh satu arah).
-#      - Mode 2-Candle (Long-Long / Short-Short): 2 candle 15m berturut-turut
-#        searah, masing-masing Body >= 0.8 ATR, Vol >= 2.5x SMA20, di luar BB.
-#   3. TP Realitas Pasar (Parabolik + 1-Cdl berlawanan, atau Close tembus EMA14).
-#   4. SL Rapat Struktur (1-Candle 0.20 ATR vs 2-Candle 0.35 ATR) + Fee 0.15%.
+# 4 Metode Validasi Penuh (720 Hari / 2 Tahun):
+#   1. OOS vs IS      : Thn 1 OOS vs Thn 2 IS vs Full 2Thn
+#   2. Walk-Forward   : Per Kuartal (90 Hari)
+#   3. Rolling 12 Bln : 12 Titik Start x 360 Hari (Pos / Med / WorstDD)
+#   4. Monte Carlo    : 2.000x (Order Shuffle + Bootstrap 1Thn + P5 + DD>=50%)
+#
+# Keunggulan Entry Tidak Lambat:
+#   - Order jebakan (Buy Stop / Sell Stop) ditanam di awal candle 1H berdasarkan
+#     Donchian(20) + Buffer ATR dari candle tertutup sebelumnya (Zero Look-Ahead).
+#   - Begitu harga intraday (High/Low) menyentuh trigger, order langsung aktif
+#     di awal ledakan TANPA menunggu candle 1H selesai!
 # ==============================================================================
 
 BYBIT_BASE = os.getenv("BYBIT_API_BASE", "https://api.bybit.com").rstrip("/")
 RELAY_SECRET = os.getenv("RELAY_SECRET", "").strip()
-TEST_DAYS = int(os.getenv("KEHAMPAAN_DAYS", "90"))
-MC_RUNS = int(os.getenv("MC_RUNS", "1000"))
+TEST_DAYS = int(os.getenv("TRAP_DAYS", "720"))
+MC_RUNS = int(os.getenv("MC_RUNS", "2000"))
 
 INIT_CAP = 14.50
 LEVERAGE = 10
 RISK_PCT = 0.03
 MIN_ORDER_USD = 5.0
 FEE_PER_SIDE = 0.00055      # Taker fee Bybit 0.055%
-SLIPPAGE_PER_SIDE = 0.0002  # Estimasi slippage market order 15m (0.02%)
+SLIPPAGE_PER_SIDE = 0.00025 # Slippage Stop-Market saat breakout (0.025%)
 
-MID_COINS_7 = ["NEARUSDT", "ETHUSDT", "SUIUSDT", "XRPUSDT", "BNBUSDT", "LINKUSDT", "AVAXUSDT"]
-EXCLUDE_STABLE = set(MID_COINS_7 + ["BTCUSDT", "USDCUSDT", "USDEUSDT", "FDUSDUSDT", "TUSDUSDT"])
+# Grup B: 8 Koin Utama (Top 7 + BTC)
+CORE_8_COINS = ["BTCUSDT", "NEARUSDT", "ETHUSDT", "SUIUSDT", "XRPUSDT", "BNBUSDT", "LINKUSDT", "AVAXUSDT"]
+# Pool kandidat Altcoin volatil lama (punya histori penuh 2 tahun di Bybit)
+ALT_POOL_2Y = [
+    "SOLUSDT", "DOGEUSDT", "PEPEUSDT", "WIFUSDT", "ORDIUSDT", "TIAUSDT",
+    "INJUSDT", "FETUSDT", "OPUSDT", "ARBUSDT", "SEIUSDT", "APTUSDT",
+    "RNDRUSDT", "STXUSDT", "GALAUSDT", "RUNEUSDT", "FTMUSDT", "IMXUSDT"
+]
 
 SCENARIOS = [
-    {"id": "N1", "label": "N1. News Spike (1-Cdl | Vol>=3x | Body>=1.8ATR | SL 1C)",      "mode": "1C_NEWS", "vol_m": 3.0, "body_m": 1.8, "sl_mode": "1C", "sl_atr": 0.20},
-    {"id": "N2", "label": "N2. Extreme News (1-Cdl | Vol>=4x | Body>=2.0ATR | SL 1C)",    "mode": "1C_NEWS", "vol_m": 4.0, "body_m": 2.0, "sl_mode": "1C", "sl_atr": 0.20},
-    {"id": "N3", "label": "N3. Long-Long/Short-Short (2-Cdl | Vol>=2.5x | SL 1C)",        "mode": "2C_TREND","vol_m": 2.5, "body_m": 0.8, "sl_mode": "1C", "sl_atr": 0.20},
-    {"id": "N4", "label": "N4. Long-Long/Short-Short Anti-Wick (2-Cdl | Vol>=2.5x | 2C)", "mode": "2C_TREND","vol_m": 2.5, "body_m": 0.8, "sl_mode": "2C", "sl_atr": 0.35},
+    {"id": "T1", "label": "T1. Sweet Spot Murni (Squeeze+BuildUp | Buf 0.35ATR | Trail EMA20)", "buf": 0.35, "buildup": True,  "exit_mode": "EMA20"},
+    {"id": "T2", "label": "T2. Sweet Spot ST-1H (Squeeze+BuildUp | Buf 0.35ATR | Trail ST1H)",  "buf": 0.35, "buildup": True,  "exit_mode": "ST1H"},
+    {"id": "T3", "label": "T3. Fast Trap (Squeeze Only | Buf 0.25ATR | Trail EMA20)",           "buf": 0.25, "buildup": False, "exit_mode": "EMA20"},
+    {"id": "T4", "label": "T4. Fast Trap ST-1H (Squeeze Only | Buf 0.25ATR | Trail ST1H)",      "buf": 0.25, "buildup": False, "exit_mode": "ST1H"},
 ]
 
 
@@ -63,7 +68,7 @@ def percentile(sorted_vals, p):
 
 
 def _headers():
-    h = {"Accept": "application/json", "User-Agent": "ApexKehampaanV3/1.0"}
+    h = {"Accept": "application/json", "User-Agent": "ApexTrapBreakout2Y/1.0"}
     if RELAY_SECRET:
         h["x-relay-secret"] = RELAY_SECRET
     return h
@@ -86,32 +91,32 @@ def api_get(path, params=None):
     return {}
 
 
-# ==============================================================================
-# 1. DYNAMIC SCREENER: 12 ALTCOIN HIGH-MOMENTUM LIKUID BYBIT
-# ==============================================================================
-def screen_high_momentum_altcoins(top_n=12):
+def screen_altcoins_2y(top_n=10):
+    """Pilih Top N altcoin paling volatil & likuid dari pool altcoin berusia >= 2 tahun."""
     res = api_get("/v5/market/tickers", {"category": "linear"})
+    pool_set = set(ALT_POOL_2Y)
     cands = []
     for t in res.get("list", []):
         sym = t.get("symbol", "")
-        if not sym.endswith("USDT") or sym in EXCLUDE_STABLE or sym.startswith("1000000"):
+        if sym not in pool_set:
             continue
         turnover = float(t.get("turnover24h") or 0.0)
-        last = float(t.get("lastPrice") or 0.0)
         hi24 = float(t.get("highPrice24h") or 0.0)
         lo24 = float(t.get("lowPrice24h") or 0.0)
         chg24 = abs(float(t.get("price24hPcnt") or 0.0))
-        if turnover < 15_000_000 or last <= 0 or lo24 <= 0:
+        if turnover < 10_000_000 or lo24 <= 0:
             continue
-        range_pct = (hi24 - lo24) / lo24
-        score = (range_pct * 0.6 + chg24 * 0.4) * math.log10(max(turnover, 10.0))
-        cands.append((score, sym, chg24 * 100.0, range_pct * 100.0, turnover / 1e6))
-
+        rng = (hi24 - lo24) / lo24
+        score = (rng * 0.6 + chg24 * 0.4) * math.log10(max(turnover, 10.0))
+        cands.append((score, sym))
     cands.sort(key=lambda x: -x[0])
     picked = [x[1] for x in cands[:top_n]]
-    print(f"🔎 Screener Top {len(picked)} High-Momentum Altcoins (Turnover >= $15M):")
-    for sc, sym, chg, rng, to_m in cands[:top_n]:
-        print(f"   - {sym:12s} | |24H|: {chg:5.1f}% | Range: {rng:5.1f}% | Vol24H: ${to_m:6.1f}M")
+    if len(picked) < top_n:
+        for s in ALT_POOL_2Y:
+            if s not in picked:
+                picked.append(s)
+            if len(picked) >= top_n:
+                break
     return picked
 
 
@@ -132,14 +137,14 @@ def fetch_specs(symbols):
     return specs
 
 
-def fetch_klines_15m(symbol, start_ms, end_ms):
+def fetch_klines(symbol, interval, start_ms, end_ms):
     all_rows = {}
     cur_end = end_ms
-    step_ms = 15 * 60 * 1000
-    for _ in range(15):
+    step_ms = int(interval) * 60 * 1000
+    for _ in range(25):
         res = api_get("/v5/market/kline", {
             "category": "linear", "symbol": symbol,
-            "interval": "15", "limit": 1000, "end": cur_end
+            "interval": str(interval), "limit": 1000, "end": cur_end
         })
         raw = res.get("list", [])
         if not raw:
@@ -147,26 +152,25 @@ def fetch_klines_15m(symbol, start_ms, end_ms):
         oldest_ts = None
         for r in raw:
             ts = int(r[0])
-            all_rows[ts] = (ts, float(r[1]), float(r[2]), float(r[3]), float(r[4]), float(r[5]))
+            all_rows[ts] = (ts, float(r[1]), float(r[2]), float(r[3]), float(r[4]))
             if oldest_ts is None or ts < oldest_ts:
                 oldest_ts = ts
         if oldest_ts is None or oldest_ts <= start_ms:
             break
         cur_end = oldest_ts - step_ms
-        time.sleep(0.04)
+        time.sleep(0.03)
 
     rows = [all_rows[k] for k in sorted(all_rows.keys())]
-    if len(rows) < 300:
+    if len(rows) < 500:
         return None
     return {
         "t": [x[0] for x in rows], "o": [x[1] for x in rows],
-        "h": [x[2] for x in rows], "l": [x[3] for x in rows],
-        "c": [x[4] for x in rows], "v": [x[5] for x in rows],
+        "h": [x[2] for x in rows], "l": [x[3] for x in rows], "c": [x[4] for x in rows],
     }
 
 
 # ==============================================================================
-# 2. INDIKATOR 15M (EMA 7/14/28, ATR 14, BB 20, SMA VOL 20)
+# INDIKATOR 1H & 4H (EMA, ATR, DONCHIAN 20, BB WIDTH SQUEEZE, SUPERTREND 1H)
 # ==============================================================================
 def ema_series(vals, period):
     n = len(vals)
@@ -198,70 +202,91 @@ def atr_series(h, l, c, period=14):
     return out
 
 
-def precompute_15m(kl):
-    t, o, h, l, c, v = kl["t"], kl["o"], kl["h"], kl["l"], kl["c"], kl["v"]
+def supertrend_series(h, l, c, period=10, mult=3.0):
     n = len(c)
-    e7 = ema_series(c, 7)
-    e14 = ema_series(c, 14)
-    e28 = ema_series(c, 28)
-    atr = atr_series(h, l, c, 14)
+    atr = atr_series(h, l, c, period)
+    st_dir, st_val = [0] * n, [None] * n
+    upper, lower = [0.0] * n, [0.0] * n
+    for i in range(period, n):
+        if atr[i] is None:
+            continue
+        hl2 = (h[i] + l[i]) / 2.0
+        bu, bl = hl2 + mult * atr[i], hl2 - mult * atr[i]
+        if i == period or st_val[i - 1] is None:
+            upper[i], lower[i] = bu, bl
+            st_dir[i] = 1 if c[i] >= hl2 else -1
+            st_val[i] = lower[i] if st_dir[i] == 1 else upper[i]
+            continue
+        upper[i] = bu if (bu < upper[i - 1] or c[i - 1] > upper[i - 1]) else upper[i - 1]
+        lower[i] = bl if (bl > lower[i - 1] or c[i - 1] < lower[i - 1]) else lower[i - 1]
+        st_dir[i] = (-1 if c[i] < lower[i] else 1) if st_dir[i - 1] == 1 else (1 if c[i] > upper[i] else -1)
+        st_val[i] = lower[i] if st_dir[i] == 1 else upper[i]
+    return st_dir, st_val
 
-    up_bb, lo_bb, vol_ma = [None] * n, [None] * n, [None] * n
-    for i in range(19, n):
-        wc = c[i - 19:i + 1]
+
+def precompute_coin(k1, k4):
+    t1, o1, h1, l1, c1 = k1["t"], k1["o"], k1["h"], k1["l"], k1["c"]
+    n1 = len(c1)
+    e20 = ema_series(c1, 20)
+    atr = atr_series(h1, l1, c1, 14)
+    st_dir, st_val = supertrend_series(h1, l1, c1, 10, 3.0)
+
+    # EMA 200 4H dipetakan ke setiap candle 1H secara Zero Look-Ahead
+    t4, c4 = k4["t"], k4["c"]
+    e200_4 = ema_series(c4, 200)
+    macro_dir = [0] * n1
+    j4 = 0
+    for i in range(n1):
+        while j4 + 1 < len(t4) and t4[j4 + 1] + 14_400_000 <= t1[i] + 3_600_000:
+            j4 += 1
+        if e200_4[j4] is not None:
+            macro_dir[i] = 1 if c4[j4] > e200_4[j4] else -1
+
+    don_hi, don_lo, bb_w = [None] * n1, [None] * n1, [None] * n1
+    squeeze_ok = [False] * n1
+    for i in range(20, n1):
+        don_hi[i] = max(h1[i - 20:i])
+        don_lo[i] = min(l1[i - 20:i])
+        wc = c1[i - 19:i + 1]
         m = sum(wc) / 20.0
         sd = math.sqrt(sum((x - m) ** 2 for x in wc) / 20.0)
-        up_bb[i] = m + 2.0 * sd
-        lo_bb[i] = m - 2.0 * sd
-        vol_ma[i] = sum(v[i - 19:i + 1]) / 20.0
+        bb_w[i] = (4.0 * sd / m) if m > 1e-12 else 0.0
+
+    for i in range(120, n1):
+        hw = [bb_w[k] for k in range(i - 100, i) if bb_w[k] is not None]
+        if len(hw) >= 50:
+            hw.sort()
+            p30 = percentile(hw, 30)
+            if bb_w[i] is not None and bb_w[i] <= p30:
+                squeeze_ok[i] = True
 
     return {
-        "t": t, "o": o, "h": h, "l": l, "c": c, "v": v,
-        "t_idx": {ts: idx for idx, ts in enumerate(t)},
-        "e7": e7, "e14": e14, "e28": e28, "atr": atr,
-        "up_bb": up_bb, "lo_bb": lo_bb, "vol_ma": vol_ma,
+        "t": t1, "o": o1, "h": h1, "l": l1, "c": c1,
+        "t_idx": {ts: idx for idx, ts in enumerate(t1)},
+        "e20": e20, "atr": atr, "st_dir": st_dir, "st_val": st_val,
+        "macro_dir": macro_dir, "don_hi": don_hi, "don_lo": don_lo,
+        "squeeze_ok": squeeze_ok,
     }
 
 
 # ==============================================================================
-# 3. SIMULATOR V3 (PRICE RESET EMA28 + DETEKTOR LEDAKAN BERITA / 2-CANDLE)
+# SIMULATOR CONDITIONAL STOP-MARKET BREAKOUT (ZERO LOOK-AHEAD, INSTANT TRIGGER)
 # ==============================================================================
-def run_sim_v3(data_map, coin_pool, specs, all_ts, start_ms, end_ms, sc):
+def run_sim_trap(data_map, coin_pool, specs, all_ts, start_ms, end_ms, sc):
     lo_i = bisect.bisect_left(all_ts, start_ms)
     hi_i = bisect.bisect_right(all_ts, end_ms)
     window_ts = all_ts[lo_i:hi_i]
 
     eq, peak, max_dd = INIT_CAP, INIT_CAP, 0.0
     open_pos = {}
-    need_reset = {}
-
-    trades = []
-    ret_fracs = []
-    total_fee_usd = 0.0
-    sl_count, tp_count = 0, 0
-
-    mode = sc["mode"]
-    vol_m = sc["vol_m"]
-    body_m = sc["body_m"]
-    sl_mode = sc["sl_mode"]
-    sl_atr = sc["sl_atr"]
+    trades, ret_fracs = [], []
+    tp_cnt, sl_cnt = 0, 0
+    buf_m = sc["buf"]
+    req_buildup = sc["buildup"]
+    exit_mode = sc["exit_mode"]
 
     for ts in window_ts:
-        # 0. UPDATE STATUS PRICE RESET (SENTUH EMA 28 = GELOMBANG LAMA SELESAI)
-        for sym in list(need_reset.keys()):
-            if not need_reset[sym]:
-                continue
-            d = data_map.get(sym)
-            if not d:
-                continue
-            i = d["t_idx"].get(ts)
-            if i is None:
-                continue
-            e28 = d["e28"][i]
-            if e28 is not None and d["l"][i] <= e28 <= d["h"][i]:
-                need_reset[sym] = False
-
-        # 1. KELOLA POSISI AKTIF
+        # 1. KELOLA POSISI AKTIF (Hard SL dicek dulu, baru Trailing Exit saat close 1H)
         for sym in list(open_pos.keys()):
             d = data_map[sym]
             i = d["t_idx"].get(ts)
@@ -269,25 +294,23 @@ def run_sim_v3(data_map, coin_pool, specs, all_ts, start_ms, end_ms, sc):
                 continue
             pos = open_pos[sym]
             is_long = pos["dir"] == "LONG"
-            o, h, l, c = d["o"][i], d["h"][i], d["l"][i], d["c"][i]
-            e7, e14, atr = d["e7"][i], d["e14"][i], d["atr"][i]
+            h, l, c = d["h"][i], d["l"][i], d["c"][i]
 
             closed_px = None
-            hit_sl = (l <= pos["sl"]) if is_long else (h >= pos["sl"])
-            if hit_sl:
+            if (is_long and l <= pos["sl"]) or ((not is_long) and h >= pos["sl"]):
                 closed_px = pos["sl"]
-            elif e7 is not None and e14 is not None and atr is not None:
-                parabolic = (abs(c - e7) >= 1.5 * atr)
-                opp_candle = (c < o) if is_long else (c > o)
-                hit_ema14 = (c <= e14) if is_long else (c >= e14)
-                if (parabolic and opp_candle) or hit_ema14:
-                    closed_px = c
+            else:
+                if exit_mode == "EMA20" and d["e20"][i] is not None:
+                    if (is_long and c < d["e20"][i]) or ((not is_long) and c > d["e20"][i]):
+                        closed_px = c
+                elif exit_mode == "ST1H":
+                    if (is_long and d["st_dir"][i] == -1) or ((not is_long) and d["st_dir"][i] == 1):
+                        closed_px = c
 
             if closed_px is not None:
                 gross_pct = ((closed_px - pos["entry"]) / pos["entry"]) if is_long else ((pos["entry"] - closed_px) / pos["entry"])
                 cost_pct = 2.0 * (FEE_PER_SIDE + SLIPPAGE_PER_SIDE)
                 pnl_usd = max(-(pos["notional"] / pos["lev"]), pos["notional"] * (gross_pct - cost_pct))
-                total_fee_usd += pos["notional"] * cost_pct
                 eq_before = max(0.01, eq)
                 eq = max(0.01, eq + pnl_usd)
                 peak = max(peak, eq)
@@ -295,115 +318,119 @@ def run_sim_v3(data_map, coin_pool, specs, all_ts, start_ms, end_ms, sc):
                 ret_fracs.append(max(-0.95, pnl_usd / eq_before))
                 trades.append(pnl_usd)
                 if pnl_usd > 0:
-                    tp_count += 1
+                    tp_cnt += 1
                 else:
-                    sl_count += 1
-                need_reset[sym] = True
+                    sl_cnt += 1
                 del open_pos[sym]
 
-        # 2. KAPASITAS SLOT (Tanpa jeda jam global!)
-        max_slots = 3 if eq >= 50.0 else 2
-        if eq < 2.0 or len(open_pos) >= max_slots:
+        # 2. KAPASITAS SLOT S1 + TIERED DD BRAKE
+        base_slots = 5 if eq >= 75 else (4 if eq >= 50 else (3 if eq >= 30 else 2))
+        dd_now = (peak - eq) / peak if peak > 0 else 0.0
+        risk_mult, allow_slots = 1.0, base_slots
+        if dd_now >= 0.20:
+            risk_mult, allow_slots = 0.35, 1
+        elif dd_now >= 0.15:
+            risk_mult, allow_slots = 0.50, 1
+        elif dd_now >= 0.10:
+            risk_mult = 0.70
+
+        if eq < 2.0 or len(open_pos) >= allow_slots:
             continue
 
-        # 3. SCAN LEDAKAN BERITA / 2-CANDLE SEARAH
-        cands = []
+        # 3. SIMULASI ORDER JEBAKAN (STOP-MARKET) YG DIPASANG DARI CANDLE SEBELUMNYA (i-1)
+        #    Jika harga intraday candle i (High/Low) menyentuh trigger -> INSTANT ENTRY!
         for sym in coin_pool:
-            if sym not in data_map or sym in open_pos or need_reset.get(sym, False):
+            if len(open_pos) >= allow_slots:
+                break
+            if sym not in data_map or sym in open_pos:
                 continue
             d = data_map[sym]
             i = d["t_idx"].get(ts)
-            if i is None or i < 30:
+            if i is None or i < 125:
                 continue
 
-            o, h, l, c, v = d["o"][i], d["h"][i], d["l"][i], d["c"][i], d["v"][i]
-            e7, e14, e28, atr = d["e7"][i], d["e14"][i], d["e28"][i], d["atr"][i]
-            up_bb, lo_bb, vma = d["up_bb"][i], d["lo_bb"][i], d["vol_ma"][i]
-            if any(x is None for x in (e7, e14, e28, atr, up_bb, lo_bb, vma)) or atr <= 1e-12 or vma <= 0:
+            p = i - 1  # Semua syarat jebakan dihitung murni dari candle tertutup p = i - 1
+            if not d["squeeze_ok"][p]:
+                continue
+            mdir = d["macro_dir"][p]
+            R, S, atr = d["don_hi"][p], d["don_lo"][p], d["atr"][p]
+            if mdir == 0 or R is None or S is None or atr is None or atr <= 1e-12:
                 continue
 
-            rng = max(h - l, 1e-12)
-            body = abs(c - o)
+            mid_box = (R + S) / 2.0
             direction = None
+            trig_px = None
 
-            if mode == "1C_NEWS":
-                if body < body_m * atr or v < vol_m * vma or abs(c - e7) > 4.0 * atr:
-                    continue
-                if e7 > e14 > e28 and c > o and c > up_bb and ((h - c) / rng <= 0.15):
+            if mdir == 1:
+                if req_buildup:
+                    if not (d["c"][p] > mid_box and d["c"][p - 1] > mid_box and d["c"][p - 2] > mid_box and (R - d["c"][p]) <= 1.2 * atr):
+                        continue
+                trig_px = R + buf_m * atr
+                if d["o"][i] < trig_px <= d["h"][i]:
                     direction = "LONG"
-                elif e7 < e14 < e28 and c < o and c < lo_bb and ((c - l) / rng <= 0.15):
+
+            elif mdir == -1:
+                if req_buildup:
+                    if not (d["c"][p] < mid_box and d["c"][p - 1] < mid_box and d["c"][p - 2] < mid_box and (d["c"][p] - S) <= 1.2 * atr):
+                        continue
+                trig_px = S - buf_m * atr
+                if d["l"][i] <= trig_px < d["o"][i]:
                     direction = "SHORT"
 
-            elif mode == "2C_TREND":
-                po, ph, pl, pc = d["o"][i - 1], d["h"][i - 1], d["l"][i - 1], d["c"][i - 1]
-                pbody = abs(pc - po)
-                if body < body_m * atr or pbody < body_m * atr or v < vol_m * vma or abs(c - e7) > 4.0 * atr:
-                    continue
-                if e7 > e14 > e28 and c > o and pc > po and c > pc and c > up_bb and ((h - c) / rng <= 0.20):
-                    direction = "LONG"
-                elif e7 < e14 < e28 and c < o and pc < po and c < pc and c < lo_bb and ((c - l) / rng <= 0.20):
-                    direction = "SHORT"
-
-            if direction:
-                score = (body / atr) * (v / vma)
-                cands.append((score, sym, i, direction))
-
-        cands.sort(key=lambda x: -x[0])
-        for score, sym, i, direction in cands:
-            if len(open_pos) >= max_slots:
-                break
-            d = data_map[sym]
-            h, l, c, atr = d["h"][i], d["l"][i], d["c"][i], d["atr"][i]
-            if sl_mode == "1C":
-                sl_px = (l - sl_atr * atr) if direction == "LONG" else (h + sl_atr * atr)
-            else:
-                low2, hi2 = min(l, d["l"][i - 1]), max(h, d["h"][i - 1])
-                sl_px = (low2 - sl_atr * atr) if direction == "LONG" else (hi2 + sl_atr * atr)
-
-            sl_dist = abs(c - sl_px)
-            if sl_dist <= c * 0.002:
+            if not direction:
                 continue
 
+            raw_sl = max(abs(trig_px - mid_box), 1.5 * atr)
             sp = specs.get(sym, {"min_qty": 0.0, "min_notional": MIN_ORDER_USD, "max_lev": 20})
             eff_lev = min(LEVERAGE, sp["max_lev"])
-            coin_min = max(sp["min_notional"], sp["min_qty"] * c)
-            max_notional = (eq / float(max_slots)) * 0.95 * float(eff_lev)
+            sl_dist = min(raw_sl, trig_px * (0.80 / float(eff_lev)))
+            sl_px = (trig_px - sl_dist) if direction == "LONG" else (trig_px + sl_dist)
+
+            coin_min = max(sp["min_notional"], sp["min_qty"] * trig_px)
+            max_notional = (eq / float(base_slots)) * 0.95 * float(eff_lev)
             if max_notional < coin_min:
                 continue
-
-            target_notional = (eq * RISK_PCT) / max(sl_dist / c, 0.004)
+            target_notional = (eq * RISK_PCT * risk_mult) / max(sl_dist / trig_px, 0.005)
             notional = max(coin_min, min(target_notional, max_notional))
-            open_pos[sym] = {
-                "dir": direction, "entry": c, "sl": sl_px,
-                "notional": notional, "lev": eff_lev,
-            }
+
+            # Konservatif: cek apakah SL langsung tersentuh di candle yang sama setelah trigger
+            if (direction == "LONG" and d["l"][i] <= sl_px) or (direction == "SHORT" and d["h"][i] >= sl_px):
+                gross_pct = -sl_dist / trig_px
+                cost_pct = 2.0 * (FEE_PER_SIDE + SLIPPAGE_PER_SIDE)
+                pnl_usd = max(-(notional / eff_lev), notional * (gross_pct - cost_pct))
+                eq_before = max(0.01, eq)
+                eq = max(0.01, eq + pnl_usd)
+                peak = max(peak, eq)
+                max_dd = max(max_dd, (peak - eq) / peak * 100.0)
+                ret_fracs.append(max(-0.95, pnl_usd / eq_before))
+                trades.append(pnl_usd)
+                sl_cnt += 1
+            else:
+                open_pos[sym] = {
+                    "dir": direction, "entry": trig_px, "sl": sl_px,
+                    "notional": notional, "lev": eff_lev,
+                }
 
     tot = len(trades)
-    wr = (tp_count / tot * 100.0) if tot > 0 else 0.0
+    wr = (tp_cnt / tot * 100.0) if tot > 0 else 0.0
     wins = [x for x in trades if x > 0]
     losses = [x for x in trades if x <= 0]
     gw, gl = sum(wins), abs(sum(losses))
     pf = (gw / gl) if gl > 0 else (99.0 if gw > 0 else 0.0)
-    avg_w = (gw / len(wins)) if wins else 0.0
-    avg_l = (gl / len(losses)) if losses else 0.0
     growth = (eq - INIT_CAP) / INIT_CAP * 100.0
-    days_span = max(1.0, (end_ms - start_ms) / 86_400_000.0)
-
-    return {
-        "tot": tot, "trd_day": tot / days_span, "wr": wr, "pf": pf,
-        "avg_w": avg_w, "avg_l": avg_l, "fee": total_fee_usd,
-        "max_dd": max_dd, "eq": eq, "growth": growth, "ret_fracs": ret_fracs,
-    }
+    return {"tot": tot, "wr": wr, "pf": pf, "max_dd": max_dd, "eq": eq, "growth": growth, "ret_fracs": ret_fracs}
 
 
-def run_mc(ret_fracs, n_runs=1000, seed=42):
+def run_mc_full(ret_fracs, n_runs=2000, seed=42):
     if not ret_fracs:
-        return {"prob": 0.0, "med": 0.0, "dd95": 0.0}
+        return {"sh_dd95": 0.0, "sh_dd50": 0.0, "bt_prob": 0.0, "bt_p5": 0.0, "bt_med": 0.0}
     rng = random.Random(seed)
-    gs, dds = [], []
     n = len(ret_fracs)
+    # 1. Order Shuffle (2 Tahun)
+    sh_dds = []
     for _ in range(n_runs):
-        seq = rng.choices(ret_fracs, k=n)
+        seq = ret_fracs[:]
+        rng.shuffle(seq)
         eq, pk, mdd = INIT_CAP, INIT_CAP, 0.0
         for r in seq:
             eq = max(0.01, eq * (1.0 + r))
@@ -412,39 +439,71 @@ def run_mc(ret_fracs, n_runs=1000, seed=42):
             dd = (pk - eq) / pk * 100.0
             if dd > mdd:
                 mdd = dd
-        gs.append((eq - INIT_CAP) / INIT_CAP * 100.0)
-        dds.append(mdd)
-    gs.sort()
-    dds.sort()
+        sh_dds.append(mdd)
+    sh_dds.sort()
+
+    # 2. Bootstrap 1 Tahun (setengah jumlah trade 2 tahun)
+    k1y = max(1, n // 2)
+    bt_gs = []
+    for _ in range(n_runs):
+        seq = rng.choices(ret_fracs, k=k1y)
+        eq = INIT_CAP
+        for r in seq:
+            eq = max(0.01, eq * (1.0 + r))
+        bt_gs.append((eq - INIT_CAP) / INIT_CAP * 100.0)
+    bt_gs.sort()
+
     return {
-        "prob": sum(1 for g in gs if g > 0) / float(n_runs) * 100.0,
-        "med": percentile(gs, 50),
-        "dd95": percentile(dds, 95),
+        "sh_dd95": percentile(sh_dds, 95),
+        "sh_dd50": sum(1 for d in sh_dds if d >= 50.0) / float(n_runs) * 100.0,
+        "bt_prob": sum(1 for g in bt_gs if g > 0) / float(n_runs) * 100.0,
+        "bt_p5": percentile(bt_gs, 5),
+        "bt_med": percentile(bt_gs, 50),
     }
 
 
-def eval_group(title, coin_pool, data_map, specs, all_ts, start_ms, end_ms):
+def evaluate_group_4_methods(title, coin_pool, data_map, specs, all_ts, a_start, a_end):
     day_ms = 86_400_000
-    n_m = max(1, int((end_ms - start_ms) // (30 * day_ms)))
+    mid_ms = a_start + (a_end - a_start) // 2
     out = [
         f"### {title}",
-        "| Skenario V3 (15m • Tanpa Jeda Jam) | Trd (Trd/Hr) | WR | PF | Avg Win / Loss | Total Fee | Max DD | WF 30H | MC Prob / Med / DD95 | Saldo Akhir (Growth) |",
-        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+        "| Skenario Trap (1H Stop-Market) | Thn 1 OOS | Thn 2 IS | Full 2Thn (Trd / WR / PF / DD) | WF 90H | Roll 12B (Pos / Med / WorstDD) | MC 2000x (Prob / P5 / Med / DD95 / DD>=50%) |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
     for sc in SCENARIOS:
-        r = run_sim_v3(data_map, coin_pool, specs, all_ts, start_ms, end_ms, sc)
-        wf_g = []
-        for m in range(n_m):
-            ms = start_ms + m * 30 * day_ms
-            me = min(end_ms, ms + 30 * day_ms)
-            wf_g.append(run_sim_v3(data_map, coin_pool, specs, all_ts, ms, me, sc)["growth"])
-        wf_pos = sum(1 for g in wf_g if g > 0)
-        mc = run_mc(r["ret_fracs"], n_runs=MC_RUNS)
+        r1 = run_sim_trap(data_map, coin_pool, specs, all_ts, a_start, mid_ms, sc)
+        r2 = run_sim_trap(data_map, coin_pool, specs, all_ts, mid_ms, a_end, sc)
+        rf = run_sim_trap(data_map, coin_pool, specs, all_ts, a_start, a_end, sc)
+
+        # Walk-Forward per Kuartal (90H)
+        n_q = max(1, int((a_end - a_start) // (90 * day_ms)))
+        wf_pos = 0
+        for q in range(n_q):
+            qs = a_start + q * 90 * day_ms
+            qe = min(a_end, qs + 90 * day_ms)
+            if run_sim_trap(data_map, coin_pool, specs, all_ts, qs, qe, sc)["growth"] > 0:
+                wf_pos += 1
+
+        # Rolling 12 Bulan (12 titik start x 360H)
+        span_roll = max(1, (a_end - 360 * day_ms) - a_start)
+        r_gs, r_dds = [], []
+        for k in range(12):
+            rs = a_start + int(span_roll * k / 11.0)
+            re = min(a_end, rs + 360 * day_ms)
+            rr = run_sim_trap(data_map, coin_pool, specs, all_ts, rs, re, sc)
+            r_gs.append(rr["growth"])
+            r_dds.append(rr["max_dd"])
+        r_gs.sort()
+        r_pos = sum(1 for g in r_gs if g > 0)
+        r_med = percentile(r_gs, 50)
+        r_wdd = max(r_dds) if r_dds else 0.0
+
+        mc = run_mc_full(rf["ret_fracs"], n_runs=MC_RUNS)
         out.append(
-            f"| **{sc['label']}** | {r['tot']} (`{r['trd_day']:.2f}`) | {r['wr']:.1f}% | **{r['pf']:.2f}** | "
-            f"`+${r['avg_w']:.2f} / -${r['avg_l']:.2f}` | `${r['fee']:.2f}` | -{r['max_dd']:.1f}% | "
-            f"`{wf_pos}/{n_m}` | `{mc['prob']:.1f}%` / `{mc['med']:+.1f}%` / `-{mc['dd95']:.1f}%` | "
-            f"**${r['eq']:.2f} ({r['growth']:+.1f}%)** |"
+            f"| **{sc['label']}** | `{r1['growth']:+.1f}%` | `{r2['growth']:+.1f}%` | "
+            f"**{rf['growth']:+.1f}%** ({rf['tot']} / {rf['wr']:.1f}% / PF {rf['pf']:.2f} / -{rf['max_dd']:.1f}%) | "
+            f"`{wf_pos}/{n_q}` | `{r_pos}/12` / `{r_med:+.1f}%` / `-{r_wdd:.1f}%` | "
+            f"`{mc['bt_prob']:.1f}%` / `{mc['bt_p5']:+.1f}%` / `{mc['bt_med']:+.1f}%` / `-{mc['sh_dd95']:.1f}%` / `{mc['sh_dd50']:.1f}%` |"
         )
     return out
 
@@ -452,36 +511,37 @@ def eval_group(title, coin_pool, data_map, specs, all_ts, start_ms, end_ms):
 def main():
     end_ms = int(time.time() * 1000)
     start_ms = end_ms - TEST_DAYS * 86_400_000
-    print(f"🧪 BACKTEST TEORI KEHAMPAAN V3 — DETEKTOR BERITA & 2-CANDLE (15m | {TEST_DAYS} Hari)...")
+    print(f"🧪 BACKTEST SWEET SPOT TRAP BREAKOUT (1H STOP-MARKET | {TEST_DAYS} Hari | 4 Metode Uji)...")
 
-    hot_coins = screen_high_momentum_altcoins(top_n=12)
-    all_coins = sorted(set(hot_coins + MID_COINS_7))
+    alt_coins = screen_altcoins_2y(top_n=10)
+    all_coins = sorted(set(alt_coins + CORE_8_COINS))
     specs = fetch_specs(all_coins)
 
     data_map = {}
     for sym in all_coins:
-        print(f"  ⬇️ Fetch 15m {sym}...")
-        kl = fetch_klines_15m(sym, start_ms - 50 * 900_000, end_ms)
-        if kl:
-            data_map[sym] = precompute_15m(kl)
+        print(f"  ⬇️ Fetch 1H & 4H {sym}...")
+        k1 = fetch_klines(sym, 60, start_ms - 150 * 3_600_000, end_ms)
+        k4 = fetch_klines(sym, 240, start_ms - 220 * 14_400_000, end_ms)
+        if k1 and k4:
+            data_map[sym] = precompute_coin(k1, k4)
 
-    hot_valid = [s for s in hot_coins if s in data_map]
-    mid_valid = [s for s in MID_COINS_7 if s in data_map]
+    alt_valid = [s for s in alt_coins if s in data_map]
+    core_valid = [s for s in CORE_8_COINS if s in data_map]
     all_ts = sorted({ts for s in data_map for ts in data_map[s]["t"] if ts >= start_ms})
     if not all_ts:
-        raise SystemExit("❌ Gagal mengambil data 15m Bybit.")
+        raise SystemExit("❌ Gagal mengambil data Bybit.")
 
     a_start, a_end = all_ts[0], all_ts[-1]
     lines = [
-        "## 🧪 HASIL BACKTEST TEORI KEHAMPAAN V3 (NEWS SPIKE & 2-CANDLE • TANPA JEDA JAM)",
-        f"- **Rentang Data:** `{fmt_date(a_start)}` s/d `{fmt_date(a_end)}` (`{TEST_DAYS}` Hari) | **Modal:** `${INIT_CAP:.2f}` | **Lev:** `{LEVERAGE}x` | **Biaya:** `0.15%`",
-        f"- **Pool Screener Altcoin ({len(hot_valid)}):** `{', '.join(hot_valid)}`",
-        f"- **Pool Mid-Coin ({len(mid_valid)}):** `{', '.join(mid_valid)}`",
+        "## 🧪 HASIL BACKTEST 2 TAHUN (4 METODE UJI) — SWEET SPOT TRAP BREAKOUT (1H STOP-MARKET)",
+        f"- **Rentang Data:** `{fmt_date(a_start)}` s/d `{fmt_date(a_end)}` (`{TEST_DAYS}` Hari) | **Modal:** `${INIT_CAP:.2f}` | **Lev:** `{LEVERAGE}x` | **Biaya:** `0.16%` (Fee + Slippage Stop-Market)",
+        f"- **Grup A — Altcoin Volatil 2 Tahun ({len(alt_valid)} koin):** `{', '.join(alt_valid)}`",
+        f"- **Grup B — 8 Koin Utama Include BTC ({len(core_valid)} koin):** `{', '.join(core_valid)}`",
         "", "---",
     ]
-    lines += eval_group("1. GRUP A — Screened High-Momentum Altcoins", hot_valid, data_map, specs, all_ts, a_start, a_end)
+    lines += evaluate_group_4_methods("1. GRUP A — Altcoin Volatil (High-Momentum 2 Tahun)", alt_valid, data_map, specs, all_ts, a_start, a_end)
     lines += ["", "---"]
-    lines += eval_group("2. GRUP B — Pembanding Top 7 Mid-Coin Standar", mid_valid, data_map, specs, all_ts, a_start, a_end)
+    lines += evaluate_group_4_methods("2. GRUP B — 8 Koin Utama (Top 7 + BTC)", core_valid, data_map, specs, all_ts, a_start, a_end)
 
     report = "\n".join(lines)
     print("\n" + report)
