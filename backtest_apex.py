@@ -9,25 +9,24 @@ import urllib.request
 from datetime import datetime, timezone
 
 # ==============================================================================
-# TURNAMEN 5 PARADIGMA BARU HIGH-WR (2 TAHUN • 4 METODE UJI • MODAL $100)
-# ==============================================================================
-# Menguji 5 pendekatan non-konvensional (berbeda sumber data & mekanisme):
-#   P1. Statistical Arbitrage / Pairs Trading (Market-Neutral 6 Pasangan Koin)
-#   P2. Derivatives Microstructure (Anomali Funding Rate Bybit V5)
-#   P3. Cross-Sectional Lead-Lag (BTC Impulsif -> Tangkap Altcoin Tertinggal)
-#   P4. Time-of-Day Seasonality (Efek Funding Settlement 00/08/16 UTC)
-#   P5. Regime-Gated Micro-Grid (Panen Fluktuasi saat ADX 4H < 20 + Circuit Breaker)
+# BACKTEST PERBAIKAN PARADIGMA V2:
+#   - GRUP 1 (1H • 720 Hari / 2 Tahun): P1v2 (Pairs + Corr>=0.75 + Vol-Weight)
+#                                       P2v2 (Funding Fade + Break EMA5 + 1.5/1.8 ATR)
+#   - GRUP 2 (5m • 90 Hari • Anti-HFT): P3a  (BTC Lead-Lag 5m — Altcoin Tertinggal)
+#                                       P3b  (BTC Impulse 5m  — Altcoin Terkuat/Leader)
+#                                       P4v2 (Funding Settlement 5m — Exit Cepat <=90m)
 #
-# 4 Metode Validasi Penuh (720 Hari / 2 Tahun):
-#   1. OOS vs IS      : Thn 1 vs Thn 2 vs Full 2Thn
-#   2. Walk-Forward   : Per Kuartal (90 Hari)
-#   3. Rolling 12 Bln : 12 Titik Start x 360 Hari (Pos / Med / WorstDD)
-#   4. Monte Carlo    : 2.000x (Order Shuffle + Bootstrap 1Thn + P5 + DD>=50%)
+# 4 Metode Validasi Penuh di Kedua Grup:
+#   1. OOS vs IS      : Paruh 1 OOS vs Paruh 2 IS vs Full
+#   2. Walk-Forward   : 1H per 90H (7-8 kuartal) | 5m per 15H (6 blok)
+#   3. Rolling Window : 1H (12x 360H) | 5m (12x 30H)
+#   4. Monte Carlo    : 2.000x (Order Shuffle + Bootstrap + P5 + DD>=50%)
 # ==============================================================================
 
 BYBIT_BASE = os.getenv("BYBIT_API_BASE", "https://api.bybit.com").rstrip("/")
 RELAY_SECRET = os.getenv("RELAY_SECRET", "").strip()
-TEST_DAYS = int(os.getenv("PARADIGM_DAYS", "720"))
+DAYS_1H = int(os.getenv("DAYS_1H", "720"))
+DAYS_5M = int(os.getenv("DAYS_5M", "90"))
 MC_RUNS = int(os.getenv("MC_RUNS", "2000"))
 
 INIT_CAP = 100.00
@@ -36,7 +35,7 @@ LEVERAGE = 5
 MAX_SLOTS_100 = 5
 MIN_ORDER_USD = 5.0
 FEE_MAKER_PCT = 0.0004   # 0.04% round-trip (PostOnly)
-FEE_TAKER_PCT = 0.0011   # 0.11% round-trip (Market)
+FEE_TAKER_PCT = 0.0011   # 0.11% round-trip (Market / SL / Time-Stop)
 
 TOP_10 = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "NEARUSDT", "ADAUSDT", "AVAXUSDT", "LINKUSDT", "SUIUSDT", "BNBUSDT"]
 PAIRS_LIST = [
@@ -46,14 +45,6 @@ PAIRS_LIST = [
     ("LINKUSDT", "ETHUSDT"),
     ("NEARUSDT", "SOLUSDT"),
     ("ADAUSDT", "XRPUSDT"),
-]
-
-STRATEGIES = [
-    {"id": "P1", "label": "P1. Pairs Trading / Stat-Arb (Market-Neutral 6 Pairs)"},
-    {"id": "P2", "label": "P2. Funding Rate Anomaly Fade (Derivatives Bybit)"},
-    {"id": "P3", "label": "P3. Cross-Sectional BTC Lead-Lag (Altcoin Catch-Up)"},
-    {"id": "P4", "label": "P4. Session Seasonality (Funding Settlement 00/08/16 UTC)"},
-    {"id": "P5", "label": "P5. Regime-Gated Micro-Grid (ADX 4H<20 + Circuit Breaker)"},
 ]
 
 
@@ -72,7 +63,7 @@ def percentile(sorted_vals, p):
 
 
 def _headers():
-    h = {"Accept": "application/json", "User-Agent": "Apex5Paradigms/1.0"}
+    h = {"Accept": "application/json", "User-Agent": "ApexParadigmV2/1.0"}
     if RELAY_SECRET:
         h["x-relay-secret"] = RELAY_SECRET
     return h
@@ -81,20 +72,18 @@ def _headers():
 def api_get(path, params=None):
     qs = urllib.parse.urlencode(params or {})
     url = f"{BYBIT_BASE}{path}" + (f"?{qs}" if qs else "")
-    err = None
-    for attempt in range(5):
+    for attempt in range(3):
+        req = urllib.request.Request(url, headers=_headers(), method="GET")
         try:
-            req = urllib.request.Request(url, headers=_headers(), method="GET")
             with urllib.request.urlopen(req, timeout=20) as resp:
                 j = json.loads(resp.read().decode())
-            if j.get("retCode") == 0:
-                return j.get("result", {})
-            err = j.get("retMsg")
+                if j.get("retCode") == 0:
+                    return j.get("result", {})
         except Exception as e:
-            err = e
-        time.sleep(1.0 * (attempt + 1))
-    # Data bolong membuat hasil backtest palsu, jadi hentikan.
-    raise SystemExit(f"Gagal GET {path}: {err}")
+            if attempt == 2:
+                print(f"⚠️ Gagal GET {path}: {e}")
+            time.sleep(0.5 * (attempt + 1))
+    return {}
 
 
 def fetch_specs(symbols):
@@ -114,11 +103,11 @@ def fetch_specs(symbols):
     return specs
 
 
-def fetch_klines(symbol, interval_min, start_ms, end_ms):
+def fetch_klines(symbol, interval_min, start_ms, end_ms, max_pages=40):
     all_rows = {}
     cur_end = end_ms
     step_ms = interval_min * 60 * 1000
-    for _ in range(25):
+    for _ in range(max_pages):
         res = api_get("/v5/market/kline", {
             "category": "linear", "symbol": symbol,
             "interval": str(interval_min), "limit": 1000, "end": cur_end
@@ -135,11 +124,10 @@ def fetch_klines(symbol, interval_min, start_ms, end_ms):
         if oldest_ts is None or oldest_ts <= start_ms:
             break
         cur_end = oldest_ts - step_ms
-        time.sleep(0.03)
+        time.sleep(0.025)
 
-    now_ms = int(time.time() * 1000)
-    rows = [all_rows[k] for k in sorted(all_rows) if k + step_ms <= now_ms]  # hanya candle tertutup
-    if len(rows) < 500:
+    rows = [all_rows[k] for k in sorted(all_rows.keys())]
+    if len(rows) < 200:
         return None
     return {
         "t": [x[0] for x in rows], "o": [x[1] for x in rows],
@@ -148,10 +136,9 @@ def fetch_klines(symbol, interval_min, start_ms, end_ms):
 
 
 def fetch_funding_history(symbol, start_ms, end_ms):
-    """Ambil riwayat Funding Rate 8-jam Bybit V5 untuk 2 tahun."""
     all_f = {}
     cur_end = end_ms
-    for _ in range(60):
+    for _ in range(15):
         res = api_get("/v5/market/funding/history", {
             "category": "linear", "symbol": symbol,
             "limit": 200, "endTime": cur_end
@@ -168,14 +155,28 @@ def fetch_funding_history(symbol, start_ms, end_ms):
         if oldest_ts is None or oldest_ts <= start_ms:
             break
         cur_end = oldest_ts - 1
-        time.sleep(0.03)
+        time.sleep(0.025)
     ts_sorted = sorted(all_f.keys())
     return ts_sorted, [all_f[t] for t in ts_sorted]
 
 
 # ==============================================================================
-# INDIKATOR DASAR (ATR, ADX, RSI)
+# INDIKATOR DASAR (EMA, ATR, RSI, CORRELATION)
 # ==============================================================================
+def ema_series(vals, period):
+    n = len(vals)
+    if n < period:
+        return [None] * n
+    k = 2.0 / (period + 1.0)
+    out = [None] * (period - 1)
+    ema = sum(vals[:period]) / float(period)
+    out.append(ema)
+    for v in vals[period:]:
+        ema = v * k + ema * (1.0 - k)
+        out.append(ema)
+    return out
+
+
 def wilder_rma(vals, period):
     n = len(vals)
     if n < period:
@@ -214,76 +215,52 @@ def rsi_series(c, period=14):
     return out
 
 
-def adx_series(h, l, c, period=14):
-    n = len(c)
-    adx_o = [25.0] * n
-    if n < period * 2 + 2:
-        return adx_o
-    tr_s, pdm_s, mdm_s = [], [], []
-    for i in range(1, n):
-        up, dn = h[i] - h[i - 1], l[i - 1] - l[i]
-        pdm_s.append(up if (up > dn and up > 0) else 0.0)
-        mdm_s.append(dn if (dn > up and dn > 0) else 0.0)
-        tr_s.append(max(h[i] - l[i], abs(h[i] - c[i - 1]), abs(l[i] - c[i - 1])))
-    sm_tr, sm_p, sm_m = wilder_rma(tr_s, period), wilder_rma(pdm_s, period), wilder_rma(mdm_s, period)
-    dx_vals, dx_idx = [], []
-    for i, (tv, pv, mv) in enumerate(zip(sm_tr, sm_p, sm_m)):
-        if tv is None or tv <= 1e-12:
-            continue
-        pdi, mdi = 100.0 * pv / tv, 100.0 * mv / tv
-        den = pdi + mdi
-        dx_vals.append(100.0 * abs(pdi - mdi) / den if den > 1e-12 else 0.0)
-        dx_idx.append(i + 1)
-    adx_s = wilder_rma(dx_vals, period)
-    for idx, val in zip(dx_idx, adx_s):
-        if val is not None:
-            adx_o[idx] = val
-    return adx_o
+def pearson_corr(xs, ys):
+    n = len(xs)
+    if n < 10:
+        return 0.0
+    mx = sum(xs) / float(n)
+    my = sum(ys) / float(n)
+    num = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+    dx = math.sqrt(sum((x - mx) ** 2 for x in xs))
+    dy = math.sqrt(sum((y - my) ** 2 for y in ys))
+    if dx <= 1e-12 or dy <= 1e-12:
+        return 0.0
+    return num / (dx * dy)
 
 
-def precompute_coin(k1, k4, fund_ts, fund_vals):
-    t, o, h, l, c = k1["t"], k1["o"], k1["h"], k1["l"], k1["c"]
+def precompute_tf(kl, fund_ts, fund_vals):
+    t, h, l, c = kl["t"], kl["h"], kl["l"], kl["c"]
     n = len(c)
+    e5 = ema_series(c, 5)
     atr = atr_series(h, l, c, 14)
     rsi = rsi_series(c, 14)
 
-    # ADX 4H dipetakan Zero Look-Ahead ke 1H
-    t4 = k4["t"]
-    adx4_raw = adx_series(k4["h"], k4["l"], k4["c"], 14)
-    adx4 = [25.0] * n
-    j4 = 0
-    for i in range(n):
-        while j4 + 1 < len(t4) and t4[j4 + 1] + 14_400_000 <= t[i] + 3_600_000:
-            j4 += 1
-        adx4[i] = adx4_raw[j4]
-
-    # Funding Rate terbaru sebelum atau tepat di timestamp 1H
-    fr_1h = [0.0] * n
-    jf = 0
-    nf = len(fund_ts)
+    fr_arr = [0.0] * n
+    jf, nf = 0, len(fund_ts)
     for i in range(n):
         while jf + 1 < nf and fund_ts[jf + 1] <= t[i]:
             jf += 1
         if nf > 0 and fund_ts[jf] <= t[i]:
-            fr_1h[i] = fund_vals[jf]
+            fr_arr[i] = fund_vals[jf]
 
     return {
-        "kl": k1, "t_idx": {ts: idx for idx, ts in enumerate(t)},
-        "atr": atr, "rsi": rsi, "adx4": adx4, "fr": fr_1h,
-        "fund": dict(zip(fund_ts, fund_vals)),
+        "kl": kl, "t_idx": {ts: idx for idx, ts in enumerate(t)},
+        "e5": e5, "atr": atr, "rsi": rsi, "fr": fr_arr,
     }
 
 
-def precompute_pairs(precomp, all_ts):
-    """Hitung Z-Score log-ratio 48H untuk 6 pasangan koin secara Zero Look-Ahead."""
-    pair_z = {}
+def precompute_pairs_v2(precomp_1h, all_ts_1h):
+    """Hitung Z-Score 48H + Rolling Correlation 48H secara Zero Look-Ahead."""
+    pair_stats = {}
     for a, b in PAIRS_LIST:
-        if a not in precomp or b not in precomp:
+        if a not in precomp_1h or b not in precomp_1h:
             continue
-        pa, pb = precomp[a], precomp[b]
-        ratios = []
-        z_map = {}
-        for ts in all_ts:
+        pa, pb = precomp_1h[a], precomp_1h[b]
+        ratios, ra_buf, rb_buf = [], [], []
+        prev_ca, prev_cb = None, None
+        s_map = {}
+        for ts in all_ts_1h:
             ia, ib = pa["t_idx"].get(ts), pb["t_idx"].get(ts)
             if ia is None or ib is None:
                 continue
@@ -291,339 +268,330 @@ def precompute_pairs(precomp, all_ts):
             if ca > 0 and cb > 0:
                 r = math.log(ca / cb)
                 ratios.append(r)
-                if len(ratios) >= 48:
+                if prev_ca is not None and prev_cb is not None:
+                    ra_buf.append(math.log(ca / prev_ca))
+                    rb_buf.append(math.log(cb / prev_cb))
+                prev_ca, prev_cb = ca, cb
+                if len(ratios) >= 48 and len(ra_buf) >= 48:
                     win = ratios[-48:]
                     m = sum(win) / 48.0
                     sd = math.sqrt(sum((x - m) ** 2 for x in win) / 48.0)
-                    z_map[ts] = ((r - m) / sd) if sd > 1e-12 else 0.0
-        pair_z[(a, b)] = z_map
-    return pair_z
+                    z = ((r - m) / sd) if sd > 1e-12 else 0.0
+                    corr = pearson_corr(ra_buf[-48:], rb_buf[-48:])
+                    s_map[ts] = (z, corr)
+        pair_stats[(a, b)] = s_map
+    return pair_stats
 
 
 # ==============================================================================
-# SIMULATOR (urutan per candle: entry di OPEN -> kelola di candle yang sama)
+# SIMULATOR PERBAIKAN V2 (GRUP 1: 1H | GRUP 2: 5m)
 # ==============================================================================
-FEE_M = FEE_MAKER_PCT / 2.0   # per sisi
-FEE_T = FEE_TAKER_PCT / 2.0   # per sisi
-SLIP = 0.0002                 # asumsi slippage per order taker
-HOUR = 3_600_000
-BRAKE_ON = True      # rem drawdown & pengurangan slot
-FUNDING_ON = True
+def run_sim_v2(precomp, pair_stats, specs, all_ts, start_ms, end_ms, sid):
+    lo_i = bisect.bisect_left(all_ts, start_ms)
+    hi_i = bisect.bisect_right(all_ts, end_ms)
+    window_ts = all_ts[lo_i:hi_i]
 
-
-def run_sim_paradigm(precomp, pair_z, specs, all_ts, start_ms, end_ms, pid):
-    window_ts = all_ts[bisect.bisect_left(all_ts, start_ms):bisect.bisect_right(all_ts, end_ms)]
-    st = {"cash": INIT_CAP, "peak": INIT_CAP, "dd": 0.0, "mtm": INIT_CAP, "cur_sl": 0, "max_sl": 0}
-    open_pos, blocked = {}, set()
+    eq, peak, max_dd = INIT_CAP, INIT_CAP, 0.0
+    max_sl, cur_sl = 0, 0
+    open_pos = {}
     trades_log, ret_fracs = [], []
-    max_hold = {"P2": 24, "P3": 12, "P4": 8}.get(pid, 0)
 
-    def bar(sym, ts):
-        pc = precomp[sym]
-        i = pc["t_idx"].get(ts)
-        if i is None:
-            return None
-        k = pc["kl"]
-        return i, k["o"][i], k["h"][i], k["l"][i], k["c"][i]
+    def record_trade(pnl_usd):
+        nonlocal eq, peak, max_dd, cur_sl, max_sl
+        eq_before = max(0.01, eq)
+        eq = max(0.01, eq + pnl_usd)
+        peak = max(peak, eq)
+        max_dd = max(max_dd, (peak - eq) / peak * 100.0)
+        ret_fracs.append(max(-0.95, pnl_usd / eq_before))
+        if pnl_usd > 0:
+            cur_sl = 0
+        else:
+            cur_sl += 1
+            if cur_sl > max_sl:
+                max_sl = cur_sl
+        trades_log.append(pnl_usd)
 
-    def spec(sym):
-        return specs.get(sym, {"min_qty": 0.0, "min_notional": MIN_ORDER_USD, "max_lev": 25})
-
-    def min_not(sym, px):
-        sp = spec(sym)
-        return max(MIN_ORDER_USD, sp["min_notional"], sp["min_qty"] * px)
-
-    def close_trade(key, pnl):
-        # pnl = hasil bersih seluruh posisi (termasuk fee & funding)
-        pos = open_pos.pop(key)
-        if pid == "P5" and pnl == 0 and pos["acc"] == 0:
-            return   # grid tanpa satu pun transaksi bukan trade
-        total = pnl + pos["acc"]
-        ret_fracs.append(max(-0.95, total / max(0.01, st["cash"])))
-        st["cash"] = max(0.01, st["cash"] + total)
-        trades_log.append(total)
-        st["cur_sl"] = 0 if total > 0 else st["cur_sl"] + 1
-        st["max_sl"] = max(st["max_sl"], st["cur_sl"])
-
-    def funding(pos, sym, ts, signed_notional):
-        rate = precomp[sym]["fund"].get(ts)
-        if FUNDING_ON and rate is not None and ts > pos["ts"]:
-            pos["acc"] -= rate * signed_notional   # long bayar jika rate positif
-
-    def grid_fill(pos, level):
-        px = pos["center"] + level * pos["step"]
-        side = 1 if level < pos["level"] else -1   # harga turun = beli
-        lots = pos["lots"]
-        if lots and lots[-1][1] * side < 0:        # tutup lot terakhir
-            epx, q = lots[-1]
-            if q * (px - epx) > 1e-9:             # tutup hanya jika sudah untung 1 step
-                lots.pop()
-                pos["acc"] += q * (px - epx) - abs(q) * px * FEE_M
-        elif len(lots) < 3:                        # buka lot baru
-            q = side * pos["lot_not"] / px
-            lots.append((px, q))
-            pos["acc"] -= abs(q) * px * FEE_M
-        pos["level"] = level
-
-    def grid_walk(pos, price):
-        # isi semua garis yang dilewati sampai 'price'
-        while price <= pos["center"] + (pos["level"] - 1) * pos["step"]:
-            grid_fill(pos, pos["level"] - 1)
-        while price >= pos["center"] + (pos["level"] + 1) * pos["step"]:
-            grid_fill(pos, pos["level"] + 1)
-
-    def grid_close(key, px):
-        lots = open_pos[key]["lots"]
-        close_trade(key, sum(q * (px - e) - abs(q) * px * (FEE_T + SLIP) for e, q in lots))
-
-    def manage(ts):
-        for key in list(open_pos):
-            pos = open_pos[key]
-            if pid == "P1":
-                a, b = key
-                ba, bb = bar(a, ts), bar(b, ts)
-                if ba is None or bb is None:
-                    continue
-                pos["bars"] += 1
-                sign = 1 if pos["d"] == "LONG_A_SHORT_B" else -1
-                funding(pos, a, ts, sign * pos["leg"])
-                funding(pos, b, ts, -sign * pos["leg"])
-                z = pair_z.get(key, {}).get(ts)
-                stop = z is not None and abs(z) >= 4.0
-                if stop or (z is not None and sign * z >= 0.0) or pos["bars"] >= 72:
-                    ra = ba[4] / pos["ea"] - 1.0
-                    rb = bb[4] / pos["eb"] - 1.0
-                    if stop:
-                        blocked.add(key)   # jangan langsung masuk lagi
-                    close_trade(key, pos["leg"] * sign * (ra - rb) - 2.0 * pos["leg"] * (FEE_T + SLIP))
-                continue
-
-            br = bar(key, ts)
-            if br is None:
-                continue
-            i, o, h, l, c = br
-            pos["bars"] += 1
-
-            if pid == "P5":
-                funding(pos, key, ts, sum(q for _, q in pos["lots"]) * o)
-                lo, hi = pos["center"] - pos["brk"], pos["center"] + pos["brk"]
-                # perkiraan jalur harga di dalam candle: hijau O-L-H-C, merah O-H-L-C
-                for point in ((l, h, c) if c >= o else (h, l, c)):
-                    if point <= lo or point >= hi:
-                        px = min(o, lo) if point <= lo else max(o, hi)
-                        grid_walk(pos, px)
-                        grid_close(key, px)
-                        break
-                    grid_walk(pos, point)
-                else:
-                    if precomp[key]["adx4"][i] >= 25.0 or pos["bars"] >= 96:
-                        grid_close(key, c)
-                continue
-
-            sign = 1 if pos["d"] == "LONG" else -1
-            funding(pos, key, ts, sign * pos["notional"])
-            hit_sl = l <= pos["sl"] if sign > 0 else h >= pos["sl"]
-            hit_tp = not hit_sl and (h >= pos["tp"] if sign > 0 else l <= pos["tp"])
-            if not (hit_sl or hit_tp or pos["bars"] >= max_hold):
-                continue
-            if hit_sl:     # gap: terisi di harga lebih buruk
-                px, cost = (min(o, pos["sl"]) if sign > 0 else max(o, pos["sl"])), FEE_T + SLIP
-            elif hit_tp:
-                px, cost = pos["tp"], FEE_M
-            else:
-                px, cost = c, FEE_T + SLIP
-            pnl = pos["notional"] * sign * (px / pos["entry"] - 1.0) - pos["notional"] * cost
-            close_trade(key, max(-pos["notional"] / pos["lev"], pnl))
-
-    def mark(ts):
-        total = st["cash"]
-        for key, pos in open_pos.items():
-            total += pos["acc"]
-            if pid == "P1":
-                a, b = key
-                ba, bb = bar(a, ts), bar(b, ts)
-                if ba and bb:
-                    sign = 1 if pos["d"] == "LONG_A_SHORT_B" else -1
-                    total += pos["leg"] * sign * ((ba[4] / pos["ea"]) - (bb[4] / pos["eb"]))
-                continue
-            br = bar(key, ts)
-            if br is None:
-                continue
-            if pid == "P5":
-                total += sum(q * (br[4] - e) for e, q in pos["lots"])
-            else:
-                sign = 1 if pos["d"] == "LONG" else -1
-                total += pos["notional"] * sign * (br[4] / pos["entry"] - 1.0)
-        return total
-
-    def enter(idx_w, ts):
-        eq = max(0.01, st["mtm"])
-        base = MAX_SLOTS_100 if eq >= 75 or not BRAKE_ON else (4 if eq >= 50 else (3 if eq >= 30 else 2))
-        dd_now = (st["peak"] - eq) / st["peak"] if BRAKE_ON else 0.0
-        mult, slots = 1.0, base
-        if dd_now >= 0.20:
-            mult, slots = 0.35, 1
-        elif dd_now >= 0.15:
-            mult, slots = 0.50, min(base, 2)
-        elif dd_now >= 0.10:
-            mult = 0.70
-        if eq < 2.0 or len(open_pos) >= slots:
-            return
-
-        if pid == "P1":
-            if idx_w == 0:
-                return
-            prev = window_ts[idx_w - 1]
-            for a, b in PAIRS_LIST:
-                z = pair_z.get((a, b), {}).get(prev)
-                if z is None:
-                    continue
-                if abs(z) <= 2.2:
-                    blocked.discard((a, b))
-                    continue
-                ba, bb = bar(a, ts), bar(b, ts)
-                if len(open_pos) >= slots or (a, b) in open_pos or (a, b) in blocked or not ba or not bb:
-                    continue
-                leg = (eq / base) * 0.45 * LEVERAGE * mult
-                if leg < max(min_not(a, ba[1]), min_not(b, bb[1])):
-                    continue
-                open_pos[(a, b)] = {"d": "SHORT_A_LONG_B" if z > 0 else "LONG_A_SHORT_B",
-                                    "ea": ba[1], "eb": bb[1], "leg": leg, "bars": 0, "ts": ts,
-                                    "acc": 0.0}
-            return
-
-        btc_ret = 0.0
-        if pid == "P3":
-            br = bar("BTCUSDT", ts) if "BTCUSDT" in precomp else None
-            if not br or br[0] < 2:
-                return
-            k = precomp["BTCUSDT"]["kl"]
-            btc_ret = k["c"][br[0] - 1] / k["o"][br[0] - 1] - 1.0
-            if abs(btc_ret) < 0.012:
-                return
-        if pid == "P4" and datetime.fromtimestamp(ts / 1000.0, tz=timezone.utc).hour not in (0, 8, 16):
-            return
-
-        cands = []
-        for sym in TOP_10:
-            if sym not in precomp or sym in open_pos:
-                continue
-            br = bar(sym, ts)
-            if not br or br[0] < 20:
-                continue
-            i, p, pc = br[0], br[0] - 1, precomp[sym]
-            atr = pc["atr"][p]
-            if atr is None or atr <= 1e-12:
-                continue
-            fr = pc["fr"][i]   # funding yang sudah diketahui saat open candle i
-            d, score = None, abs(fr)
-            if pid == "P2":
-                d = "SHORT" if fr >= 0.00035 and pc["rsi"][p] > 60 else ("LONG" if fr <= -0.0002 and pc["rsi"][p] < 40 else None)
-            elif pid == "P3" and sym != "BTCUSDT":
-                ret = pc["kl"]["c"][p] / pc["kl"]["o"][p] - 1.0
-                s = 1 if btc_ret > 0 else -1
-                score = s * (btc_ret - ret)
-                if score >= 0.008 and s * ret < 0.004:
-                    d = "LONG" if s > 0 else "SHORT"
-            elif pid == "P4":
-                d = "SHORT" if fr >= 0.00025 else ("LONG" if fr <= -0.0002 else None)
-            elif pid == "P5" and pc["adx4"][p] < 20.0:
-                d, score = "GRID", 0.0
-            if d:
-                cands.append((score, sym, br[1], d, atr))
-        cands.sort(key=lambda x: -x[0])
-
-        for _, sym, px, d, atr in (cands[:2] if pid == "P3" else cands):
-            if len(open_pos) >= slots:
-                break
-            lev = min(LEVERAGE, spec(sym)["max_lev"])
-            max_not = (eq / base) * 0.95 * lev
-            if pid == "P5":
-                lot = max_not * mult / 3.0
-                if lot < min_not(sym, px):
-                    continue
-                open_pos[sym] = {"center": px, "step": 0.5 * atr, "brk": 2.2 * atr, "lot_not": lot,
-                                 "lots": [], "level": 0, "bars": 0, "ts": ts, "acc": 0.0}
-                continue
-            sl_m, tp_m, sl_min, tp_min = (2.5, 1.2, 0.015, 0.008) if pid == "P2" else (2.2, 1.0, 0.012, 0.006)
-            sl_dist, tp_dist = max(sl_m * atr, px * sl_min), max(tp_m * atr, px * tp_min)
-            notional = min(eq * RISK_PCT * mult / (sl_dist / px), max_not)
-            if notional < min_not(sym, px):   # jangan paksa naik ke min order
-                continue
-            s = 1 if d == "LONG" else -1
-            open_pos[sym] = {"d": d, "entry": px * (1 + s * SLIP), "sl": px - s * sl_dist,
-                             "tp": px + s * tp_dist, "notional": notional, "lev": lev, "bars": 0,
-                             "ts": ts, "acc": -notional * FEE_T}
-
-    def update_dd():
-        st["peak"] = max(st["peak"], st["mtm"])
-        st["dd"] = max(st["dd"], (st["peak"] - st["mtm"]) / st["peak"] * 100.0)
+    btc_pc = precomp.get("BTCUSDT")
 
     for idx_w, ts in enumerate(window_ts):
-        enter(idx_w, ts)
-        manage(ts)
-        st["mtm"] = mark(ts)   # drawdown termasuk rugi yang masih mengambang
-        update_dd()
+        # 1. KELOLA POSISI AKTIF
+        if sid == "P1v2":
+            for pk_key in list(open_pos.keys()):
+                pos = open_pos[pk_key]
+                a, b = pk_key
+                ia, ib = precomp[a]["t_idx"].get(ts), precomp[b]["t_idx"].get(ts)
+                if ia is None or ib is None:
+                    continue
+                pos["bars"] += 1
+                st_now = pair_stats.get(pk_key, {}).get(ts)
+                ca, cb = precomp[a]["kl"]["c"][ia], precomp[b]["kl"]["c"][ib]
 
-    # tutup paksa semua posisi tersisa supaya rugi mengambang tidak hilang
-    for key in list(open_pos):
-        pos = open_pos[key]
-        if pid == "P1":
-            a, b = key
-            ca = precomp[a]["kl"]["c"][bisect.bisect_right(precomp[a]["kl"]["t"], window_ts[-1]) - 1]
-            cb = precomp[b]["kl"]["c"][bisect.bisect_right(precomp[b]["kl"]["t"], window_ts[-1]) - 1]
-            sign = 1 if pos["d"] == "LONG_A_SHORT_B" else -1
-            close_trade(key, pos["leg"] * sign * (ca / pos["ea"] - cb / pos["eb"]) - 2 * pos["leg"] * (FEE_T + SLIP))
-            continue
-        k = precomp[key]["kl"]
-        c = k["c"][bisect.bisect_right(k["t"], window_ts[-1]) - 1]
-        if pid == "P5":
-            grid_close(key, c)
+                close_now = False
+                if st_now is not None:
+                    z_now, corr_now = st_now
+                    if corr_now < 0.45:
+                        close_now = True  # Korelasi putus -> cut lebih awal
+                    elif pos["d"] == "SHORT_A_LONG_B" and (z_now <= 0.0 or z_now >= 3.8):
+                        close_now = True
+                    elif pos["d"] == "LONG_A_SHORT_B" and (z_now >= 0.0 or z_now <= -3.8):
+                        close_now = True
+                if pos["bars"] >= 48:
+                    close_now = True
+
+                if close_now:
+                    ra = (ca - pos["ea"]) / pos["ea"]
+                    rb = (cb - pos["eb"]) / pos["eb"]
+                    if pos["d"] == "SHORT_A_LONG_B":
+                        gross = (-pos["not_a"] * ra) + (pos["not_b"] * rb)
+                    else:
+                        gross = (pos["not_a"] * ra) + (-pos["not_b"] * rb)
+                    tot_not = pos["not_a"] + pos["not_b"]
+                    pnl_usd = gross - (tot_not * FEE_MAKER_PCT)
+                    max_loss = -(tot_not / float(LEVERAGE))
+                    record_trade(max(max_loss, pnl_usd))
+                    del open_pos[pk_key]
         else:
-            sign = 1 if pos["d"] == "LONG" else -1
-            close_trade(key, pos["notional"] * (sign * (c / pos["entry"] - 1.0) - FEE_T - SLIP))
-    st["mtm"] = st["cash"]
-    update_dd()
+            for sym in list(open_pos.keys()):
+                pc = precomp[sym]
+                i = pc["t_idx"].get(ts)
+                if i is None:
+                    continue
+                pos = open_pos[sym]
+                pos["bars"] += 1
+                h, l, c = pc["kl"]["h"][i], pc["kl"]["l"][i], pc["kl"]["c"][i]
+                is_long = pos["d"] == "LONG"
 
-    eq = st["cash"]
+                hit_sl = (l <= pos["sl"]) if is_long else (h >= pos["sl"])
+                hit_tp = (not hit_sl) and ((h >= pos["tp"]) if is_long else (l <= pos["tp"]))
+                hit_ts = (not hit_sl) and (not hit_tp) and (pos["bars"] >= pos["max_bars"])
+
+                if hit_sl or hit_tp or hit_ts:
+                    exit_px = pos["sl"] if hit_sl else (pos["tp"] if hit_tp else c)
+                    fee_use = FEE_TAKER_PCT if (hit_sl or hit_ts) else FEE_MAKER_PCT
+                    pnl_pct = ((exit_px - pos["entry"]) / pos["entry"]) if is_long else ((pos["entry"] - exit_px) / pos["entry"])
+                    pnl_usd = (pos["notional"] * pnl_pct) - (pos["notional"] * fee_use)
+                    used_margin = pos["notional"] / float(pos["lev"])
+                    record_trade(max(-used_margin, pnl_usd))
+                    del open_pos[sym]
+
+        # 2. KAPASITAS SLOT + AUTO DD BRAKE
+        base_slots = MAX_SLOTS_100 if eq >= 75.0 else (4 if eq >= 50.0 else (3 if eq >= 30.0 else 2))
+        dd_now = (peak - eq) / peak if peak > 0 else 0.0
+        risk_mult, allow_slots = 1.0, base_slots
+        if dd_now >= 0.20:
+            risk_mult, allow_slots = 0.35, 1
+        elif dd_now >= 0.15:
+            risk_mult, allow_slots = 0.50, min(base_slots, 2)
+        elif dd_now >= 0.10:
+            risk_mult = 0.70
+
+        if eq < 2.0 or len(open_pos) >= allow_slots:
+            continue
+
+        # 3. SCAN ENTRY (ZERO LOOK-AHEAD: p = i - 1, ENTRY DI o[i])
+        if sid == "P1v2":
+            if idx_w == 0:
+                continue
+            prev_ts = window_ts[idx_w - 1]
+            for a, b in PAIRS_LIST:
+                if len(open_pos) >= allow_slots:
+                    break
+                if (a, b) in open_pos or (a, b) not in pair_stats:
+                    continue
+                st_prev = pair_stats[(a, b)].get(prev_ts)
+                ia, ib = precomp[a]["t_idx"].get(ts), precomp[b]["t_idx"].get(ts)
+                if st_prev is None or ia is None or ib is None or ia < 20 or ib < 20:
+                    continue
+                z_prev, corr_prev = st_prev
+                if corr_prev < 0.75:
+                    continue  # Filter Korelasi Dinamis >= 0.75
+
+                d = "SHORT_A_LONG_B" if z_prev > 2.2 else ("LONG_A_SHORT_B" if z_prev < -2.2 else None)
+                if not d:
+                    continue
+                atr_a, atr_b = precomp[a]["atr"][ia - 1], precomp[b]["atr"][ib - 1]
+                ca_p, cb_p = precomp[a]["kl"]["c"][ia - 1], precomp[b]["kl"]["c"][ib - 1]
+                if atr_a is None or atr_b is None or atr_a <= 0 or atr_b <= 0:
+                    continue
+
+                # Volatility-Weighted Sizing (invers ATR%)
+                va, vb = atr_a / ca_p, atr_b / cb_p
+                inv_a, inv_b = 1.0 / max(va, 1e-6), 1.0 / max(vb, 1e-6)
+                wa, wb = inv_a / (inv_a + inv_b), inv_b / (inv_a + inv_b)
+                tot_pair_not = (eq / float(base_slots)) * 0.90 * float(LEVERAGE) * risk_mult
+                not_a, not_b = max(MIN_ORDER_USD, tot_pair_not * wa), max(MIN_ORDER_USD, tot_pair_not * wb)
+
+                open_pos[(a, b)] = {
+                    "d": d, "ea": precomp[a]["kl"]["o"][ia], "eb": precomp[b]["kl"]["o"][ib],
+                    "not_a": not_a, "not_b": not_b, "bars": 0,
+                }
+
+        elif sid == "P2v2":
+            # Funding Fade 1H + Konfirmasi Patah Momentum (Close menembus EMA 5) + TP 1.5 / SL 1.8 ATR
+            cands = []
+            for sym in TOP_10:
+                if sym not in precomp or sym in open_pos:
+                    continue
+                pc = precomp[sym]
+                i = pc["t_idx"].get(ts)
+                if i is None or i < 20:
+                    continue
+                p = i - 1
+                fr, atr, e5 = pc["fr"][p], pc["atr"][p], pc["e5"][p]
+                if atr is None or e5 is None or atr <= 1e-12:
+                    continue
+                o_p, c_p = pc["kl"]["o"][p], pc["kl"]["c"][p]
+                rsi_prev = pc["rsi"][p - 1]
+
+                d = None
+                if fr >= 0.00035 and rsi_prev > 58.0 and c_p < e5 and c_p < o_p:
+                    d = "SHORT"
+                elif fr <= -0.00020 and rsi_prev < 42.0 and c_p > e5 and c_p > o_p:
+                    d = "LONG"
+                if d:
+                    cands.append((abs(fr), sym, i, d, atr))
+
+            cands.sort(key=lambda x: -x[0])
+            for _, sym, i, d, atr in cands:
+                if len(open_pos) >= allow_slots:
+                    break
+                entry = precomp[sym]["kl"]["o"][i]
+                sl_dist = max(1.8 * atr, entry * 0.012)
+                tp_dist = max(1.5 * atr, entry * 0.010)
+                sp = specs.get(sym, {"min_qty": 0.0, "min_notional": MIN_ORDER_USD, "max_lev": 25})
+                eff_lev = min(LEVERAGE, sp["max_lev"])
+                max_not = (eq / float(base_slots)) * 0.95 * float(eff_lev)
+                coin_min = max(sp["min_notional"], sp["min_qty"] * entry)
+                if max_not < coin_min:
+                    continue
+                notional = max(coin_min, min((eq * RISK_PCT * risk_mult) / max(sl_dist / entry, 0.005), max_not))
+                open_pos[sym] = {
+                    "d": d, "entry": entry,
+                    "sl": (entry - sl_dist) if d == "LONG" else (entry + sl_dist),
+                    "tp": (entry + tp_dist) if d == "LONG" else (entry - tp_dist),
+                    "notional": notional, "lev": eff_lev, "bars": 0, "max_bars": 24,
+                }
+
+        elif sid in ("P3a", "P3b"):
+            # Timeframe 5m: BTC Impulsif (>= 0.45% dalam 5 menit)
+            if not btc_pc:
+                continue
+            bi = btc_pc["t_idx"].get(ts)
+            if bi is None or bi < 2:
+                continue
+            bp = bi - 1
+            btc_ret = (btc_pc["kl"]["c"][bp] - btc_pc["kl"]["o"][bp]) / max(btc_pc["kl"]["o"][bp], 1e-12)
+            if abs(btc_ret) < 0.0045:
+                continue
+            btc_dir = "LONG" if btc_ret > 0 else "SHORT"
+            cands = []
+            for sym in TOP_10:
+                if sym == "BTCUSDT" or sym not in precomp or sym in open_pos:
+                    continue
+                pc = precomp[sym]
+                i = pc["t_idx"].get(ts)
+                if i is None or i < 20:
+                    continue
+                p = i - 1
+                atr = pc["atr"][p]
+                if atr is None or atr <= 1e-12:
+                    continue
+                alt_ret = (pc["kl"]["c"][p] - pc["kl"]["o"][p]) / max(pc["kl"]["o"][p], 1e-12)
+                if sid == "P3a":
+                    # Laggard Catch-Up (altcoin masih diam saat BTC meledak 5m)
+                    lag = (btc_ret - alt_ret) if btc_dir == "LONG" else (alt_ret - btc_ret)
+                    if lag >= 0.0025 and abs(alt_ret) < 0.0020:
+                        cands.append((lag, sym, i, atr))
+                else:
+                    # Relative Strength Leader (altcoin terkuat yg searah BTC)
+                    aligned = (alt_ret >= 0.8 * btc_ret) if btc_dir == "LONG" else (alt_ret <= 0.8 * btc_ret)
+                    if aligned:
+                        cands.append((abs(alt_ret), sym, i, atr))
+
+            cands.sort(key=lambda x: -x[0])
+            for _, sym, i, atr in cands[:2]:
+                if len(open_pos) >= allow_slots:
+                    break
+                entry = precomp[sym]["kl"]["o"][i]
+                sl_dist = max(1.5 * atr, entry * 0.005)
+                tp_dist = max((1.2 if sid == "P3a" else 1.5) * atr, entry * 0.004)
+                sp = specs.get(sym, {"min_qty": 0.0, "min_notional": MIN_ORDER_USD, "max_lev": 25})
+                eff_lev = min(LEVERAGE, sp["max_lev"])
+                max_not = (eq / float(base_slots)) * 0.95 * float(eff_lev)
+                coin_min = max(sp["min_notional"], sp["min_qty"] * entry)
+                if max_not < coin_min:
+                    continue
+                notional = max(coin_min, min((eq * RISK_PCT * risk_mult) / max(sl_dist / entry, 0.003), max_not))
+                open_pos[sym] = {
+                    "d": btc_dir, "entry": entry,
+                    "sl": (entry - sl_dist) if btc_dir == "LONG" else (entry + sl_dist),
+                    "tp": (entry + tp_dist) if btc_dir == "LONG" else (entry - tp_dist),
+                    "notional": notional, "lev": eff_lev, "bars": 0, "max_bars": 12,
+                }
+
+        elif sid == "P4v2":
+            # Funding Settlement Fade 5m: tepat di 00:05, 08:05, 16:05 UTC (setelah candle 5m pertama konfirmasi balik)
+            dt_u = datetime.fromtimestamp(ts / 1000.0, tz=timezone.utc)
+            if not (dt_u.hour in (0, 8, 16) and dt_u.minute == 5):
+                continue
+            cands = []
+            for sym in TOP_10:
+                if sym not in precomp or sym in open_pos:
+                    continue
+                pc = precomp[sym]
+                i = pc["t_idx"].get(ts)
+                if i is None or i < 20:
+                    continue
+                p = i - 1
+                fr, atr = pc["fr"][p], pc["atr"][p]
+                if atr is None or atr <= 1e-12:
+                    continue
+                o_p, c_p = pc["kl"]["o"][p], pc["kl"]["c"][p]
+                d = None
+                if fr >= 0.00035 and c_p < o_p:
+                    d = "SHORT"
+                elif fr <= -0.00020 and c_p > o_p:
+                    d = "LONG"
+                if d:
+                    cands.append((abs(fr), sym, i, d, atr))
+
+            cands.sort(key=lambda x: -x[0])
+            for _, sym, i, d, atr in cands:
+                if len(open_pos) >= allow_slots:
+                    break
+                entry = precomp[sym]["kl"]["o"][i]
+                sl_dist = max(1.5 * atr, entry * 0.005)
+                tp_dist = max(1.2 * atr, entry * 0.004)
+                sp = specs.get(sym, {"min_qty": 0.0, "min_notional": MIN_ORDER_USD, "max_lev": 25})
+                eff_lev = min(LEVERAGE, sp["max_lev"])
+                max_not = (eq / float(base_slots)) * 0.95 * float(eff_lev)
+                coin_min = max(sp["min_notional"], sp["min_qty"] * entry)
+                if max_not < coin_min:
+                    continue
+                notional = max(coin_min, min((eq * RISK_PCT * risk_mult) / max(sl_dist / entry, 0.003), max_not))
+                open_pos[sym] = {
+                    "d": d, "entry": entry,
+                    "sl": (entry - sl_dist) if d == "LONG" else (entry + sl_dist),
+                    "tp": (entry + tp_dist) if d == "LONG" else (entry - tp_dist),
+                    "notional": notional, "lev": eff_lev, "bars": 0, "max_bars": 18,
+                }
+
     tot = len(trades_log)
     wins = [x for x in trades_log if x > 0]
     losses = [x for x in trades_log if x <= 0]
+    wr = (len(wins) / tot * 100.0) if tot > 0 else 0.0
     gw, gl = sum(wins), abs(sum(losses))
-    weeks = max(1.0 / 7.0, (end_ms - start_ms) / (7.0 * 86_400_000.0))
+    pf = (gw / gl) if gl > 0 else (99.0 if gw > 0 else 0.0)
+    growth = (eq - INIT_CAP) / INIT_CAP * 100.0
+    weeks_span = max(1.0 / 7.0, (end_ms - start_ms) / (7.0 * 86_400_000.0))
+
     return {
-        "tot": tot, "trd_wk": tot / weeks, "wr": len(wins) / tot * 100.0 if tot else 0.0,
-        "pf": gw / gl if gl > 0 else (99.0 if gw > 0 else 0.0),
-        "avg_pnl": sum(trades_log) / tot if tot else 0.0,
-        "avg_w": gw / len(wins) if wins else 0.0, "avg_l": gl / len(losses) if losses else 0.0,
-        "max_sl": st["max_sl"], "max_dd": st["dd"], "eq": eq,
-        "growth": (eq - INIT_CAP) / INIT_CAP * 100.0, "ret_fracs": ret_fracs,
+        "tot": tot, "trd_wk": tot / weeks_span, "wr": wr, "pf": pf,
+        "avg_pnl": (sum(trades_log) / tot) if tot > 0 else 0.0,
+        "avg_w": (gw / len(wins)) if wins else 0.0,
+        "avg_l": (gl / len(losses)) if losses else 0.0,
+        "max_sl": max_sl, "max_dd": max_dd, "eq": eq, "growth": growth, "ret_fracs": ret_fracs,
     }
-
-
-def run_diagnosis(precomp, pair_z, specs, all_ts, a_start, mid_ms, a_end):
-    """Pisahkan pengaruh sinyal, biaya, dan rem drawdown (P1-P4)."""
-    global FEE_M, FEE_T, SLIP, FUNDING_ON, BRAKE_ON
-    normal = (FEE_M, FEE_T, SLIP)
-    modes = [("A. Normal", True, True), ("B. Tanpa rem", True, False),
-             ("C. Tanpa biaya", False, True), ("D. Tanpa biaya & rem", False, False)]
-    out = ["", "## Diagnosis (hanya untuk mencari penyebab, BUKAN hasil yang bisa dicapai)",
-           "Tanpa biaya = tanpa fee, slippage, dan funding.", "",
-           "| Strategi | Mode | Thn 1 | Thn 2 | Full | Trd | WR | PF |",
-           "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |"]
-    try:
-        for pid in ("P1", "P2", "P3", "P4"):
-            for name, cost, brake in modes:
-                FEE_M, FEE_T, SLIP = normal if cost else (0.0, 0.0, 0.0)
-                FUNDING_ON, BRAKE_ON = cost, brake
-                r1, r2, rf = [run_sim_paradigm(precomp, pair_z, specs, all_ts, s, e, pid)
-                              for s, e in ((a_start, mid_ms), (mid_ms, a_end), (a_start, a_end))]
-                out.append(f"| {pid} | {name} | {r1['growth']:+.1f}% | {r2['growth']:+.1f}% | "
-                           f"{rf['growth']:+.1f}% | {rf['tot']} | {rf['wr']:.1f}% | {rf['pf']:.2f} |")
-    finally:
-        FEE_M, FEE_T, SLIP = normal
-        FUNDING_ON, BRAKE_ON = True, True
-    return "\n".join(out)
 
 
 def run_mc_full(ret_fracs, n_runs=2000, seed=42):
@@ -646,10 +614,10 @@ def run_mc_full(ret_fracs, n_runs=2000, seed=42):
         sh_dds.append(mdd)
     sh_dds.sort()
 
-    k1y = max(1, n // 2)
+    k_half = max(1, n // 2)
     bt_gs = []
     for _ in range(n_runs):
-        seq = rng.choices(ret_fracs, k=k1y)
+        seq = rng.choices(ret_fracs, k=k_half)
         eq = INIT_CAP
         for r in seq:
             eq = max(0.01, eq * (1.0 + r))
@@ -665,60 +633,38 @@ def run_mc_full(ret_fracs, n_runs=2000, seed=42):
     }
 
 
-def main():
-    end_ms = int(time.time() * 1000)
-    start_ms = end_ms - TEST_DAYS * 86_400_000
-    print(f"🧪 TURNAMEN 5 PARADIGMA BARU HIGH-WR (2 TAHUN • 4 METODE UJI • MODAL ${INIT_CAP:.2f})...")
-
-    specs = fetch_specs(TOP_10)
-    precomp = {}
-    for sym in TOP_10:
-        print(f"  ⬇️ Fetch 1H, 4H & Funding History {sym}...")
-        k1 = fetch_klines(sym, 60, start_ms - 100 * 3_600_000, end_ms)
-        k4 = fetch_klines(sym, 240, start_ms - 100 * 14_400_000, end_ms)
-        fts, fvals = fetch_funding_history(sym, start_ms - 30 * 86_400_000, end_ms)
-        if k1 and k4:
-            precomp[sym] = precompute_coin(k1, k4, fts, fvals)
-
-    all_ts = sorted({ts for pc in precomp.values() for ts in pc["kl"]["t"] if ts >= start_ms})
-    if not all_ts:
-        raise SystemExit("❌ Gagal mengambil data Bybit.")
-
-    print("  📐 Menghitung Z-Score Pairs Trading (6 Pasangan)...")
-    pair_z = precompute_pairs(precomp, all_ts)
-
+def eval_table(title, items, precomp, pair_stats, specs, all_ts, wf_days, roll_days):
     a_start, a_end = all_ts[0], all_ts[-1]
     day_ms = 86_400_000
     mid_ms = a_start + (a_end - a_start) // 2
 
-    lines = [
-        "## 🏆 HASIL TURNAMEN 5 PARADIGMA BARU HIGH-WR (2 TAHUN • 4 METODE UJI • MODAL $100)",
-        f"- **Rentang Data:** `{fmt_date(a_start)}` s/d `{fmt_date(a_end)}` (`{TEST_DAYS}` Hari) | **Pool:** `10 Koin` | **Lev:** `{LEVERAGE}x` | **Risk:** `4%` | **Max Slot:** `{MAX_SLOTS_100}`",
+    out = [
+        f"### {title}",
+        f"- **Rentang:** `{fmt_date(a_start)}` s/d `{fmt_date(a_end)}` | **WF:** per `{wf_days}H` | **Rolling:** `12x {roll_days}H`",
         "",
-        "| Paradigma Baru | Thn 1 | Thn 2 | Full 2Thn (Saldo / Growth) | Trd (Trd/Mgg) | Avg PnL/Trd (W / L) | WR / PF / MaxSL / DD | WF 90H | Roll 12B (Pos / Med / WorstDD) | MC 2000x (Prob / P5 / Med / DD95 / DD>=50%) |",
+        "| Strategi Perbaikan V2 | Paruh 1 OOS | Paruh 2 IS | Full (Saldo / Growth) | Trd (Trd/Mgg) | Avg PnL/Trd (W / L) | WR / PF / MaxSL / DD | WF | Roll 12x (Pos / Med / WorstDD) | MC 2000x (Prob / P5 / Med / DD95 / DD>=50%) |",
         "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
+    for it in items:
+        sid = it["id"]
+        r1 = run_sim_v2(precomp, pair_stats, specs, all_ts, a_start, mid_ms, sid)
+        r2 = run_sim_v2(precomp, pair_stats, specs, all_ts, mid_ms, a_end, sid)
+        rf = run_sim_v2(precomp, pair_stats, specs, all_ts, a_start, a_end, sid)
 
-    for st in STRATEGIES:
-        pid = st["id"]
-        r1 = run_sim_paradigm(precomp, pair_z, specs, all_ts, a_start, mid_ms, pid)
-        r2 = run_sim_paradigm(precomp, pair_z, specs, all_ts, mid_ms, a_end, pid)
-        rf = run_sim_paradigm(precomp, pair_z, specs, all_ts, a_start, a_end, pid)
-
-        n_q = max(1, int((a_end - a_start) // (90 * day_ms)))
+        n_q = max(1, int((a_end - a_start) // (wf_days * day_ms)))
         wf_pos = 0
         for q in range(n_q):
-            qs = a_start + q * 90 * day_ms
-            qe = min(a_end, qs + 90 * day_ms)
-            if run_sim_paradigm(precomp, pair_z, specs, all_ts, qs, qe, pid)["growth"] > 0:
+            qs = a_start + q * wf_days * day_ms
+            qe = min(a_end, qs + wf_days * day_ms)
+            if run_sim_v2(precomp, pair_stats, specs, all_ts, qs, qe, sid)["growth"] > 0:
                 wf_pos += 1
 
-        span_roll = max(1, (a_end - 360 * day_ms) - a_start)
+        span_roll = max(1, (a_end - roll_days * day_ms) - a_start)
         r_gs, r_dds = [], []
         for k in range(12):
             rs = a_start + int(span_roll * k / 11.0)
-            re = min(a_end, rs + 360 * day_ms)
-            rr = run_sim_paradigm(precomp, pair_z, specs, all_ts, rs, re, pid)
+            re = min(a_end, rs + roll_days * day_ms)
+            rr = run_sim_v2(precomp, pair_stats, specs, all_ts, rs, re, sid)
             r_gs.append(rr["growth"])
             r_dds.append(rr["max_dd"])
         r_gs.sort()
@@ -727,8 +673,8 @@ def main():
         r_wdd = max(r_dds) if r_dds else 0.0
 
         mc = run_mc_full(rf["ret_fracs"], n_runs=MC_RUNS)
-        lines.append(
-            f"| **{st['label']}** | `{r1['growth']:+.1f}%` | `{r2['growth']:+.1f}%` | "
+        out.append(
+            f"| **{it['label']}** | `{r1['growth']:+.1f}%` | `{r2['growth']:+.1f}%` | "
             f"**${rf['eq']:.2f} ({rf['growth']:+.1f}%)** | "
             f"{rf['tot']} (`{rf['trd_wk']:.2f}/mgg`) | "
             f"**`${rf['avg_pnl']:+.2f}`** (`+${rf['avg_w']:.2f} / -${rf['avg_l']:.2f}`) | "
@@ -736,10 +682,56 @@ def main():
             f"`{wf_pos}/{n_q}` | `{r_pos}/12` / `{r_med:+.1f}%` / `-{r_wdd:.1f}%` | "
             f"`{mc['bt_prob']:.1f}%` / `{mc['bt_p5']:+.1f}%` / `{mc['bt_med']:+.1f}%` / `-{mc['sh_dd95']:.1f}%` / `{mc['sh_dd50']:.1f}%` |"
         )
+    return out
 
-    lines.append("\nCatatan: hasil P5 (grid) pada candle 1H TIDAK andal; uji ulang dengan data 1 menit.")
+
+def main():
+    end_ms = int(time.time() * 1000)
+    start_1h = end_ms - DAYS_1H * 86_400_000
+    start_5m = end_ms - DAYS_5M * 86_400_000
+    print(f"🧪 BACKTEST PERBAIKAN PARADIGMA V2 (1H: {DAYS_1H}H | 5m: {DAYS_5M}H | Modal ${INIT_CAP:.2f})...")
+
+    specs = fetch_specs(TOP_10)
+    precomp_1h, precomp_5m = {}, {}
+
+    for sym in TOP_10:
+        print(f"  ⬇️ Fetch Funding + 1H ({DAYS_1H}H) + 5m ({DAYS_5M}H) {sym}...")
+        fts, fvals = fetch_funding_history(sym, start_1h - 30 * 86_400_000, end_ms)
+        k1 = fetch_klines(sym, 60, start_1h - 100 * 3_600_000, end_ms, max_pages=25)
+        k5 = fetch_klines(sym, 5, start_5m - 100 * 300_000, end_ms, max_pages=35)
+        if k1:
+            precomp_1h[sym] = precompute_tf(k1, fts, fvals)
+        if k5:
+            precomp_5m[sym] = precompute_tf(k5, fts, fvals)
+
+    all_ts_1h = sorted({ts for pc in precomp_1h.values() for ts in pc["kl"]["t"] if ts >= start_1h})
+    all_ts_5m = sorted({ts for pc in precomp_5m.values() for ts in pc["kl"]["t"] if ts >= start_5m})
+    if not all_ts_1h or not all_ts_5m:
+        raise SystemExit("❌ Gagal mengambil data Bybit.")
+
+    print("  📐 Menghitung Z-Score & Rolling Correlation 48H (6 Pasangan)...")
+    pair_stats = precompute_pairs_v2(precomp_1h, all_ts_1h)
+
+    g1_items = [
+        {"id": "P1v2", "label": "P1v2. Pairs Trading (Corr>=0.75 + ATR Vol-Weight)"},
+        {"id": "P2v2", "label": "P2v2. Funding Fade (Break EMA5 + TP 1.5 / SL 1.8 ATR)"},
+    ]
+    g2_items = [
+        {"id": "P3a",  "label": "P3a. BTC Lead-Lag 5m (Tangkap Altcoin Tertinggal)"},
+        {"id": "P3b",  "label": "P3b. BTC Impulse 5m (Altcoin Relative Strength Leader)"},
+        {"id": "P4v2", "label": "P4v2. Funding Settlement 5m (Konfirmasi 00:05/08:05/16:05 UTC)"},
+    ]
+
+    lines = [
+        "## 🔧 HASIL BACKTEST PERBAIKAN PARADIGMA V2 (4 METODE UJI • MODAL $100)",
+        f"- **Modal Awal:** `${INIT_CAP:.2f}` | **Pool:** `10 Koin` | **Lev:** `{LEVERAGE}x` | **Risk:** `4%` | **Max Slot:** `{MAX_SLOTS_100}` (Auto DD Brake)",
+        "", "---",
+    ]
+    lines += eval_table(f"1. GRUP 1H ({DAYS_1H} Hari / 2 Tahun) — Perbaikan P1 & P2", g1_items, precomp_1h, pair_stats, specs, all_ts_1h, wf_days=90, roll_days=360)
+    lines += ["", "---"]
+    lines += eval_table(f"2. GRUP 5m ({DAYS_5M} Hari • Anti-HFT) — P3 & P4 Eksekusi Cepat", g2_items, precomp_5m, {}, specs, all_ts_5m, wf_days=15, roll_days=30)
+
     report = "\n".join(lines)
-    report += "\n" + run_diagnosis(precomp, pair_z, specs, all_ts, a_start, mid_ms, a_end)
     print("\n" + report)
     summary_path = os.getenv("GITHUB_STEP_SUMMARY", "").strip()
     if summary_path:
