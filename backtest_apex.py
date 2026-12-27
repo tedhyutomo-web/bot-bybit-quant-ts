@@ -404,8 +404,9 @@ def run_sim_hwr(precomp, btc_pc, specs, all_ts, start_ms, end_ms, sc):
             o_i = pc["kl"]["o"][i]
             rsi_p, adx_p, chop_p, mdir = pc["rsi"][p], pc["adx"][p], pc["chop"][p], pc["macro_dir"][p]
 
-            # CUACA 1 — SIDEWAYS / TENANG (ADX < 22 & CHOP > 52) -> 2-Layer BB
-            if adx_p < 22.0 and chop_p > 52.0:
+            sw_triggered = False
+            # CUACA 1 — SIDEWAYS / NORMAL (ADX < 32, tanpa kunci CHOP) -> 2-Layer BB
+            if adx_p < 32.0:
                 up2, lo2 = mid + 2.0 * std, mid - 2.0 * std
                 d = None
                 if c_p > e200 and c_p < lo2 and rsi_p < 32.0:
@@ -413,6 +414,7 @@ def run_sim_hwr(precomp, btc_pc, specs, all_ts, start_ms, end_ms, sc):
                 elif c_p < e200 and c_p > up2 and rsi_p > 68.0:
                     d = "SHORT"
                 if d:
+                    sw_triggered = True
                     sl_dist = max(atr * 3.0, o_i * 0.015)
                     cands.append({
                         "score": (50.0 - adx_p) + abs(50.0 - rsi_p),
@@ -421,7 +423,7 @@ def run_sim_hwr(precomp, btc_pc, specs, all_ts, start_ms, end_ms, sc):
                     })
 
             # CUACA 2 — TREN SEHAT (ADX >= 22 & CHOP <= 52, searah EMA200 4H) -> Pullback Quick-TP
-            elif adx_p >= 22.0 and chop_p <= 52.0 and mdir != 0:
+            if (not sw_triggered) and adx_p >= 22.0 and chop_p <= 52.0 and mdir != 0:
                 d = None
                 tp_px = None
                 if mdir == 1 and e20 > e50 and l_p <= e20 and c_p > e50 and rsi_p < 45.0:
@@ -561,7 +563,7 @@ def main():
     lines = [
         "## 🧪 HASIL BACKTEST 2 TAHUN (4 METODE UJI) — APEX HIGH-WR MULTI-CUACA",
         f"- **Rentang Data:** `{fmt_date(a_start)}` s/d `{fmt_date(a_end)}` (`{TEST_DAYS}` Hari) | **Modal Awal:** `${INIT_CAP:.2f}` | **Max Slot:** `{MAX_SLOTS_100}` (Auto DD Brake)",
-        f"- **Saklar Cuaca:** `SW` (Sideways `ADX<22 & CHOP>52` → 2-Layer BB) | `TR` (Tren `ADX>=22 & CHOP<=52` → Pullback Quick-TP) | Badai (`BTC 4H ±2.5%` / `ATR>2x`) → OFF",
+        f"- **Saklar Cuaca:** `SW` (Sideways `ADX<32` → 2-Layer BB) | `TR` (Tren `ADX>=22 & CHOP<=52` → Pullback Quick-TP) | Badai (`BTC 4H ±2.5%` / `ATR>2x`) → OFF",
         "",
         "| Skenario High-WR | Thn 1 OOS | Thn 2 IS | Full 2Thn (Saldo / Growth) | Trd (SW/TR • Trd/Mgg) | Avg PnL/Trd (W / L) | WR / PF / MaxSL / DD | WF 90H | Roll 12B (Pos / Med / WorstDD) | MC 2000x (Prob / P5 / Med / DD95 / DD>=50%) |",
         "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
