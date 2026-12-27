@@ -9,18 +9,16 @@ import urllib.request
 from datetime import datetime, timezone
 
 # ==============================================================================
-# BACKTEST 2 TAHUN (4 METODE UJI) — PURE 2-LAYER BB (WR >70%–86%) | MODAL $100
+# BACKTEST 2 TAHUN (4 METODE UJI) — "APEX HIGH-WR MULTI-CUACA" | MODAL $100
 # ==============================================================================
-# Uji Kekuatan Maksimal Modal $100 dengan Max Slot = 5 (Sesuai Tangga S1 >= $75):
-#   - Margin per slot = ~$19.00 (cukup lega untuk 5x/10x & Min Order $5 Bybit)
-#   - Auto DD Brake (DD >= 15% -> Risk 0.5x & Max Slot turun ke 2 agar aman)
-#
-# 5 Skenario Lengkap (Mencakup #6–#9 + Varian WR >80% dari Rekap 90H/180H):
-#   #6  Pure 2-Layer BB (Hybrid Anti-Miss | Top 7   | 10x | Quant)
-#   #7  Pure 2-Layer BB (Maker Quant      | 10 Koin | 5x  | Quant) [WR 85.7% 90H / 80.3% 180H]
-#   #8  Pure 2-Layer BB (Hybrid Anti-Miss | 10 Koin | 10x | Quant)
-#   #9  Super Defensif  (Maker VIP        | 10 Koin | Min 1x-Nx)   [WR 83.8% 90H / Max DD -11.7%]
-#   #10 Pure 2-Layer BB (Maker Quant      | 10 Koin | 10x | Quant) [WR 86.5% 90H / +91.2% 360H]
+# Arsitektur Saklar Cuaca (Regime Switch) untuk menjaga Win Rate Tinggi (>65-75%):
+#   1. CUACA 3 — BADAI / BERITA EKSTREM:
+#      (|BTC 4H Chg| >= 2.5% ATAU ATR_1H > 2.0 x SMA_ATR_20) -> OFF TOTAL (Tunai)
+#   2. CUACA 1 — SIDEWAYS / TENANG (ADX_1H < 22 & CHOP_1H > 52):
+#      Gerbang `BB_SIDEWAYS` (2-Layer BB 1H -> TP cepat di Mid BB, SL 3.0 ATR)
+#   3. CUACA 2 — TREN SEHAT (ADX_1H >= 22 & CHOP_1H <= 52, searah EMA 200 4H):
+#      Gerbang `PB_QUICK_TP` (Pullback ke EMA20 1H + RSI < 45 / > 55 -> TP cepat
+#      di Swing High/Low 10 candle terakhir [0.8-1.5 ATR], SL 2.2 ATR)
 #
 # 4 Metode Validasi Penuh (720 Hari / 2 Tahun):
 #   1. OOS vs IS      : Thn 1 OOS vs Thn 2 IS vs Full 2Thn
@@ -31,26 +29,26 @@ from datetime import datetime, timezone
 
 BYBIT_BASE = os.getenv("BYBIT_API_BASE", "https://api.bybit.com").rstrip("/")
 RELAY_SECRET = os.getenv("RELAY_SECRET", "").strip()
-TEST_DAYS = int(os.getenv("BB_TEST_DAYS", "720"))
+TEST_DAYS = int(os.getenv("HWR_DAYS", "720"))
 MC_RUNS = int(os.getenv("MC_RUNS", "2000"))
 
 INIT_CAP = 100.00
-RISK_PCT = 0.08
-MAX_SLOTS_100 = 5        # Kekuatan maksimal untuk modal $100 (Tangga S1 >= $75 -> 5 Slot)
+RISK_SIDEWAYS = 0.06     # Risk 6% untuk 2-Layer BB di cuaca tenang
+RISK_TREND = 0.04        # Risk 4% untuk Pullback Quick-TP di cuaca tren
+MAX_SLOTS_100 = 5        # Max 5 Slot untuk modal $100 (dengan Auto DD Brake)
 MIN_ORDER_USD = 5.0
 
 FEE_MAKER_PCT = 0.0004   # 0.04% round-trip (Limit PostOnly 0.02% x 2)
-FEE_HYBRID_PCT = 0.00075 # 0.075% round-trip (L1 Market 0.055% + TP/L2 Maker 0.02%)
+FEE_HYBRID_PCT = 0.00075 # 0.075% round-trip (Market L1 0.055% + Maker TP 0.02%)
 
 TOP_7 = ["NEARUSDT", "ETHUSDT", "SUIUSDT", "XRPUSDT", "BNBUSDT", "LINKUSDT", "AVAXUSDT"]
 TOP_10 = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "NEARUSDT", "ADAUSDT", "AVAXUSDT", "LINKUSDT", "SUIUSDT", "BNBUSDT"]
 
 SCENARIOS = [
-    {"id": "#6",  "label": "#6. Hybrid Anti-Miss (Top 7 | 10x | Quant)",           "pool": TOP_7,  "lev_mode": 10,         "fee_pct": FEE_HYBRID_PCT, "use_vip": False},
-    {"id": "#7",  "label": "#7. Maker Quant 5x (10 Koin | WR>80% 90H-180H)",       "pool": TOP_10, "lev_mode": 5,          "fee_pct": FEE_MAKER_PCT,  "use_vip": False},
-    {"id": "#8",  "label": "#8. Hybrid Anti-Miss (10 Koin | 10x | Quant)",         "pool": TOP_10, "lev_mode": 10,         "fee_pct": FEE_HYBRID_PCT, "use_vip": False},
-    {"id": "#9",  "label": "#9. Super Defensif Maker VIP (10 Koin | Min 1x-Nx)",   "pool": TOP_10, "lev_mode": "MIN_COIN", "fee_pct": FEE_MAKER_PCT,  "use_vip": True},
-    {"id": "#10", "label": "#10. Maker Quant 10x (10 Koin | WR 86.5% 90H)",        "pool": TOP_10, "lev_mode": 10,         "fee_pct": FEE_MAKER_PCT,  "use_vip": False},
+    {"id": "H1", "label": "H1. High-WR Multi-Cuaca (Top 7 | 5x | Maker)",             "pool": TOP_7,  "lev_mode": 5,          "fee_pct": FEE_MAKER_PCT},
+    {"id": "H2", "label": "H2. High-WR Multi-Cuaca (10 Koin | 5x | Maker)",           "pool": TOP_10, "lev_mode": 5,          "fee_pct": FEE_MAKER_PCT},
+    {"id": "H3", "label": "H3. High-WR Multi-Cuaca (10 Koin | 10x | Hybrid)",         "pool": TOP_10, "lev_mode": 10,         "fee_pct": FEE_HYBRID_PCT},
+    {"id": "H4", "label": "H4. High-WR Defensif (10 Koin | Min 1x-Nx | Maker)",       "pool": TOP_10, "lev_mode": "MIN_COIN", "fee_pct": FEE_MAKER_PCT},
 ]
 
 
@@ -69,7 +67,7 @@ def percentile(sorted_vals, p):
 
 
 def _headers():
-    h = {"Accept": "application/json", "User-Agent": "ApexPureBBMax100/1.0"}
+    h = {"Accept": "application/json", "User-Agent": "ApexHighWRMultiWeather/1.0"}
     if RELAY_SECRET:
         h["x-relay-secret"] = RELAY_SECRET
     return h
@@ -109,14 +107,14 @@ def fetch_specs(symbols):
     return specs
 
 
-def fetch_klines_1h(symbol, start_ms, end_ms):
+def fetch_klines(symbol, interval_min, start_ms, end_ms):
     all_rows = {}
     cur_end = end_ms
-    step_ms = 3_600_000
+    step_ms = interval_min * 60 * 1000
     for _ in range(25):
         res = api_get("/v5/market/kline", {
             "category": "linear", "symbol": symbol,
-            "interval": "60", "limit": 1000, "end": cur_end
+            "interval": str(interval_min), "limit": 1000, "end": cur_end
         })
         raw = res.get("list", [])
         if not raw:
@@ -142,7 +140,7 @@ def fetch_klines_1h(symbol, start_ms, end_ms):
 
 
 # ==============================================================================
-# INDIKATOR KUANTITATIF (PERSIS `backtest_apex (1).py`)
+# INDIKATOR MULTI-CUACA (1H & 4H)
 # ==============================================================================
 def ema_series(vals, period):
     n = len(vals)
@@ -234,45 +232,51 @@ def chop_series(h, l, c, period=14):
     return out
 
 
-def er_series(c, period=10):
+def precompute_coin(k1, k4):
+    t, o, h, l, c = k1["t"], k1["o"], k1["h"], k1["l"], k1["c"]
     n = len(c)
-    out = [0.0] * n
-    for i in range(period, n):
-        direction = abs(c[i] - c[i - period])
-        vol = sum(abs(c[k] - c[k - 1]) for k in range(i - period + 1, i + 1))
-        out[i] = (direction / vol) if vol > 1e-12 else 0.0
-    return out
-
-
-def precompute_coin(kl):
-    h, l, c, t = kl["h"], kl["l"], kl["c"], kl["t"]
-    n = len(c)
-    ema200 = ema_series(c, 200)
-    rsi = rsi_series(c, 14)
+    e20 = ema_series(c, 20)
+    e50 = ema_series(c, 50)
+    e200 = ema_series(c, 200)
     atr = atr_series(h, l, c, 14)
+    rsi = rsi_series(c, 14)
     adx = adx_series(h, l, c, 14)
     chop = chop_series(h, l, c, 14)
-    er = er_series(c, 10)
 
-    mid_bb, std_bb, quant = [None] * n, [None] * n, [0.0] * n
+    # EMA 200 4H (Zero Look-Ahead)
+    t4, c4 = k4["t"], k4["c"]
+    e200_4 = ema_series(c4, 200)
+    macro_dir = [0] * n
+    j4 = 0
+    for i in range(n):
+        while j4 + 1 < len(t4) and t4[j4 + 1] + 14_400_000 <= t[i] + 3_600_000:
+            j4 += 1
+        if e200_4[j4] is not None:
+            macro_dir[i] = 1 if c4[j4] > e200_4[j4] else -1
+
+    mid_bb, std_bb, atr_ma = [None] * n, [None] * n, [None] * n
     for i in range(19, n):
         win = c[i - 19:i + 1]
         m = sum(win) / 20.0
         mid_bb[i] = m
         std_bb[i] = math.sqrt(sum((x - m) ** 2 for x in win) / 20.0)
-        quant[i] = (adx[i] * er[i]) / max(chop[i], 1.0) * 100.0
+        if i >= 35:
+            aw = [atr[k] for k in range(i - 19, i + 1) if atr[k] is not None]
+            if len(aw) == 20:
+                atr_ma[i] = sum(aw) / 20.0
 
     return {
-        "kl": kl, "t_idx": {ts: idx for idx, ts in enumerate(t)},
-        "ema200": ema200, "rsi": rsi, "atr": atr,
-        "mid": mid_bb, "std": std_bb, "quant": quant,
+        "kl": k1, "t_idx": {ts: idx for idx, ts in enumerate(t)},
+        "e20": e20, "e50": e50, "e200": e200, "atr": atr, "atr_ma": atr_ma,
+        "rsi": rsi, "adx": adx, "chop": chop, "macro_dir": macro_dir,
+        "mid": mid_bb, "std": std_bb,
     }
 
 
 # ==============================================================================
-# SIMULATOR KRONOLOGIS (MAX SLOT 5 UNTUK MODAL $100 + AUTO DD BRAKE)
+# SIMULATOR APEX HIGH-WR MULTI-CUACA (ZERO LOOK-AHEAD)
 # ==============================================================================
-def run_sim_exact(precomp, btc_pc, specs, all_ts, start_ms, end_ms, sc):
+def run_sim_hwr(precomp, btc_pc, specs, all_ts, start_ms, end_ms, sc):
     lo_i = bisect.bisect_left(all_ts, start_ms)
     hi_i = bisect.bisect_right(all_ts, end_ms)
     window_ts = all_ts[lo_i:hi_i]
@@ -280,22 +284,15 @@ def run_sim_exact(precomp, btc_pc, specs, all_ts, start_ms, end_ms, sc):
     pool = [s for s in sc["pool"] if s in precomp]
     lev_mode = sc["lev_mode"]
     fee_pct = sc["fee_pct"]
-    use_vip = sc["use_vip"]
 
     eq, peak, max_dd = INIT_CAP, INIT_CAP, 0.0
     max_sl, cur_sl = 0, 0
-    open_pos, coin_stats, trades_log, ret_fracs = {}, {}, [], []
-
-    def is_vip(sym):
-        st = coin_stats.get(sym)
-        if not st:
-            return False
-        tot = st["wins"] + st["losses"]
-        wr = (st["wins"] / tot * 100.0) if tot > 0 else 0.0
-        return (st["wins"] - st["losses"] >= 3) and (wr >= 70.0) and (st["net_pnl"] > 0.0)
+    open_pos = {}
+    trades_log, ret_fracs = [], []
+    cnt_sw, cnt_tr = 0, 0
 
     for ts in window_ts:
-        # 1. KAWAL POSISI AKTIF
+        # 1. KAWAL POSISI AKTIF (SL dicek dulu, baru TP)
         for sym in list(open_pos.keys()):
             pc = precomp[sym]
             i = pc["t_idx"].get(ts)
@@ -303,29 +300,32 @@ def run_sim_exact(precomp, btc_pc, specs, all_ts, start_ms, end_ms, sc):
                 continue
             pos = open_pos[sym]
             h, l = pc["kl"]["h"][i], pc["kl"]["l"][i]
-            mid, std = pc["mid"][i], pc["std"][i]
-            if mid is None or std is None:
-                continue
-
             is_long = pos["d"] == "LONG"
-            up3, lo3 = mid + 3.0 * std, mid - 3.0 * std
+            hit_sl, hit_tp, exit_px = False, False, None
 
-            if pos["layers"] == 1:
-                if is_long and l <= lo3 and lo3 > pos["sl"]:
-                    pos["avg"] = (pos["e1"] + lo3) / 2.0
-                    pos["layers"] = 2
-                elif (not is_long) and h >= up3 and up3 < pos["sl"]:
-                    pos["avg"] = (pos["e1"] + up3) / 2.0
-                    pos["layers"] = 2
-
-            hit_sl = (l <= pos["sl"]) if is_long else (h >= pos["sl"])
-            hit_tp = (h >= mid) if is_long else (l <= mid)
+            if pos["gate"] == "SW":
+                mid, std = pc["mid"][i], pc["std"][i]
+                if mid is not None and std is not None:
+                    up3, lo3 = mid + 3.0 * std, mid - 3.0 * std
+                    if pos["layers"] == 1:
+                        if is_long and l <= lo3 and lo3 > pos["sl"]:
+                            pos["avg"] = (pos["e1"] + lo3) / 2.0
+                            pos["layers"] = 2
+                        elif (not is_long) and h >= up3 and up3 < pos["sl"]:
+                            pos["avg"] = (pos["e1"] + up3) / 2.0
+                            pos["layers"] = 2
+                    hit_sl = (l <= pos["sl"]) if is_long else (h >= pos["sl"])
+                    hit_tp = (not hit_sl) and ((h >= mid) if is_long else (l <= mid))
+                    exit_px = pos["sl"] if hit_sl else mid
+            else:
+                # Gerbang PB_QUICK_TP (Target tetap cepat di Swing High/Low)
+                hit_sl = (l <= pos["sl"]) if is_long else (h >= pos["sl"])
+                hit_tp = (not hit_sl) and ((h >= pos["tp"]) if is_long else (l <= pos["tp"]))
+                exit_px = pos["sl"] if hit_sl else pos["tp"]
 
             if hit_sl or hit_tp:
-                exit_px = pos["sl"] if hit_sl else mid
-                size_mult = 0.5 if pos["layers"] == 1 else 1.0
+                size_mult = (0.5 if pos["layers"] == 1 else 1.0) if pos["gate"] == "SW" else 1.0
                 active_notional = pos["notional"] * size_mult
-
                 pnl_pct = ((exit_px - pos["avg"]) / pos["avg"]) if is_long else ((pos["avg"] - exit_px) / pos["avg"])
                 pnl_usd = (active_notional * pnl_pct) - (active_notional * fee_pct)
 
@@ -339,25 +339,21 @@ def run_sim_exact(precomp, btc_pc, specs, all_ts, start_ms, end_ms, sc):
                 max_dd = max(max_dd, (peak - eq) / peak * 100.0)
                 ret_fracs.append(max(-0.95, pnl_usd / eq_before))
 
-                status = "TP" if pnl_usd > 0 else "SL"
-                if status == "SL":
+                if pnl_usd > 0:
+                    cur_sl = 0
+                else:
                     cur_sl += 1
                     if cur_sl > max_sl:
                         max_sl = cur_sl
-                else:
-                    cur_sl = 0
 
-                cs = coin_stats.setdefault(sym, {"wins": 0, "losses": 0, "net_pnl": 0.0})
-                cs["net_pnl"] += pnl_usd
-                if status == "TP":
-                    cs["wins"] += 1
+                if pos["gate"] == "SW":
+                    cnt_sw += 1
                 else:
-                    cs["losses"] += 1
-
+                    cnt_tr += 1
                 trades_log.append(pnl_usd)
                 del open_pos[sym]
 
-        # 2. HITUNG KAPASITAS SLOT (MAX 5 SLOT UNTUK $100 + AUTO DD BRAKE)
+        # 2. KAPASITAS SLOT + AUTO DD BRAKE
         base_slots = MAX_SLOTS_100 if eq >= 75.0 else (4 if eq >= 50.0 else (3 if eq >= 30.0 else 2))
         dd_now = (peak - eq) / peak if peak > 0 else 0.0
         risk_mult, allow_slots = 1.0, base_slots
@@ -371,14 +367,21 @@ def run_sim_exact(precomp, btc_pc, specs, all_ts, start_ms, end_ms, sc):
         if eq < 2.0 or len(open_pos) >= allow_slots:
             continue
 
-        btc_crash, btc_pump = False, False
+        # 3. CUACA 3 — CEK BADAI BTC 4H (±2.5%) -> OFF TOTAL
+        btc_storm = False
         if btc_pc:
             bi = btc_pc["t_idx"].get(ts)
-            if bi is not None and bi >= 4:
-                chg = (btc_pc["kl"]["c"][bi] - btc_pc["kl"]["c"][bi - 4]) / btc_pc["kl"]["c"][bi - 4]
-                btc_crash, btc_pump = (chg <= -0.025), (chg >= 0.025)
+            if bi is not None and bi >= 5:
+                p_b = bi - 1
+                if btc_pc["kl"]["c"][p_b - 4] > 0:
+                    bchg = abs(btc_pc["kl"]["c"][p_b] - btc_pc["kl"]["c"][p_b - 4]) / btc_pc["kl"]["c"][p_b - 4]
+                    if bchg >= 0.025:
+                        btc_storm = True
+        if btc_storm:
+            continue
 
-        candidates = []
+        # 4. SCAN MULTI-CUACA (ZERO LOOK-AHEAD: SINYAL DARI CANDLE p = i - 1)
+        cands = []
         for sym in pool:
             if sym in open_pos:
                 continue
@@ -386,36 +389,62 @@ def run_sim_exact(precomp, btc_pc, specs, all_ts, start_ms, end_ms, sc):
             i = pc["t_idx"].get(ts)
             if i is None or i < 205:
                 continue
-            ema200, atr, mid, std = pc["ema200"][i], pc["atr"][i], pc["mid"][i], pc["std"][i]
-            if any(x is None for x in (ema200, atr, mid, std)):
+            p = i - 1
+            e20, e50, e200 = pc["e20"][p], pc["e50"][p], pc["e200"][p]
+            atr, atr_ma = pc["atr"][p], pc["atr_ma"][p]
+            mid, std = pc["mid"][p], pc["std"][p]
+            if any(x is None for x in (e20, e50, e200, atr, atr_ma, mid, std)) or atr <= 1e-12:
                 continue
 
-            c_px = pc["kl"]["c"][i]
-            rsi_v = pc["rsi"][i]
-            up2, lo2 = mid + 2.0 * std, mid - 2.0 * std
+            # Cuaca 3 per koin: Lonjakan ATR > 2.0x normal -> OFF
+            if atr > 2.0 * atr_ma:
+                continue
 
-            d = None
-            if (not btc_crash) and c_px > ema200 and c_px < lo2 and rsi_v < 32.0:
-                d = "LONG"
-            elif (not btc_pump) and c_px < ema200 and c_px > up2 and rsi_v > 68.0:
-                d = "SHORT"
+            c_p, h_p, l_p = pc["kl"]["c"][p], pc["kl"]["h"][p], pc["kl"]["l"][p]
+            o_i = pc["kl"]["o"][i]
+            rsi_p, adx_p, chop_p, mdir = pc["rsi"][p], pc["adx"][p], pc["chop"][p], pc["macro_dir"][p]
 
-            if d:
-                sl_dist = max(atr * 3.0, c_px * 0.015)
-                candidates.append({
-                    "sym": sym, "d": d, "entry": c_px,
-                    "sl_dist": sl_dist, "quant": pc["quant"][i], "vip": is_vip(sym),
-                })
+            # CUACA 1 — SIDEWAYS / TENANG (ADX < 22 & CHOP > 52) -> 2-Layer BB
+            if adx_p < 22.0 and chop_p > 52.0:
+                up2, lo2 = mid + 2.0 * std, mid - 2.0 * std
+                d = None
+                if c_p > e200 and c_p < lo2 and rsi_p < 32.0:
+                    d = "LONG"
+                elif c_p < e200 and c_p > up2 and rsi_p > 68.0:
+                    d = "SHORT"
+                if d:
+                    sl_dist = max(atr * 3.0, o_i * 0.015)
+                    cands.append({
+                        "score": (50.0 - adx_p) + abs(50.0 - rsi_p),
+                        "sym": sym, "gate": "SW", "d": d, "entry": o_i,
+                        "sl_dist": sl_dist, "tp_px": mid, "risk_pct": RISK_SIDEWAYS,
+                    })
 
-        if not candidates:
-            continue
+            # CUACA 2 — TREN SEHAT (ADX >= 22 & CHOP <= 52, searah EMA200 4H) -> Pullback Quick-TP
+            elif adx_p >= 22.0 and chop_p <= 52.0 and mdir != 0:
+                d = None
+                tp_px = None
+                if mdir == 1 and e20 > e50 and l_p <= e20 and c_p > e50 and rsi_p < 45.0:
+                    d = "LONG"
+                    sw_hi = max(pc["kl"]["h"][p - 10:p + 1])
+                    tp_dist = max(0.8 * atr, min(sw_hi - o_i, 1.5 * atr))
+                    tp_px = o_i + tp_dist
+                elif mdir == -1 and e20 < e50 and h_p >= e20 and c_p < e50 and rsi_p > 55.0:
+                    d = "SHORT"
+                    sw_lo = min(pc["kl"]["l"][p - 10:p + 1])
+                    tp_dist = max(0.8 * atr, min(o_i - sw_lo, 1.5 * atr))
+                    tp_px = o_i - tp_dist
 
-        if use_vip:
-            candidates.sort(key=lambda x: (0 if x["vip"] else 1, -x["quant"]))
-        else:
-            candidates.sort(key=lambda x: -x["quant"])
+                if d and tp_px is not None:
+                    sl_dist = max(atr * 2.2, o_i * 0.012)
+                    cands.append({
+                        "score": adx_p + (100.0 - chop_p),
+                        "sym": sym, "gate": "TR", "d": d, "entry": o_i,
+                        "sl_dist": sl_dist, "tp_px": tp_px, "risk_pct": RISK_TREND,
+                    })
 
-        for cand in candidates:
+        cands.sort(key=lambda x: -x["score"])
+        for cand in cands:
             if len(open_pos) >= allow_slots:
                 break
             sp = specs.get(cand["sym"], {"min_qty": 0.0, "min_notional": MIN_ORDER_USD, "max_lev": 25})
@@ -437,12 +466,13 @@ def run_sim_exact(precomp, btc_pc, specs, all_ts, start_ms, end_ms, sc):
             eff_sl_dist = min(cand["sl_dist"], liq_dist)
             sl_px = (cand["entry"] - eff_sl_dist) if cand["d"] == "LONG" else (cand["entry"] + eff_sl_dist)
 
-            target_notional = (eq * RISK_PCT * risk_mult) / max(eff_sl_dist / cand["entry"], 0.005)
+            target_notional = (eq * cand["risk_pct"] * risk_mult) / max(eff_sl_dist / cand["entry"], 0.005)
             notional = max(coin_min_notional, min(target_notional, max_notional))
 
             open_pos[cand["sym"]] = {
-                "d": cand["d"], "e1": cand["entry"], "avg": cand["entry"],
-                "sl": sl_px, "layers": 1, "notional": notional, "leverage": eff_lev,
+                "gate": cand["gate"], "d": cand["d"], "e1": cand["entry"], "avg": cand["entry"],
+                "sl": sl_px, "tp": cand["tp_px"], "layers": 1,
+                "notional": notional, "leverage": eff_lev,
             }
 
     tot = len(trades_log)
@@ -460,10 +490,9 @@ def run_sim_exact(precomp, btc_pc, specs, all_ts, start_ms, end_ms, sc):
     avg_l = (gl / len(losses)) if losses else 0.0
 
     return {
-        "tot": tot, "trd_wk": trd_wk, "wr": wr, "pf": pf,
+        "tot": tot, "sw": cnt_sw, "tr": cnt_tr, "trd_wk": trd_wk, "wr": wr, "pf": pf,
         "avg_pnl": avg_pnl, "avg_w": avg_w, "avg_l": avg_l,
-        "max_sl": max_sl, "max_dd": max_dd,
-        "eq": eq, "growth": growth, "ret_fracs": ret_fracs,
+        "max_sl": max_sl, "max_dd": max_dd, "eq": eq, "growth": growth, "ret_fracs": ret_fracs,
     }
 
 
@@ -509,15 +538,16 @@ def run_mc_full(ret_fracs, n_runs=2000, seed=42):
 def main():
     end_ms = int(time.time() * 1000)
     start_ms = end_ms - TEST_DAYS * 86_400_000
-    print(f"🧪 BACKTEST 2 TAHUN (4 METODE UJI) — PURE 2-LAYER BB MAX SLOT {MAX_SLOTS_100} | MODAL ${INIT_CAP:.2f}...")
+    print(f"🧪 BACKTEST 2 TAHUN (4 METODE UJI) — APEX HIGH-WR MULTI-CUACA | MODAL ${INIT_CAP:.2f}...")
 
     specs = fetch_specs(TOP_10)
     precomp = {}
     for sym in TOP_10:
-        print(f"  ⬇️ Fetch 1H {sym}...")
-        kl = fetch_klines_1h(sym, start_ms - 220 * 3_600_000, end_ms)
-        if kl:
-            precomp[sym] = precompute_coin(kl)
+        print(f"  ⬇️ Fetch 1H & 4H {sym}...")
+        k1 = fetch_klines(sym, 60, start_ms - 220 * 3_600_000, end_ms)
+        k4 = fetch_klines(sym, 240, start_ms - 220 * 14_400_000, end_ms)
+        if k1 and k4:
+            precomp[sym] = precompute_coin(k1, k4)
 
     btc_pc = precomp.get("BTCUSDT")
     all_ts = sorted({ts for pc in precomp.values() for ts in pc["kl"]["t"] if ts >= start_ms})
@@ -529,36 +559,33 @@ def main():
     mid_ms = a_start + (a_end - a_start) // 2
 
     lines = [
-        f"## 🧪 HASIL BACKTEST 2 TAHUN (4 METODE UJI) — PURE 2-LAYER BB (#6–#10 | MAX SLOT {MAX_SLOTS_100})",
-        f"- **Rentang Data:** `{fmt_date(a_start)}` s/d `{fmt_date(a_end)}` (`{TEST_DAYS}` Hari) | **Modal Awal:** `${INIT_CAP:.2f}` | **Max Slot:** `{MAX_SLOTS_100}` (Auto DD Brake) | **Risk:** `8%`",
-        f"- **Pool Top 7:** `{', '.join(TOP_7)}`",
-        f"- **Pool 10 Koin Asli:** `{', '.join(TOP_10)}`",
+        "## 🧪 HASIL BACKTEST 2 TAHUN (4 METODE UJI) — APEX HIGH-WR MULTI-CUACA",
+        f"- **Rentang Data:** `{fmt_date(a_start)}` s/d `{fmt_date(a_end)}` (`{TEST_DAYS}` Hari) | **Modal Awal:** `${INIT_CAP:.2f}` | **Max Slot:** `{MAX_SLOTS_100}` (Auto DD Brake)",
+        f"- **Saklar Cuaca:** `SW` (Sideways `ADX<22 & CHOP>52` → 2-Layer BB) | `TR` (Tren `ADX>=22 & CHOP<=52` → Pullback Quick-TP) | Badai (`BTC 4H ±2.5%` / `ATR>2x`) → OFF",
         "",
-        "| Strategi (WR >70%–86%) | Thn 1 OOS | Thn 2 IS | Full 2Thn (Saldo / Growth) | Trd (Trd/Mgg) | Avg PnL/Trd (Avg Win / Avg Loss) | WR / PF / MaxSL / DD | WF 90H | Roll 12B (Pos / Med / WorstDD) | MC 2000x (Prob / P5 / Med / DD95 / DD>=50%) |",
+        "| Skenario High-WR | Thn 1 OOS | Thn 2 IS | Full 2Thn (Saldo / Growth) | Trd (SW/TR • Trd/Mgg) | Avg PnL/Trd (W / L) | WR / PF / MaxSL / DD | WF 90H | Roll 12B (Pos / Med / WorstDD) | MC 2000x (Prob / P5 / Med / DD95 / DD>=50%) |",
         "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
 
     for sc in SCENARIOS:
-        r1 = run_sim_exact(precomp, btc_pc, specs, all_ts, a_start, mid_ms, sc)
-        r2 = run_sim_exact(precomp, btc_pc, specs, all_ts, mid_ms, a_end, sc)
-        rf = run_sim_exact(precomp, btc_pc, specs, all_ts, a_start, a_end, sc)
+        r1 = run_sim_hwr(precomp, btc_pc, specs, all_ts, a_start, mid_ms, sc)
+        r2 = run_sim_hwr(precomp, btc_pc, specs, all_ts, mid_ms, a_end, sc)
+        rf = run_sim_hwr(precomp, btc_pc, specs, all_ts, a_start, a_end, sc)
 
-        # Walk-Forward 90H
         n_q = max(1, int((a_end - a_start) // (90 * day_ms)))
         wf_pos = 0
         for q in range(n_q):
             qs = a_start + q * 90 * day_ms
             qe = min(a_end, qs + 90 * day_ms)
-            if run_sim_exact(precomp, btc_pc, specs, all_ts, qs, qe, sc)["growth"] > 0:
+            if run_sim_hwr(precomp, btc_pc, specs, all_ts, qs, qe, sc)["growth"] > 0:
                 wf_pos += 1
 
-        # Rolling 12 Bulan (12 titik start x 360H)
         span_roll = max(1, (a_end - 360 * day_ms) - a_start)
         r_gs, r_dds = [], []
         for k in range(12):
             rs = a_start + int(span_roll * k / 11.0)
             re = min(a_end, rs + 360 * day_ms)
-            rr = run_sim_exact(precomp, btc_pc, specs, all_ts, rs, re, sc)
+            rr = run_sim_hwr(precomp, btc_pc, specs, all_ts, rs, re, sc)
             r_gs.append(rr["growth"])
             r_dds.append(rr["max_dd"])
         r_gs.sort()
@@ -570,7 +597,7 @@ def main():
         lines.append(
             f"| **{sc['label']}** | `{r1['growth']:+.1f}%` | `{r2['growth']:+.1f}%` | "
             f"**${rf['eq']:.2f} ({rf['growth']:+.1f}%)** | "
-            f"{rf['tot']} (`{rf['trd_wk']:.2f}/mgg`) | "
+            f"{rf['tot']} (`{rf['sw']}/{rf['tr']}` • `{rf['trd_wk']:.2f}/mgg`) | "
             f"**`${rf['avg_pnl']:+.2f}`** (`+${rf['avg_w']:.2f} / -${rf['avg_l']:.2f}`) | "
             f"**{rf['wr']:.1f}%** / PF {rf['pf']:.2f} / {rf['max_sl']}x / -{rf['max_dd']:.1f}% | "
             f"`{wf_pos}/{n_q}` | `{r_pos}/12` / `{r_med:+.1f}%` / `-{r_wdd:.1f}%` | "
