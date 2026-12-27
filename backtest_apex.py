@@ -404,26 +404,8 @@ def run_sim_hwr(precomp, btc_pc, specs, all_ts, start_ms, end_ms, sc):
             o_i = pc["kl"]["o"][i]
             rsi_p, adx_p, chop_p, mdir = pc["rsi"][p], pc["adx"][p], pc["chop"][p], pc["macro_dir"][p]
 
-            sw_triggered = False
-            # CUACA 1 — SIDEWAYS / NORMAL (ADX < 32, tanpa kunci CHOP) -> 2-Layer BB
-            if adx_p < 32.0:
-                up2, lo2 = mid + 2.0 * std, mid - 2.0 * std
-                d = None
-                if c_p > e200 and c_p < lo2 and rsi_p < 32.0:
-                    d = "LONG"
-                elif c_p < e200 and c_p > up2 and rsi_p > 68.0:
-                    d = "SHORT"
-                if d:
-                    sw_triggered = True
-                    sl_dist = max(atr * 3.0, o_i * 0.015)
-                    cands.append({
-                        "score": (50.0 - adx_p) + abs(50.0 - rsi_p),
-                        "sym": sym, "gate": "SW", "d": d, "entry": o_i,
-                        "sl_dist": sl_dist, "tp_px": mid, "risk_pct": RISK_SIDEWAYS,
-                    })
-
-            # CUACA 2 — TREN SEHAT (ADX >= 22 & CHOP <= 52, searah EMA200 4H) -> Pullback Quick-TP
-            if (not sw_triggered) and adx_p >= 22.0 and chop_p <= 52.0 and mdir != 0:
+            # PURE PB_QUICK_TP (2-Layer BB dimatikan total)
+            if adx_p >= 22.0 and chop_p <= 52.0 and mdir != 0:
                 d = None
                 tp_px = None
                 if mdir == 1 and e20 > e50 and l_p <= e20 and c_p > e50 and rsi_p < 45.0:
