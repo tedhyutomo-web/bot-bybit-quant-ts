@@ -307,6 +307,8 @@ FEE_M = FEE_MAKER_PCT / 2.0   # per sisi
 FEE_T = FEE_TAKER_PCT / 2.0   # per sisi
 SLIP = 0.0002                 # asumsi slippage per order taker
 HOUR = 3_600_000
+BRAKE_ON = True      # rem drawdown & pengurangan slot
+FUNDING_ON = True
 
 
 def run_sim_paradigm(precomp, pair_z, specs, all_ts, start_ms, end_ms, pid):
@@ -345,7 +347,7 @@ def run_sim_paradigm(precomp, pair_z, specs, all_ts, start_ms, end_ms, pid):
 
     def funding(pos, sym, ts, signed_notional):
         rate = precomp[sym]["fund"].get(ts)
-        if rate is not None and ts > pos["ts"]:
+        if FUNDING_ON and rate is not None and ts > pos["ts"]:
             pos["acc"] -= rate * signed_notional   # long bayar jika rate positif
 
     def grid_fill(pos, level):
@@ -456,8 +458,8 @@ def run_sim_paradigm(precomp, pair_z, specs, all_ts, start_ms, end_ms, pid):
 
     def enter(idx_w, ts):
         eq = max(0.01, st["mtm"])
-        base = MAX_SLOTS_100 if eq >= 75 else (4 if eq >= 50 else (3 if eq >= 30 else 2))
-        dd_now = (st["peak"] - eq) / st["peak"]
+        base = MAX_SLOTS_100 if eq >= 75 or not BRAKE_ON else (4 if eq >= 50 else (3 if eq >= 30 else 2))
+        dd_now = (st["peak"] - eq) / st["peak"] if BRAKE_ON else 0.0
         mult, slots = 1.0, base
         if dd_now >= 0.20:
             mult, slots = 0.35, 1
@@ -599,6 +601,31 @@ def run_sim_paradigm(precomp, pair_z, specs, all_ts, start_ms, end_ms, pid):
     }
 
 
+def run_diagnosis(precomp, pair_z, specs, all_ts, a_start, mid_ms, a_end):
+    """Pisahkan pengaruh sinyal, biaya, dan rem drawdown (P1-P4)."""
+    global FEE_M, FEE_T, SLIP, FUNDING_ON, BRAKE_ON
+    normal = (FEE_M, FEE_T, SLIP)
+    modes = [("A. Normal", True, True), ("B. Tanpa rem", True, False),
+             ("C. Tanpa biaya", False, True), ("D. Tanpa biaya & rem", False, False)]
+    out = ["", "## Diagnosis (hanya untuk mencari penyebab, BUKAN hasil yang bisa dicapai)",
+           "Tanpa biaya = tanpa fee, slippage, dan funding.", "",
+           "| Strategi | Mode | Thn 1 | Thn 2 | Full | Trd | WR | PF |",
+           "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |"]
+    try:
+        for pid in ("P1", "P2", "P3", "P4"):
+            for name, cost, brake in modes:
+                FEE_M, FEE_T, SLIP = normal if cost else (0.0, 0.0, 0.0)
+                FUNDING_ON, BRAKE_ON = cost, brake
+                r1, r2, rf = [run_sim_paradigm(precomp, pair_z, specs, all_ts, s, e, pid)
+                              for s, e in ((a_start, mid_ms), (mid_ms, a_end), (a_start, a_end))]
+                out.append(f"| {pid} | {name} | {r1['growth']:+.1f}% | {r2['growth']:+.1f}% | "
+                           f"{rf['growth']:+.1f}% | {rf['tot']} | {rf['wr']:.1f}% | {rf['pf']:.2f} |")
+    finally:
+        FEE_M, FEE_T, SLIP = normal
+        FUNDING_ON, BRAKE_ON = True, True
+    return "\n".join(out)
+
+
 def run_mc_full(ret_fracs, n_runs=2000, seed=42):
     if not ret_fracs:
         return {"sh_dd95": 0.0, "sh_dd50": 0.0, "bt_prob": 0.0, "bt_p5": 0.0, "bt_med": 0.0}
@@ -712,6 +739,7 @@ def main():
 
     lines.append("\nCatatan: hasil P5 (grid) pada candle 1H TIDAK andal; uji ulang dengan data 1 menit.")
     report = "\n".join(lines)
+    report += "\n" + run_diagnosis(precomp, pair_z, specs, all_ts, a_start, mid_ms, a_end)
     print("\n" + report)
     summary_path = os.getenv("GITHUB_STEP_SUMMARY", "").strip()
     if summary_path:
