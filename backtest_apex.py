@@ -8,33 +8,31 @@ import urllib.request
 from datetime import datetime, timezone
 
 # ==============================================================================
-# BACKTEST INTRADAY FUTURES: MTF PB_QUICK_TP vs CONTROLLED AVG vs DEXTAR STYLE
+# BACKTEST INTRADAY V2 (ALL-IN-ONE): M4-SAFE + ALT5 ($15) + M2-PRO + AUTO-WD
 # ==============================================================================
-# Tujuan:
-#   Menguji secara objektif (Zero Look-Ahead) 5 strategi intraday 15m untuk
-#   mencapai frekuensi 2–4 transaksi/hari tanpa terjebak tren 4H > 1 minggu,
-#   sekaligus membandingkan kelayakan riil di Modal $60 (Rp1jt) vs Modal $15.
+# Menguji 3 jalur eksperimen V2 sekaligus secara Zero Look-Ahead (180/365 Hari):
 #
-# Arsitektur Anti Rate-Limit:
-#   - Hanya fetch candle 15m via Bybit V5 API (paginasi 1000 bar/req), lalu
-#     agregasi 1H & 4H secara deterministik di memori (hanya memakai candle
-#     1H/4H yang SUDAH CLOSE — dijamin Zero Look-Ahead).
-#   - Memakai spesifikasi lot riil Bybit (minOrderQty, qtyStep, minNotional)
-#     dan fee realistis: Maker Post-Only 0.02%/sisi, Taker 0.055%/sisi + 0.02%
-#     slippage pada SL/Time-Exit/Market Entry.
+#   [JALUR A — M4-SAFE "Dextar Terjinakkan" di ETHUSDT & BTCUSDT]
+#     1. M4_RAW         : Benchmark M4 V1 (1-2-4-8, Taker L1, tanpa Veto ADX 4H)
+#     2. M4_SAFE_3L     : Veto ADX 4H > 30 + 3 Lapis (1-2-3) + Maker Post-Only L1
+#     3. M4_SAFE_3L_SES : M4_SAFE_3L + Filter Sesi Likuid (07:00-16:00 UTC)
 #
-# 5 Strategi yang Diadu:
-#   M1. MTF PB_QUICK_TP 15m (Single-Entry, Post-Only, Max Hold 6H)
-#   M2. MTF PB_QUICK_TP 15m + Filter Sesi Likuid (07:00–16:00 UTC, Sen–Jum)
-#   M3. Controlled Averaging 1x-1x-1.5x (Searah Tren 4H/1H, Hard SL, Kill -4%/hr)
-#   M4. Dextar-Style Micro-Lot Averaging 1x-2x-4x-8x (Cross, Hard Cut-Loss)
-#   M5. Volatility Squeeze Breakout 15m (BBW < P20, Vol >= 1.5x, Sesi, Max 6H)
+#   [JALUR B — M4-SAFE khusus Koin Min-Notional $5 (SOL/XRP/DOGE/SUI) u/ Modal $15]
+#     4. M4_ALT5_3L     : M4-Safe 3 Lapis (1-2-3, Veto ADX 4H > 30, Maker L1)
+#                         di koin min-notional ~$5 (base lot ~$5, bukan $15.8/$49)
+#     5. M4_ALT5_3L_SES : M4_ALT5_3L + Filter Sesi Likuid (07:00-16:00 UTC)
 #
-# 4 Metode Validasi Penuh (180 Hari default, bisa diubah via SCAN_DAYS=365):
-#   1. OOS vs IS      : Paruh 1 OOS vs Paruh 2 IS vs Full
-#   2. Walk-Forward   : Per 30 Hari
-#   3. Rolling 12x    : 12 Titik Start x 60 Hari (Pos / Med / WorstDD)
-#   4. Monte Carlo    : 2.000x (Order Shuffle + Bootstrap + P5 + DD>=50%)
+#   [JALUR C — M2-PRO (PB_QUICK_TP 15m + Sesi + Filter Regime 1H + Per-Koin)]
+#     6. M2_BASE        : Benchmark M2 V1 (6 Koin, Sesi 07-16 UTC, tanpa ADX/CHOP)
+#     7. M2_PRO_REGIME  : M2 + Filter 1H (ADX14 >= 20 & CHOP14 <= 55) — 6 Koin
+#     8. M2_PRO_BLUE    : M2_PRO_REGIME khusus ETHUSDT & BTCUSDT
+#
+# Fitur Tambahan V2:
+#   - Simulasi Auto-Withdraw Vault ala Dextar (tarik +$10 di Modal $60 / +$3 di
+#     Modal $15 ke brankas terpisah) ditampilkan berdampingan dengan mode Compound.
+#   - Tabel Breakdown Per-Koin untuk M2_PRO_REGIME (Modal $60) agar terlihat
+#     koin mana yang mencetak profit dan mana yang menjadi beban.
+#   - 4 Metode Validasi Penuh: OOS/IS, Walk-Forward 30H, Rolling 12x60H, MC 2000x.
 # ==============================================================================
 
 BYBIT_BASE = os.getenv("BYBIT_API_BASE", "https://api.bybit.com").rstrip("/")
@@ -44,28 +42,33 @@ MC_RUNS = int(os.getenv("MC_RUNS", "2000"))
 
 DEFAULT_SYMBOLS = "ETHUSDT,BTCUSDT,SOLUSDT,XRPUSDT,DOGEUSDT,SUIUSDT"
 SYMBOLS = [s.strip().upper() for s in os.getenv("SYMBOLS", DEFAULT_SYMBOLS).split(",") if s.strip()]
+BLUECHIPS = {"ETHUSDT", "BTCUSDT"}
+ALT5_COINS = {"SOLUSDT", "XRPUSDT", "DOGEUSDT", "SUIUSDT"}
 
 CAP_SCENARIOS = [
-    {"id": "CAP60", "label": "Modal $60.00 (~Rp1 Juta • Benchmark Dextar)", "cap": 60.0},
-    {"id": "CAP15", "label": "Modal $15.00 (~Rp275 Ribu • Modal Belasan Dolar)", "cap": 15.0},
+    {"id": "CAP60", "label": "Modal $60.00 (~Rp1 Juta • Auto-WD Step $10)", "cap": 60.0, "wd_step": 10.0},
+    {"id": "CAP15", "label": "Modal $15.00 (~Rp275 Ribu • Auto-WD Step $3)", "cap": 15.0, "wd_step": 3.0},
 ]
 
 # Biaya & Slippage Realistis Bybit Non-VIP (Per Sisi)
 FEE_MAKER_SIDE = 0.0002    # 0.02% Post-Only Limit
 FEE_TAKER_SIDE = 0.00055   # 0.055% Market / SL / Time-Exit
 SLIPPAGE_TAKER = 0.0002    # 0.02% slippage konservatif pada SL / Market
-LEVERAGE_STD = 10          # Leverage operasional untuk M1/M2/M3/M5
-LEVERAGE_DEXTAR = 150      # Leverage nominal Cross Margin ala Dextar (M4)
-RISK_PCT_STD = 0.02        # Risiko 2% per SL penuh untuk M1/M2/M3/M5
-DAILY_LOSS_KILL = 0.04     # Kill-switch harian -4% ekuitas
+LEVERAGE_STD = 10
+LEVERAGE_DEXTAR = 150
+RISK_PCT_STD = 0.02        # Risiko 2% ekuitas per SL penuh (M2)
+DAILY_LOSS_KILL = 0.04     # Kill-switch harian -4% (M2 & M4_SAFE)
 MIN_ORDER_USD = 5.0
 
 STRATEGIES = [
-    {"id": "M1", "label": "M1. MTF PB_QUICK_TP 15m (Post-Only, 6H Cap)"},
-    {"id": "M2", "label": "M2. MTF PB_QUICK_TP 15m + Sesi Likuid (07-16 UTC)"},
-    {"id": "M3", "label": "M3. Controlled Avg 1x-1x-1.5x (Searah Tren, Hard SL)"},
-    {"id": "M4", "label": "M4. Dextar-Style Micro-Lot Avg 1x-2x-4x-8x (Cross)"},
-    {"id": "M5", "label": "M5. Squeeze Breakout 15m (BBW<P20, Sesi, 6H Cap)"},
+    {"id": "M4_RAW",         "label": "A1. M4_RAW (Dextar Asli 1-2-4-8, ETH/BTC)"},
+    {"id": "M4_SAFE_3L",     "label": "A2. M4_SAFE 3L (1-2-3, Veto ADX4H>30, Maker L1, ETH/BTC)"},
+    {"id": "M4_SAFE_3L_SES", "label": "A3. M4_SAFE 3L + Sesi 07-16 UTC (ETH/BTC)"},
+    {"id": "M4_ALT5_3L",     "label": "B1. M4_ALT5 3L (1-2-3, Veto ADX4H>30, Min $5 Alts)"},
+    {"id": "M4_ALT5_3L_SES", "label": "B2. M4_ALT5 3L + Sesi 07-16 UTC (Min $5 Alts)"},
+    {"id": "M2_BASE",        "label": "C1. M2_BASE (PB_QUICK_TP 15m + Sesi, 6 Koin)"},
+    {"id": "M2_PRO_REGIME",  "label": "C2. M2_PRO (PB_QUICK_TP + ADX1H>=20 & CHOP<=55, 6 Koin)"},
+    {"id": "M2_PRO_BLUE",    "label": "C3. M2_PRO_BLUE (M2_PRO khusus ETH/BTC)"},
 ]
 
 
@@ -96,7 +99,7 @@ def round_step_ceil(val, step):
 
 
 def _headers():
-    h = {"Accept": "application/json", "User-Agent": "ApexIntradayBacktest/1.0"}
+    h = {"Accept": "application/json", "User-Agent": "ApexIntradayV2/1.0"}
     if RELAY_SECRET:
         h["x-relay-secret"] = RELAY_SECRET
     return h
@@ -138,7 +141,6 @@ def fetch_specs(symbols):
 
 
 def fetch_15m_klines(symbol, start_ms, end_ms):
-    """Fetch candle 15m secara mundur dengan paginasi 1000 bar per request."""
     all_rows = {}
     cur_end = end_ms
     max_pages = int((end_ms - start_ms) / (1000 * 900_000)) + 5
@@ -175,7 +177,7 @@ def fetch_15m_klines(symbol, start_ms, end_ms):
 
 
 # ==============================================================================
-# INDIKATOR & AGREGASI MULTI-TIMEFRAME (100% ZERO LOOK-AHEAD)
+# INDIKATOR & AGREGASI HTF (EMA, RSI, ATR, ADX, CHOP — 100% ZERO LOOK-AHEAD)
 # ==============================================================================
 
 def calc_ema_series(vals, period):
@@ -232,137 +234,158 @@ def calc_atr_series(h, l, c, period=14):
     return out
 
 
-def calc_bb_series(closes, period=20, mult=2.0):
-    n = len(closes)
-    mid = [None] * n
-    up = [None] * n
-    lo = [None] * n
-    bbw = [None] * n
-    if n < period:
-        return mid, up, lo, bbw
-    for i in range(period - 1, n):
-        win = closes[i - period + 1:i + 1]
-        m = sum(win) / float(period)
-        var = sum((x - m) ** 2 for x in win) / float(period)
-        sd = math.sqrt(var)
-        mid[i] = m
-        up[i] = m + mult * sd
-        lo[i] = m - mult * sd
-        bbw[i] = ((up[i] - lo[i]) / m) if m > 0 else 0.0
-    return mid, up, lo, bbw
+def calc_adx_series(h, l, c, period=14):
+    n = len(c)
+    out = [None] * n
+    if n < period * 2 + 1:
+        return out
+    tr = [0.0] * n
+    pdm = [0.0] * n
+    mdm = [0.0] * n
+    for i in range(1, n):
+        tr[i] = max(h[i] - l[i], abs(h[i] - c[i - 1]), abs(l[i] - c[i - 1]))
+        up = h[i] - h[i - 1]
+        dn = l[i - 1] - l[i]
+        pdm[i] = up if (up > dn and up > 0) else 0.0
+        mdm[i] = dn if (dn > up and dn > 0) else 0.0
+
+    tr_s = sum(tr[1:period + 1])
+    pdm_s = sum(pdm[1:period + 1])
+    mdm_s = sum(mdm[1:period + 1])
+    dx = [0.0] * n
+    for i in range(period, n):
+        if i > period:
+            tr_s = tr_s - (tr_s / period) + tr[i]
+            pdm_s = pdm_s - (pdm_s / period) + pdm[i]
+            mdm_s = mdm_s - (mdm_s / period) + mdm[i]
+        pdi = (100.0 * pdm_s / tr_s) if tr_s > 1e-12 else 0.0
+        mdi = (100.0 * mdm_s / tr_s) if tr_s > 1e-12 else 0.0
+        denom = pdi + mdi
+        dx[i] = (100.0 * abs(pdi - mdi) / denom) if denom > 1e-12 else 0.0
+
+    adx = sum(dx[period:period * 2]) / float(period)
+    out[period * 2 - 1] = adx
+    for i in range(period * 2, n):
+        adx = (adx * (period - 1) + dx[i]) / float(period)
+        out[i] = adx
+    return out
 
 
-def aggregate_htf_closed_bias(kl_15m, tf_ms):
+def calc_chop_series(h, l, c, period=14):
+    """Choppiness Index (0–100): < 45 trending, > 55–61.8 sideways/choppy."""
+    n = len(c)
+    out = [None] * n
+    if n <= period:
+        return out
+    tr = [0.0] * n
+    tr[0] = h[0] - l[0]
+    for i in range(1, n):
+        tr[i] = max(h[i] - l[i], abs(h[i] - c[i - 1]), abs(l[i] - c[i - 1]))
+    log_p = math.log10(float(period))
+    for i in range(period, n):
+        tr_sum = sum(tr[i - period + 1:i + 1])
+        hh = max(h[i - period + 1:i + 1])
+        ll = min(l[i - period + 1:i + 1])
+        rng = hh - ll
+        if rng > 1e-12 and tr_sum > 1e-12:
+            out[i] = 100.0 * math.log10(tr_sum / rng) / log_p
+        else:
+            out[i] = 50.0
+    return out
+
+
+def aggregate_htf_closed_features(kl_15m, tf_ms):
     """
-    Bangun seri candle HTF (1H / 4H) dari 15m dan petakan ke setiap bar 15m `i`
-    HANYA menggunakan candle HTF yang sudah selesai SEBELUM bar `i` dimulai.
+    Agregasi candle HTF (1H / 4H) dari 15m dan petakan ke setiap bar 15m `i`
+    HANYA memakai candle HTF yang sudah CLOSED sebelum bar `i` dimulai.
     """
-    t, c = kl_15m["t"], kl_15m["c"]
+    t, o, h, l, c = kl_15m["t"], kl_15m["o"], kl_15m["h"], kl_15m["l"], kl_15m["c"]
     n = len(t)
-    htf_buckets = []
-    htf_closes = []
-    cur_bucket = None
-    cur_close = None
+    htf_t, htf_h, htf_l, htf_c = [], [], [], []
+    cur_b = None
+    ch, cl, cc = None, None, None
     for i in range(n):
         b = (t[i] // tf_ms) * tf_ms
-        if cur_bucket is None:
-            cur_bucket = b
-            cur_close = c[i]
-        elif b != cur_bucket:
-            htf_buckets.append(cur_bucket)
-            htf_closes.append(cur_close)
-            cur_bucket = b
-            cur_close = c[i]
+        if cur_b is None:
+            cur_b, ch, cl, cc = b, h[i], l[i], c[i]
+        elif b != cur_b:
+            htf_t.append(cur_b)
+            htf_h.append(ch)
+            htf_l.append(cl)
+            htf_c.append(cc)
+            cur_b, ch, cl, cc = b, h[i], l[i], c[i]
         else:
-            cur_close = c[i]
-    if cur_bucket is not None:
-        htf_buckets.append(cur_bucket)
-        htf_closes.append(cur_close)
+            if h[i] > ch:
+                ch = h[i]
+            if l[i] < cl:
+                cl = l[i]
+            cc = c[i]
+    if cur_b is not None:
+        htf_t.append(cur_b)
+        htf_h.append(ch)
+        htf_l.append(cl)
+        htf_c.append(cc)
 
-    ema20 = calc_ema_series(htf_closes, 20)
-    ema50 = calc_ema_series(htf_closes, 50)
+    ema20 = calc_ema_series(htf_c, 20)
+    ema50 = calc_ema_series(htf_c, 50)
+    adx14 = calc_adx_series(htf_h, htf_l, htf_c, 14)
+    chop14 = calc_chop_series(htf_h, htf_l, htf_c, 14)
 
-    # Petakan index HTF terakhir yang SUDAH CLOSED untuk setiap bar 15m
     bias_out = [0] * n
+    adx_out = [None] * n
+    chop_out = [None] * n
     htf_idx = -1
-    m_htf = len(htf_buckets)
+    m_htf = len(htf_t)
     for i in range(n):
         cur_b = (t[i] // tf_ms) * tf_ms
-        while (htf_idx + 1) < m_htf and htf_buckets[htf_idx + 1] < cur_b:
+        while (htf_idx + 1) < m_htf and htf_t[htf_idx + 1] < cur_b:
             htf_idx += 1
-        if htf_idx >= 50 and ema20[htf_idx] is not None and ema50[htf_idx] is not None:
-            e20, e50, cl = ema20[htf_idx], ema50[htf_idx], htf_closes[htf_idx]
-            if cl > e20 and e20 > e50:
-                bias_out[i] = 1   # Bullish
-            elif cl < e20 and e20 < e50:
-                bias_out[i] = -1  # Bearish
-    return bias_out
+        if htf_idx >= 0:
+            adx_out[i] = adx14[htf_idx]
+            chop_out[i] = chop14[htf_idx]
+            if htf_idx >= 50 and ema20[htf_idx] is not None and ema50[htf_idx] is not None:
+                if htf_c[htf_idx] > ema20[htf_idx] and ema20[htf_idx] > ema50[htf_idx]:
+                    bias_out[i] = 1
+                elif htf_c[htf_idx] < ema20[htf_idx] and ema20[htf_idx] < ema50[htf_idx]:
+                    bias_out[i] = -1
+    return bias_out, adx_out, chop_out
 
 
 def prepare_symbol_features(kl):
-    """Hitung semua indikator 15m, bias 1H, dan bias 4H sekali di awal."""
     t, o, h, l, c, v = kl["t"], kl["o"], kl["h"], kl["l"], kl["c"], kl["v"]
-    n = len(t)
     ema20 = calc_ema_series(c, 20)
-    ema50 = calc_ema_series(c, 50)
     rsi14 = calc_rsi_series(c, 14)
     atr14 = calc_atr_series(h, l, c, 14)
-    bb_mid, bb_up, bb_lo, bbw = calc_bb_series(c, 20, 2.0)
-
-    vol_sma20 = [None] * n
-    for i in range(19, n):
-        vol_sma20[i] = sum(v[i - 19:i + 1]) / 20.0
-
-    # Persentil BB Width 96 bar terakhir (24 jam) untuk Squeeze Breakout (M5)
-    bbw_p20 = [None] * n
-    for i in range(115, n):
-        win = [x for x in bbw[i - 95:i + 1] if x is not None]
-        if len(win) >= 50:
-            win.sort()
-            bbw_p20[i] = percentile(win, 20)
-
-    bias_1h = aggregate_htf_closed_bias(kl, 3_600_000)
-    bias_4h = aggregate_htf_closed_bias(kl, 14_400_000)
-
+    b1h, adx1h, chop1h = aggregate_htf_closed_features(kl, 3_600_000)
+    b4h, adx4h, chop4h = aggregate_htf_closed_features(kl, 14_400_000)
     return {
         "t": t, "o": o, "h": h, "l": l, "c": c, "v": v,
-        "ema20": ema20, "ema50": ema50, "rsi14": rsi14, "atr14": atr14,
-        "bb_mid": bb_mid, "bb_up": bb_up, "bb_lo": bb_lo, "bbw": bbw, "bbw_p20": bbw_p20,
-        "vol_sma20": vol_sma20, "bias_1h": bias_1h, "bias_4h": bias_4h,
+        "ema20": ema20, "rsi14": rsi14, "atr14": atr14,
+        "bias_1h": b1h, "adx_1h": adx1h, "chop_1h": chop1h,
+        "bias_4h": b4h, "adx_4h": adx4h, "chop_4h": chop4h,
     }
 
 
 def is_liquid_session(ts_ms):
-    """Sesi Eropa-AS (07:00–16:00 UTC), Senin–Jumat."""
     dt = datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc)
     return (dt.weekday() < 5) and (7 <= dt.hour < 16)
 
 
 # ==============================================================================
-# GENERATOR KANDIDAT SINYAL & SIMULASI EKSEKUSI PER TRADE (ZERO LOOK-AHEAD)
+# SIMULASI EKSEKUSI PER TRADE (ZERO LOOK-AHEAD, MAKER POST-ONLY CHECK)
 # ==============================================================================
 
 def simulate_single_entry_trade(feat, idx, direction, use_maker_entry=True,
                                 tp_min_pct=0.012, sl_min_pct=0.008,
                                 tp_atr_mult=1.5, sl_atr_mult=1.1, max_hold_bars=24):
-    """
-    Simulasi 1 trade single-entry (M1, M2, M5):
-      - Jika `use_maker_entry=True`: pasang Post-Only limit di bar `idx+1..idx+2`.
-        Hanya dianggap terisi bila harga benar-benar menembus limit_px.
-      - Jika `use_maker_entry=False`: masuk di Open `idx+1` (Taker + slippage).
-      - Konservatif: bila SL dan TP kena di candle yang sama, SL dieksekusi duluan.
-    """
     t, o, h, l, c, atr14 = feat["t"], feat["o"], feat["h"], feat["l"], feat["c"], feat["atr14"]
     n = len(t)
-    if idx + 2 >= n or atr14[idx] is None:
+    if idx + 2 >= n or atr14[idx] is None or atr14[idx] <= 1e-12:
         return None
     atr = atr14[idx]
-    if atr <= 1e-12:
-        return None
     is_long = (direction == "LONG")
 
-    entry_bar = None
-    entry_px = None
+    entry_bar, entry_px = None, None
     entry_fee = FEE_MAKER_SIDE if use_maker_entry else (FEE_TAKER_SIDE + SLIPPAGE_TAKER)
 
     if use_maker_entry:
@@ -375,7 +398,7 @@ def simulate_single_entry_trade(feat, idx, direction, use_maker_entry=True,
                 entry_bar, entry_px = k, limit_px
                 break
         if entry_bar is None:
-            return None  # Limit tidak terisi
+            return None
     else:
         entry_bar = idx + 1
         entry_px = o[entry_bar]
@@ -389,9 +412,7 @@ def simulate_single_entry_trade(feat, idx, direction, use_maker_entry=True,
     exit_px = c[exit_bar]
     exit_fee = FEE_TAKER_SIDE + SLIPPAGE_TAKER
 
-    # Cek mulai bar setelah entry (untuk maker yang fill intrabar, cek konservatif juga di entry_bar)
-    start_check = entry_bar + 1
-    for k in range(start_check, min(n, entry_bar + max_hold_bars + 1)):
+    for k in range(entry_bar + 1, min(n, entry_bar + max_hold_bars + 1)):
         hit_sl = (l[k] <= sl_px) if is_long else (h[k] >= sl_px)
         hit_tp = (not hit_sl) and ((h[k] >= tp_px) if is_long else (l[k] <= tp_px))
         if hit_sl:
@@ -413,30 +434,38 @@ def simulate_single_entry_trade(feat, idx, direction, use_maker_entry=True,
         "fee_rt": entry_fee + exit_fee,
         "layers_filled": 1,
         "size_mult": 1.0,
+        "max_mult": 1.0,
     }
 
 
 def simulate_layered_trade(feat, idx, direction, layer_mults, step_pcts,
                            tp_pct_l1, tp_pct_avg, sl_below_last_pct,
-                           max_hold_bars=32, maker_entry=True):
-    """
-    Simulasi Averaging Terkontrol (M3: 1x-1x-1.5x) & Dextar-Style (M4: 1x-2x-4x-8x).
-      - Layer 1 masuk di Open `idx+1` (atau limit pullback).
-      - Layer berikutnya dipasang sebagai Post-Only limit pada jarak `step_pcts`.
-      - TP tunggal dihitung dari rata-rata tertimbang (volume-weighted average entry).
-      - Hard Global SL di bawah layer terakhir.
-    """
+                           max_hold_bars=32, maker_l1=True):
     t, o, h, l, c, atr14 = feat["t"], feat["o"], feat["h"], feat["l"], feat["c"], feat["atr14"]
     n = len(t)
-    if idx + 2 >= n or atr14[idx] is None:
+    if idx + 2 >= n or atr14[idx] is None or atr14[idx] <= 1e-12:
         return None
+    atr = atr14[idx]
     is_long = (direction == "LONG")
 
-    entry_bar = idx + 1
-    p1 = o[entry_bar]
-    fee_l1 = FEE_MAKER_SIDE if maker_entry else (FEE_TAKER_SIDE + SLIPPAGE_TAKER)
+    entry_bar, p1 = None, None
+    fee_l1 = FEE_MAKER_SIDE if maker_l1 else (FEE_TAKER_SIDE + SLIPPAGE_TAKER)
 
-    # Harga trigger masing-masing layer
+    if maker_l1:
+        limit_px = (c[idx] - 0.12 * atr) if is_long else (c[idx] + 0.12 * atr)
+        for k in range(idx + 1, min(n, idx + 3)):
+            if is_long and l[k] < limit_px and o[k] >= limit_px:
+                entry_bar, p1 = k, limit_px
+                break
+            if (not is_long) and h[k] > limit_px and o[k] <= limit_px:
+                entry_bar, p1 = k, limit_px
+                break
+        if entry_bar is None:
+            return None
+    else:
+        entry_bar = idx + 1
+        p1 = o[entry_bar]
+
     layer_pxs = [p1]
     for st in step_pcts:
         layer_pxs.append(p1 * (1.0 - st) if is_long else p1 * (1.0 + st))
@@ -454,7 +483,6 @@ def simulate_layered_trade(feat, idx, direction, layer_mults, step_pcts,
     exit_fee = FEE_TAKER_SIDE + SLIPPAGE_TAKER
 
     for k in range(entry_bar + 1, min(n, entry_bar + max_hold_bars + 1)):
-        # 1. Cek apakah layer averaging berikutnya terisi terlebih dahulu (konservatif)
         while filled_layers < len(layer_mults):
             nxt_px = layer_pxs[filled_layers]
             touched = (l[k] <= nxt_px) if is_long else (h[k] >= nxt_px)
@@ -471,7 +499,6 @@ def simulate_layered_trade(feat, idx, direction, layer_mults, step_pcts,
         cur_tp_pct = tp_pct_l1 if filled_layers == 1 else tp_pct_avg
         tp_px = avg_entry * (1.0 + cur_tp_pct) if is_long else avg_entry * (1.0 - cur_tp_pct)
 
-        # 2. Cek Hard Global SL duluan (konservatif)
         hit_sl = (l[k] <= sl_px) if is_long else (h[k] >= sl_px)
         hit_tp = (not hit_sl) and ((h[k] >= tp_px) if is_long else (l[k] <= tp_px))
         if hit_sl:
@@ -486,7 +513,6 @@ def simulate_layered_trade(feat, idx, direction, layer_mults, step_pcts,
     avg_entry = tot_cost / tot_units
     gross_pct = ((exit_px - avg_entry) / avg_entry) if is_long else ((avg_entry - exit_px) / avg_entry)
     avg_entry_fee = tot_entry_fee_units / tot_units
-    # Jarak risiko efektif jika seluruh layer penuh kena SL
     full_units = sum(layer_mults)
     full_avg = sum(u * px for u, px in zip(layer_mults, layer_pxs)) / full_units
     full_sl_pct = abs(full_avg - sl_px) / full_avg
@@ -495,7 +521,6 @@ def simulate_layered_trade(feat, idx, direction, layer_mults, step_pcts,
         "entry_ts": t[entry_bar],
         "exit_ts": t[exit_bar],
         "entry_px": avg_entry,
-        "base_px": p1,
         "sl_pct": max(full_sl_pct, 0.005),
         "gross_pct": gross_pct,
         "fee_rt": avg_entry_fee + exit_fee,
@@ -506,63 +531,30 @@ def simulate_layered_trade(feat, idx, direction, layer_mults, step_pcts,
 
 
 def extract_signals_for_strategy(strat_id, features_by_sym):
-    """Kumpulkan seluruh sinyal potensial dari basket koin (diurutkan kronologis)."""
     signals = []
-    # Dextar-Style (M4) fokus di ETHUSDT & BTCUSDT sesuai catatan Telegram
-    target_syms = [s for s in ("ETHUSDT", "BTCUSDT") if s in features_by_sym] if strat_id == "M4" else list(features_by_sym.keys())
+    if strat_id in ("M4_RAW", "M4_SAFE_3L", "M4_SAFE_3L_SES", "M2_PRO_BLUE"):
+        target_syms = [s for s in features_by_sym if s in BLUECHIPS]
+    elif strat_id in ("M4_ALT5_3L", "M4_ALT5_3L_SES"):
+        target_syms = [s for s in features_by_sym if s in ALT5_COINS]
+    else:
+        target_syms = list(features_by_sym.keys())
 
     for sym in target_syms:
         f = features_by_sym[sym]
-        t, o, h, l, c, v = f["t"], f["o"], f["h"], f["l"], f["c"], f["v"]
+        t, h, l, c = f["t"], f["h"], f["l"], f["c"]
         ema20, rsi14, atr14 = f["ema20"], f["rsi14"], f["atr14"]
-        bb_up, bb_lo, bbw, bbw_p20 = f["bb_up"], f["bb_lo"], f["bbw"], f["bbw_p20"]
-        vol_sma20, b1h, b4h = f["vol_sma20"], f["bias_1h"], f["bias_4h"]
+        b1h, adx1h, chop1h = f["bias_1h"], f["adx_1h"], f["chop_1h"]
+        b4h, adx4h = f["bias_4h"], f["adx_4h"]
         n = len(t)
         cooldown_until = 0
 
-        for i in range(120, n - 35):
+        for i in range(120, n - 50):
             if t[i] < cooldown_until:
                 continue
             if ema20[i] is None or rsi14[i] is None or atr14[i] is None:
                 continue
 
-            if strat_id in ("M1", "M2", "M3"):
-                if strat_id == "M2" and not is_liquid_session(t[i]):
-                    continue
-                direction = None
-                # Pullback searah tren 4H & 1H menyentuh/mendekati EMA20 15m
-                if b4h[i] == 1 and b1h[i] == 1:
-                    if l[i] <= ema20[i] * 1.0015 and c[i] > ema20[i] * 0.997 and (35.0 <= rsi14[i] <= 58.0):
-                        direction = "LONG"
-                elif b4h[i] == -1 and b1h[i] == -1:
-                    if h[i] >= ema20[i] * 0.9985 and c[i] < ema20[i] * 1.003 and (42.0 <= rsi14[i] <= 65.0):
-                        direction = "SHORT"
-                if not direction:
-                    continue
-
-                if strat_id in ("M1", "M2"):
-                    out = simulate_single_entry_trade(
-                        f, i, direction, use_maker_entry=True,
-                        tp_min_pct=0.012, sl_min_pct=0.008,
-                        tp_atr_mult=1.5, sl_atr_mult=1.1, max_hold_bars=24,
-                    )
-                else:
-                    # M3: Controlled Averaging 1x-1x-1.5x (Searah Tren)
-                    out = simulate_layered_trade(
-                        f, i, direction,
-                        layer_mults=[1.0, 1.0, 1.5],
-                        step_pcts=[0.007, 0.014],
-                        tp_pct_l1=0.011, tp_pct_avg=0.008,
-                        sl_below_last_pct=0.008, max_hold_bars=32, maker_entry=True,
-                    )
-                if out:
-                    out["sym"] = sym
-                    out["dir"] = direction
-                    signals.append(out)
-                    cooldown_until = out["exit_ts"]
-
-            elif strat_id == "M4":
-                # Dextar-Style: Micro-Lot Averaging 1x-2x-4x-8x (Cross Margin, 150x nominal)
+            if strat_id == "M4_RAW":
                 direction = None
                 if rsi14[i] <= 38.0 and b1h[i] >= 0:
                     direction = "LONG"
@@ -575,61 +567,82 @@ def extract_signals_for_strategy(strat_id, features_by_sym):
                     layer_mults=[1.0, 2.0, 4.0, 8.0],
                     step_pcts=[0.008, 0.016, 0.026],
                     tp_pct_l1=0.013, tp_pct_avg=0.006,
-                    sl_below_last_pct=0.018, max_hold_bars=48, maker_entry=False,
+                    sl_below_last_pct=0.018, max_hold_bars=48, maker_l1=False,
                 )
-                if out:
-                    out["sym"] = sym
-                    out["dir"] = direction
-                    signals.append(out)
-                    cooldown_until = out["exit_ts"]
 
-            elif strat_id == "M5":
-                # Volatility Squeeze Breakout 15m (Sesi Likuid + Vol >= 1.5x)
-                if not is_liquid_session(t[i]):
+            elif strat_id in ("M4_SAFE_3L", "M4_SAFE_3L_SES", "M4_ALT5_3L", "M4_ALT5_3L_SES"):
+                if strat_id.endswith("_SES") and not is_liquid_session(t[i]):
                     continue
-                if bbw[i] is None or bbw_p20[i] is None or vol_sma20[i] is None or vol_sma20[i] <= 0:
-                    continue
-                # Pastikan bar sebelumnya sedang kompresi (< P20) lalu bar `i` breakout dengan volume
-                prev_compressed = (bbw[i - 1] is not None and bbw_p20[i - 1] is not None and bbw[i - 1] <= bbw_p20[i - 1])
-                if not prev_compressed or (v[i] < 1.5 * vol_sma20[i]):
+                # Veto ADX 4H > 30: dilarang averaging saat tren 4H sedang breakout kencang
+                if adx4h[i] is not None and adx4h[i] > 30.0:
                     continue
                 direction = None
-                if b4h[i] == 1 and c[i] > bb_up[i]:
+                if rsi14[i] <= 38.0 and b1h[i] >= 0:
                     direction = "LONG"
-                elif b4h[i] == -1 and c[i] < bb_lo[i]:
+                elif rsi14[i] >= 62.0 and b1h[i] <= 0:
                     direction = "SHORT"
                 if not direction:
                     continue
-                out = simulate_single_entry_trade(
-                    f, i, direction, use_maker_entry=False,
-                    tp_min_pct=0.014, sl_min_pct=0.009,
-                    tp_atr_mult=2.0, sl_atr_mult=1.2, max_hold_bars=24,
+                # 3 Lapis terkendali (1x-2x-3x = 6x total), Maker L1, Hard SL -1.5% di bawah L3
+                out = simulate_layered_trade(
+                    f, i, direction,
+                    layer_mults=[1.0, 2.0, 3.0],
+                    step_pcts=[0.008, 0.016],
+                    tp_pct_l1=0.012, tp_pct_avg=0.0065,
+                    sl_below_last_pct=0.015, max_hold_bars=32, maker_l1=True,
                 )
-                if out:
-                    out["sym"] = sym
-                    out["dir"] = direction
-                    signals.append(out)
-                    cooldown_until = out["exit_ts"]
+
+            else:
+                # Jalur C: M2_BASE, M2_PRO_REGIME, M2_PRO_BLUE
+                if not is_liquid_session(t[i]):
+                    continue
+                if strat_id in ("M2_PRO_REGIME", "M2_PRO_BLUE"):
+                    if adx1h[i] is None or chop1h[i] is None:
+                        continue
+                    if adx1h[i] < 20.0 or chop1h[i] > 55.0:
+                        continue
+                direction = None
+                if b4h[i] == 1 and b1h[i] == 1:
+                    if l[i] <= ema20[i] * 1.0015 and c[i] > ema20[i] * 0.997 and (35.0 <= rsi14[i] <= 58.0):
+                        direction = "LONG"
+                elif b4h[i] == -1 and b1h[i] == -1:
+                    if h[i] >= ema20[i] * 0.9985 and c[i] < ema20[i] * 1.003 and (42.0 <= rsi14[i] <= 65.0):
+                        direction = "SHORT"
+                if not direction:
+                    continue
+                out = simulate_single_entry_trade(
+                    f, i, direction, use_maker_entry=True,
+                    tp_min_pct=0.012, sl_min_pct=0.008,
+                    tp_atr_mult=1.5, sl_atr_mult=1.1, max_hold_bars=24,
+                )
+
+            if out:
+                out["sym"] = sym
+                out["dir"] = direction
+                signals.append(out)
+                cooldown_until = out["exit_ts"]
 
     signals.sort(key=lambda x: x["entry_ts"])
     return signals
 
 
 # ==============================================================================
-# ENGINE SIMULASI PORTOFOLIO (DENGAN BATAS LOT RIIL & DAILY KILL-SWITCH)
+# ENGINE SIMULASI PORTOFOLIO (COMPOUND + AUTO-WITHDRAW VAULT ALA DEXTAR)
 # ==============================================================================
 
-def run_portfolio_sim(strat_id, signals, specs, start_ms, end_ms, init_cap):
+def run_portfolio_sim(strat_id, signals, specs, start_ms, end_ms, init_cap,
+                      wd_step=0.0, use_vault_wd=False):
     eq, peak, max_dd = init_cap, init_cap, 0.0
+    vault = 0.0
     max_sl, cur_sl = 0, 0
     trades_log, ret_fracs = [], []
 
-    # Batas posisi paralel sesuai ukuran modal
     max_concurrent = 1 if init_cap < 35.0 else 2
-    active_exits = []  # list of exit_ts untuk posisi yang sedang terbuka
-    day_loss_tracker = {}  # "YYYY-MM-DD" -> realized_pnl_usd
+    active_exits = []
+    day_loss_tracker = {}
     day_start_eq = {}
     skipped_min_lot = 0
+    is_m4_family = strat_id.startswith("M4_")
 
     for sig in signals:
         ts = sig["entry_ts"]
@@ -638,7 +651,6 @@ def run_portfolio_sim(strat_id, signals, specs, start_ms, end_ms, init_cap):
         if eq < 1.5:
             break
 
-        # Bersihkan posisi yang sudah selesai sebelum `ts`
         active_exits = [ex for ex in active_exits if ex > ts]
         if len(active_exits) >= max_concurrent:
             continue
@@ -648,8 +660,8 @@ def run_portfolio_sim(strat_id, signals, specs, start_ms, end_ms, init_cap):
             day_start_eq[day_key] = eq
             day_loss_tracker[day_key] = 0.0
 
-        # Daily Loss Kill-Switch (-4% ekuitas hari itu) untuk M1/M2/M3/M5
-        if strat_id != "M4":
+        # Kill-switch harian -4% untuk semua strategi kecuali M4_RAW
+        if strat_id != "M4_RAW":
             if day_loss_tracker[day_key] <= -(day_start_eq[day_key] * DAILY_LOSS_KILL):
                 continue
 
@@ -657,57 +669,53 @@ def run_portfolio_sim(strat_id, signals, specs, start_ms, end_ms, init_cap):
         sp = specs.get(sym, {"min_qty": 0.001, "qty_step": 0.001, "min_notional": MIN_ORDER_USD, "max_lev": 50})
         px = sig["entry_px"]
 
-        if strat_id == "M4":
-            # Dextar-Style: lot dasar = min_qty (0.01 ETH / 0.001 BTC), scale up sesuai size_mult
+        if is_m4_family:
+            # Micro-lot dasar: untuk ALT5 pakai ~$5; untuk ETH/BTC pakai min_qty bursa (0.01 ETH / 0.001 BTC)
             base_qty = max(sp["min_qty"], round_step_ceil(sp["min_notional"] / px, sp["qty_step"]))
             total_qty = round_step_floor(base_qty * sig["size_mult"], sp["qty_step"])
             notional = total_qty * px
             eff_lev = min(LEVERAGE_DEXTAR, sp["max_lev"])
-            # Cek apakah cross margin sanggup menahan posisi maksimal (anti-instan liq)
             if notional / float(eff_lev) > eq * 0.85:
                 skipped_min_lot += 1
                 continue
             pnl_usd = (notional * sig["gross_pct"]) - (notional * sig["fee_rt"])
-            # Hard cut-loss Dextar cap di -15% ekuitas (atau likuidasi jika tembus -95%)
             pnl_usd = max(-eq * 0.95, pnl_usd)
         else:
-            # Position sizing berbasis risiko 2% ekuitas per SL penuh
             eff_lev = min(LEVERAGE_STD, sp["max_lev"])
             risk_usd = eq * RISK_PCT_STD
-            max_mult = sig.get("max_mult", 1.0)
-            target_full_notional = risk_usd / max(sig["sl_pct"], 0.005)
-            max_allowed_notional = (eq / float(max_concurrent)) * 0.90 * float(eff_lev)
-            full_notional = min(target_full_notional, max_allowed_notional)
-
-            # Hitung ukuran lot dasar (Layer 1) dan pastikan memenuhi batas minimum bursa
-            base_notional = full_notional / max_mult
-            coin_min_notional = max(sp["min_notional"], sp["min_qty"] * px)
-            if base_notional < coin_min_notional:
-                # Di modal kecil ($15), cek apakah lot minimum masih aman (risiko <= 4.5% modal)
-                forced_full_notional = coin_min_notional * max_mult
-                forced_risk_pct = (forced_full_notional * sig["sl_pct"]) / eq
-                if forced_risk_pct > 0.045 or forced_full_notional > max_allowed_notional:
+            target_notional = risk_usd / max(sig["sl_pct"], 0.005)
+            max_allowed = (eq / float(max_concurrent)) * 0.90 * float(eff_lev)
+            notional = min(target_notional, max_allowed)
+            coin_min = max(sp["min_notional"], sp["min_qty"] * px)
+            if notional < coin_min:
+                forced_risk_pct = (coin_min * sig["sl_pct"]) / eq
+                if forced_risk_pct > 0.045 or coin_min > max_allowed:
                     skipped_min_lot += 1
                     continue
-                base_notional = coin_min_notional
-
-            base_qty = round_step_floor(base_notional / px, sp["qty_step"])
-            if base_qty < sp["min_qty"]:
+                notional = coin_min
+            qty = round_step_floor(notional / px, sp["qty_step"])
+            if qty < sp["min_qty"]:
                 skipped_min_lot += 1
                 continue
-
-            filled_qty = round_step_floor(base_qty * sig["size_mult"], sp["qty_step"])
-            notional = filled_qty * px
+            notional = qty * px
             used_margin = notional / float(eff_lev)
             pnl_usd = max(-used_margin, (notional * sig["gross_pct"]) - (notional * sig["fee_rt"]))
 
         eq_before = max(0.01, eq)
         eq = max(0.01, eq + pnl_usd)
-        peak = max(peak, eq)
-        max_dd = max(max_dd, (peak - eq) / peak * 100.0)
         ret_fracs.append(max(-0.95, pnl_usd / eq_before))
         day_loss_tracker[day_key] += pnl_usd
         active_exits.append(sig["exit_ts"])
+
+        # Auto-Withdraw Vault ala Dextar: kunci surplus di atas modal awal
+        if use_vault_wd and wd_step > 0.0:
+            while eq >= (init_cap + wd_step):
+                eq -= wd_step
+                vault += wd_step
+                peak = min(peak, eq)
+
+        peak = max(peak, eq)
+        max_dd = max(max_dd, (peak - eq) / peak * 100.0)
 
         if pnl_usd > 0:
             cur_sl = 0
@@ -723,7 +731,8 @@ def run_portfolio_sim(strat_id, signals, specs, start_ms, end_ms, init_cap):
     wr = (len(wins) / tot * 100.0) if tot > 0 else 0.0
     gw, gl = sum(wins), abs(sum(losses))
     pf = (gw / gl) if gl > 0 else (99.0 if gw > 0 else 0.0)
-    growth = (eq - init_cap) / init_cap * 100.0
+    total_wealth = eq + vault
+    growth = (total_wealth - init_cap) / init_cap * 100.0
     days_span = max(1.0, (end_ms - start_ms) / 86_400_000.0)
 
     return {
@@ -731,7 +740,8 @@ def run_portfolio_sim(strat_id, signals, specs, start_ms, end_ms, init_cap):
         "avg_pnl": (sum(trades_log) / tot) if tot > 0 else 0.0,
         "avg_w": (gw / len(wins)) if wins else 0.0,
         "avg_l": (gl / len(losses)) if losses else 0.0,
-        "max_sl": max_sl, "max_dd": max_dd, "eq": eq, "growth": growth,
+        "max_sl": max_sl, "max_dd": max_dd, "eq": eq, "vault": vault,
+        "wealth": total_wealth, "growth": growth,
         "ret_fracs": ret_fracs, "skipped_min_lot": skipped_min_lot,
     }
 
@@ -775,23 +785,43 @@ def run_mc_full(ret_fracs, init_cap, n_runs=2000, seed=42):
     }
 
 
-def evaluate_all_scenarios(signals_by_strat, specs, start_ms, end_ms):
+def build_per_coin_breakdown(signals_m2_pro, specs, start_ms, end_ms, init_cap=60.0):
+    lines = [
+        f"### 🔍 Breakdown Per-Koin: `M2_PRO_REGIME` (Modal ${init_cap:.2f} • ADX1H>=20 & CHOP1H<=55 • Sesi 07-16 UTC)",
+        "| Koin | Trd (`Trd/Hr`) | Saldo Akhir (`Growth`) | Avg PnL (`W / L`) | WR / PF / MaxDD |",
+        "| :--- | :---: | :---: | :---: | :---: |",
+    ]
+    for sym in SYMBOLS:
+        sub = [s for s in signals_m2_pro if s["sym"] == sym]
+        r = run_portfolio_sim("M2_PRO_REGIME", sub, specs, start_ms, end_ms, init_cap)
+        lines.append(
+            f"| **{sym}** | {r['tot']} (`{r['trd_day']:.2f}/hr`) | "
+            f"**${r['eq']:.2f} (`{r['growth']:+.1f}%`)** | "
+            f"`${r['avg_pnl']:+.2f}` (`+${r['avg_w']:.2f} / -${r['avg_l']:.2f}`) | "
+            f"**{r['wr']:.1f}%** / PF {r['pf']:.2f} / `-{r['max_dd']:.1f}%` |"
+        )
+    lines.append("")
+    return "\n".join(lines)
+
+
+def evaluate_all_v2(signals_by_strat, specs, start_ms, end_ms):
     day_ms = 86_400_000
     mid_ms = start_ms + (end_ms - start_ms) // 2
     lines = [
-        f"## 🧪 HASIL BACKTEST INTRADAY 15m: MTF PB_QUICK_TP vs CONTROLLED AVG vs DEXTAR STYLE ({SCAN_DAYS} HARI)",
+        f"## 🧪 HASIL BACKTEST INTRADAY V2 ALL-IN-ONE ({SCAN_DAYS} HARI)",
         f"- **Rentang Data:** `{fmt_date(start_ms)}` s/d `{fmt_date(end_ms)}` (`{SCAN_DAYS}` Hari) | **Koin:** `{', '.join(SYMBOLS)}`",
-        f"- **Fee Realistis:** Maker `0.02%`/sisi | Taker `0.055%` + `0.02%` Slippage | **Kill-Switch Harian:** `-4%` (M1/M2/M3/M5)",
+        f"- **Fee Realistis:** Maker `0.02%`/sisi | Taker `0.055%` + `0.02%` Slippage | **Kill-Switch:** `-4%/hari`",
         "",
     ]
 
     for cap_cfg in CAP_SCENARIOS:
         init_cap = cap_cfg["cap"]
+        wd_step = cap_cfg["wd_step"]
         lines.append(f"### 💰 {cap_cfg['label']}")
         lines.append(
-            "| Strategi Intraday (15m) | Paruh 1 OOS | Paruh 2 IS | Full (Saldo / Growth) | Trd (`Trd/Hr`) | Skip Lot | Avg PnL (`W / L`) | WR / PF / MaxSL / DD | WF 30H | Roll 12x60H (`Pos / Med / WorstDD`) | MC 2000x (`Prob / P5 / Med / DD95 / DD>=50%`) |"
+            "| Strategi V2 (15m) | OOS / IS | Compound (`Growth`) | Auto-WD Vault (`WD / Total Wealth`) | Trd (`Trd/Hr`) | WR / PF / MaxDD | WF 30H | Roll 12x60H (`Pos / Med / WorstDD`) | MC 2000x (`Prob / P5 / DD>=50%`) |"
         )
-        lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
+        lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
 
         for st in STRATEGIES:
             sid = st["id"]
@@ -799,6 +829,8 @@ def evaluate_all_scenarios(signals_by_strat, specs, start_ms, end_ms):
             r1 = run_portfolio_sim(sid, sigs, specs, start_ms, mid_ms, init_cap)
             r2 = run_portfolio_sim(sid, sigs, specs, mid_ms, end_ms, init_cap)
             rf = run_portfolio_sim(sid, sigs, specs, start_ms, end_ms, init_cap)
+            rw = run_portfolio_sim(sid, sigs, specs, start_ms, end_ms, init_cap,
+                                   wd_step=wd_step, use_vault_wd=True)
 
             n_m = max(1, int((end_ms - start_ms) // (30 * day_ms)))
             wf_pos = 0
@@ -823,25 +855,26 @@ def evaluate_all_scenarios(signals_by_strat, specs, start_ms, end_ms):
 
             mc = run_mc_full(rf["ret_fracs"], init_cap=init_cap, n_runs=MC_RUNS)
             lines.append(
-                f"| **{st['label']}** | `{r1['growth']:+.1f}%` | `{r2['growth']:+.1f}%` | "
-                f"**${rf['eq']:.2f} ({rf['growth']:+.1f}%)** | "
-                f"{rf['tot']} (`{rf['trd_day']:.2f}/hr`) | `{rf['skipped_min_lot']}` | "
-                f"**`${rf['avg_pnl']:+.2f}`** (`+${rf['avg_w']:.2f} / -${rf['avg_l']:.2f}`) | "
-                f"**{rf['wr']:.1f}%** / PF {rf['pf']:.2f} / {rf['max_sl']}x / -{rf['max_dd']:.1f}% | "
+                f"| **{st['label']}** | `{r1['growth']:+.1f}%` / `{r2['growth']:+.1f}%` | "
+                f"**${rf['eq']:.2f} (`{rf['growth']:+.1f}%`)** | "
+                f"WD `${rw['vault']:.0f}` → **${rw['wealth']:.2f} (`{rw['growth']:+.1f}%`)** | "
+                f"{rf['tot']} (`{rf['trd_day']:.2f}/hr`) | "
+                f"**{rf['wr']:.1f}%** / PF {rf['pf']:.2f} / `-{rf['max_dd']:.1f}%` | "
                 f"`{wf_pos}/{n_m}` | `{r_pos}/12` / `{r_med:+.1f}%` / `-{r_wdd:.1f}%` | "
-                f"`{mc['bt_prob']:.1f}%` / `{mc['bt_p5']:+.1f}%` / `{mc['bt_med']:+.1f}%` / `-{mc['sh_dd95']:.1f}%` / `{mc['sh_dd50']:.1f}%` |"
+                f"`{mc['bt_prob']:.1f}%` / `{mc['bt_p5']:+.1f}%` / `{mc['sh_dd50']:.1f}%` |"
             )
         lines.append("")
 
+    lines.append(build_per_coin_breakdown(signals_by_strat.get("M2_PRO_REGIME", []), specs, start_ms, end_ms, init_cap=60.0))
     return "\n".join(lines)
 
 
 def main():
     end_ms = int(time.time() * 1000)
     start_ms = end_ms - SCAN_DAYS * 86_400_000
-    warmup_start_ms = start_ms - 10 * 86_400_000  # 10 hari warmup untuk EMA50 4H
+    warmup_start_ms = start_ms - 14 * 86_400_000  # 14 hari warmup untuk EMA50 & ADX14 4H
 
-    print(f"🚀 BACKTEST INTRADAY 15m ({len(SYMBOLS)} KOIN • {SCAN_DAYS} HARI • MODAL $60 vs $15)...")
+    print(f"🚀 BACKTEST INTRADAY V2 ALL-IN-ONE ({len(SYMBOLS)} KOIN • {SCAN_DAYS} HARI • MODAL $60 vs $15)...")
     specs = fetch_specs(SYMBOLS)
     print(f"  ✅ Spesifikasi instrumen dimuat untuk {len(specs)}/{len(SYMBOLS)} koin.")
 
@@ -849,7 +882,7 @@ def main():
     for idx, sym in enumerate(SYMBOLS, 1):
         print(f"  ⬇️ Fetch 15m Kline [{idx}/{len(SYMBOLS)}]: {sym}...")
         kl = fetch_15m_klines(sym, warmup_start_ms, end_ms)
-        if len(kl["t"]) < 500:
+        if len(kl["t"]) < 600:
             print(f"  ⚠️ Data {sym} terlalu pendek ({len(kl['t'])} bar), dilewati.")
             continue
         features_by_sym[sym] = prepare_symbol_features(kl)
@@ -865,7 +898,7 @@ def main():
         signals_by_strat[sid] = sigs
         print(f"  🎯 {sid}: {len(sigs)} kandidat sinyal terdeteksi.")
 
-    report = evaluate_all_scenarios(signals_by_strat, specs, start_ms, end_ms)
+    report = evaluate_all_v2(signals_by_strat, specs, start_ms, end_ms)
     print("\n" + report)
 
     summary_path = os.getenv("GITHUB_STEP_SUMMARY", "").strip()
