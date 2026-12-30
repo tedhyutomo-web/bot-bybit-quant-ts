@@ -9,40 +9,37 @@ import urllib.request
 from datetime import datetime, timezone, timedelta
 
 # ==============================================================================
-# BACKTEST KOMPARASI TREN BESAR: 1H vs 4H (TANPA BREAKEVEN LOCK)
+# BACKTEST 2 TAHUN (730H) FINALIS: S1 [1H] & S2 [4H] + GABUNGAN (NO BREAKEVEN)
 # ==============================================================================
-# Menarik langsung candle native 1H (interval="60"), 4H (interval="240"), dan
-# 1D (interval="D") dari API publik Bybit (Zero Look-Ahead, pure Python stdlib).
+# Membandingkan 2 Skenario Universe secara Head-to-Head (Zero Look-Ahead):
+#   Skenario 1 (U1): 20 Top Koin Paling Likuid (Static Top 20 Turnover 24H)
+#   Skenario 2 (U2): Dynamic Screening Top 10 Koin Terbaik PER EKSEKUSI dari
+#                    Pool 60 Koin (termasuk Meme, Altcoin, & Koin Baru apapun
+#                    yang sudah memiliki data historis cukup saat eksekusi).
+#                    Skor Screening (100% kausal/tanpa intip masa depan):
+#                      45% Rolling 24H Quote Volume (likuiditas saat itu)
+#                    + 35% Kekuatan Tren HTF (ADX 14)
+#                    + 20% Volatilitas Sehat (ATR% di sweet-spot 0.8%–4.5%)
 #
-# Perubahan Utama:
-#   1. Breakeven Lock DIHILANGKAN sepenuhnya (pure SL vs TP vs Time-Stop/ForceFlat)
-#      agar pemenang (Avg Win) tidak terpotong premature stop-out oleh wick kripto.
-#   2. Tarik data native 1H, 4H, dan 1D langsung dari Bybit (+warmup 90 hari
-#      untuk 1D/4H agar EMA 50/125 dan MSNR Closing Pivot historis akurat).
-#   3. Membandingkan langsung performa eksekusi 1H (filter HTF 4H) vs 4H (filter
-#      HTF 1D) dalam satu tabel dengan 4 metode validasi identik backtest_apex.py:
-#        1. OOS vs IS      : Paruh 1 OOS vs Paruh 2 IS vs Full
-#        2. Walk-Forward   : Per 30 Hari
-#        3. Rolling 12x    : 12 Titik Start x 60 Hari (Pos / Med / WorstDD)
-#        4. Monte Carlo    : 2.000x (Order Shuffle DD95/DD>=50% + Bootstrap)
+# 3 Strategi Finalis di Masing-Masing Skenario (Total 6 Baris Komparasi):
+#   1. S1 [1H]         : ICT KillZone + Liquidity Sweep + OrderFlow (HTF 4H)
+#   2. S2 [4H]         : Alchemist MSNR Closing Pivot + Sweep + Engulf (HTF 1D)
+#   3. S1 [1H]+S2 [4H] : Portofolio Gabungan (1 Modal $100, Max 3 Slot)
+#
+# 4 Metode Validasi Penuh (identik backtest_apex.py):
+#   1. OOS vs IS      : Paruh 1 OOS (365H) vs Paruh 2 IS (365H) vs Full 730H
+#   2. Walk-Forward   : Per 30 Hari (~24 Bulan)
+#   3. Rolling 12x    : 12 Titik Start x 60 Hari (Pos / Med / WorstDD)
+#   4. Monte Carlo    : 2.000x (Order Shuffle DD95/DD>=50% + Bootstrap)
 # ==============================================================================
 
 BYBIT_BASE = os.getenv("BYBIT_API_BASE", "https://api.bybit.com").rstrip("/")
 RELAY_SECRET = os.getenv("RELAY_SECRET", "").strip()
-SCAN_DAYS = int(os.getenv("SCAN_DAYS", "180"))
+SCAN_DAYS = int(os.getenv("SCAN_DAYS", "730"))          # Default 2 Tahun Penuh
+SCAN_POOL_N = int(os.getenv("SCAN_POOL_N", "60"))       # Pool luas (Top 20 + 40 meme/alt/baru)
+TOP_LIQUID_N = int(os.getenv("TOP_LIQUID_N", "20"))     # Skenario 1: Top 20 Likuid
+SCREEN_TOP_K = int(os.getenv("SCREEN_TOP_K", "10"))     # Skenario 2: Top 10 per eksekusi
 MC_RUNS = int(os.getenv("MC_RUNS", "2000"))
-
-DEFAULT_CRYPTO_SYMS = [
-    "BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "BNBUSDT",
-    "DOGEUSDT", "SUIUSDT", "AVAXUSDT", "LINKUSDT", "ADAUSDT",
-]
-CUSTOM_SYMS = [s.strip().upper() for s in os.getenv("SCAN_SYMBOLS", "").split(",") if s.strip()]
-CRYPTO_SYMS = CUSTOM_SYMS if CUSTOM_SYMS else DEFAULT_CRYPTO_SYMS
-
-STOCK_TOKEN_CANDIDATES = [
-    "NVDAXUSDT", "TSLAXUSDT", "AAPLXUSDT", "MSTRXUSDT", "COINXUSDT",
-    "CRCLXUSDT", "GOOGLXUSDT", "AMZNXUSDT", "METAXUSDT", "MSFTONUSDT",
-]
 
 INIT_CAP = float(os.getenv("INIT_CAP", "100.00"))
 RISK_PCT = float(os.getenv("RISK_PCT", "0.02"))
@@ -52,35 +49,16 @@ MAX_SLOTS_100 = int(os.getenv("MAX_SLOTS_100", "3"))
 MIN_ORDER_USD = 5.0
 FEE_MAKER_PCT = 0.0004   # 0.04% round-trip (TP PostOnly)
 FEE_TAKER_PCT = 0.0011   # 0.11% round-trip (SL / Time-Stop)
-SLIPPAGE_TAKER = 0.0003  # 0.03% buffer slippage realistis saat SL/Time-Stop
+SLIPPAGE_TAKER = 0.0003  # 0.03% buffer slippage realistis
 
-NYSE_HOLIDAYS = {
-    "2025-01-01", "2025-01-20", "2025-02-17", "2025-04-18", "2025-05-26",
-    "2025-06-19", "2025-07-04", "2025-09-01", "2025-11-27", "2025-12-25",
-    "2026-01-01", "2026-01-19", "2026-02-16", "2026-04-03", "2026-05-25",
-    "2026-06-19", "2026-07-03", "2026-09-07", "2026-11-26", "2026-12-25",
-    "2027-01-01", "2027-01-18", "2027-02-15", "2027-03-26", "2027-05-31",
-    "2027-06-18", "2027-07-05", "2027-09-06", "2027-11-25", "2027-12-24",
+EXCLUDE_SYMS = {
+    "USDCUSDT", "USDEUSDT", "FDUSDUSDT", "DAIUSDT", "TUSDUSDT", "PYUSDUSDT",
+    "USDDUSDT", "EURUSDT", "BUSDUSDT",
 }
-
-STRATEGIES = [
-    # --- EKSEKUSI 1H (FILTER TREN 4H) ---
-    {"id": "S1_1H",  "label": "S1 [1H] ICT KZ + Sweep + OrderFlow (HTF 4H)",  "universe": "crypto", "lev": LEVERAGE},
-    {"id": "S1_4H",  "label": "S1 [4H] ICT Sesi + Sweep + OrderFlow (HTF 1D)","universe": "crypto", "lev": LEVERAGE},
-    {"id": "S2_1H",  "label": "S2 [1H] Alchemist MSNR x ICT x CRT (HTF 4H)",  "universe": "crypto", "lev": LEVERAGE},
-    {"id": "S2_4H",  "label": "S2 [4H] Alchemist MSNR x ICT x CRT (HTF 1D)",  "universe": "crypto", "lev": LEVERAGE},
-    {"id": "S3_1H",  "label": "S3 [1H] OrderFlow 3-Lapis LVN+Delta (HTF 4H)", "universe": "crypto", "lev": LEVERAGE},
-    {"id": "S3_4H",  "label": "S3 [4H] OrderFlow 3-Lapis LVN+Delta (HTF 1D)", "universe": "crypto", "lev": LEVERAGE},
-    {"id": "S4_1H",  "label": "S4 [1H] 3 EMA (8/21/125) Pullback (HTF 4H)",   "universe": "crypto", "lev": LEVERAGE},
-    {"id": "S4_4H",  "label": "S4 [4H] 3 EMA (8/21/125) Pullback (HTF 1D)",   "universe": "crypto", "lev": LEVERAGE},
-    {"id": "S5A_1H", "label": "S5A [1H] US Open Breakout (Kripto 5x, HTF 4H)","universe": "crypto", "lev": LEVERAGE},
-    {"id": "S5B_1H", "label": "S5B [1H] US Open Breakout (Saham AS 1x, 4H)",  "universe": "stock",  "lev": 1},
-    {"id": "S5B_4H", "label": "S5B [4H] Swing Saham AS Hari Bursa (1x, 1D)",  "universe": "stock",  "lev": 1},
-]
 
 
 # ==============================================================================
-# UTILITAS WAKTU (AUTO EST/DST NEW YORK <-> UTC <-> WITA) & STATISTIK
+# UTILITAS WAKTU (AUTO EST/DST NEW YORK) & STATISTIK
 # ==============================================================================
 
 def fmt_date(ts_ms):
@@ -102,26 +80,13 @@ def to_ny_dt(ts_ms):
     return dt_utc + timedelta(hours=offset)
 
 
-def in_session_filter(ts_ms, tf_mode, include_london_close=False):
-    """Filter Kill Zone untuk 1H; filter sesi aktif London/NY (08/12/16 UTC) untuk 4H."""
+def in_session_filter(ts_ms, tf_mode):
     if tf_mode == "4H":
         dt_u = datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc)
         return dt_u.hour in (4, 8, 12, 16)
     ny_dt = to_ny_dt(ts_ms)
     h = ny_dt.hour
-    if 2 <= h < 5:
-        return True
-    if 7 <= h < 10:
-        return True
-    if include_london_close and (10 <= h < 12):
-        return True
-    return False
-
-
-def is_us_equity_day(ny_dt):
-    if ny_dt.weekday() >= 5:
-        return False
-    return ny_dt.strftime("%Y-%m-%d") not in NYSE_HOLIDAYS
+    return (2 <= h < 5) or (7 <= h < 10)
 
 
 def percentile(sorted_vals, p):
@@ -135,11 +100,11 @@ def percentile(sorted_vals, p):
 
 
 # ==============================================================================
-# BYBIT PUBLIC API CLIENT (TARIK NATIVE 1H, 4H, DAN 1D)
+# BYBIT PUBLIC API CLIENT (ZERO DEPENDENCY, DUKUNG KOIN BARU)
 # ==============================================================================
 
 def _headers():
-    h = {"Accept": "application/json", "User-Agent": "ApexHTFCompareBacktest/3.0"}
+    h = {"Accept": "application/json", "User-Agent": "ApexFinalis2YScreener/1.0"}
     if RELAY_SECRET:
         h["x-relay-secret"] = RELAY_SECRET
     return h
@@ -162,8 +127,23 @@ def api_get(path, params=None):
     return {}
 
 
-def fetch_specs(symbols, category="linear"):
-    res = api_get("/v5/market/instruments-info", {"category": category, "limit": 1000})
+def fetch_broad_pool(pool_n=60, min_turnover=3_000_000.0):
+    """Ambil pool koin USDT Linear paling aktif (termasuk meme, altcoin, & koin baru)."""
+    res = api_get("/v5/market/tickers", {"category": "linear"})
+    rows = []
+    for it in res.get("list", []):
+        sym = it.get("symbol", "")
+        if (not sym.endswith("USDT")) or (sym in EXCLUDE_SYMS):
+            continue
+        t24 = float(it.get("turnover24h", 0.0) or 0.0)
+        if t24 >= min_turnover:
+            rows.append((t24, sym))
+    rows.sort(key=lambda x: -x[0])
+    return [s for _, s in rows[:pool_n]]
+
+
+def fetch_specs(symbols):
+    res = api_get("/v5/market/instruments-info", {"category": "linear", "limit": 1000})
     specs = {}
     sym_set = set(symbols)
     for item in res.get("list", []):
@@ -173,35 +153,22 @@ def fetch_specs(symbols, category="linear"):
             lev = item.get("leverageFilter", {})
             specs[sym] = {
                 "min_qty": float(lot.get("minOrderQty", 0.0) or 0.0),
-                "min_notional": float(lot.get("minNotionalValue", lot.get("minOrderAmt", MIN_ORDER_USD)) or MIN_ORDER_USD),
-                "max_lev": int(float(lev.get("maxLeverage", 1 if category == "spot" else 25) or (1 if category == "spot" else 25))),
-                "category": category,
+                "min_notional": float(lot.get("minNotionalValue", MIN_ORDER_USD) or MIN_ORDER_USD),
+                "max_lev": int(float(lev.get("maxLeverage", 25) or 25)),
             }
     return specs
 
 
-def discover_stock_tokens():
-    found = {}
-    for cat in ("spot", "linear"):
-        res = api_get("/v5/market/tickers", {"category": cat})
-        for it in res.get("list", []):
-            sym = it.get("symbol", "")
-            if sym in STOCK_TOKEN_CANDIDATES and sym not in found:
-                t24 = float(it.get("turnover24h", 0.0) or 0.0)
-                if t24 > 0:
-                    found[sym] = cat
-    return found
-
-
-def fetch_kline_native(symbol, interval_str, bar_ms, start_ms, end_ms, warmup_days=60, category="linear"):
-    """Fetch candle native Bybit ('60'=1H, '240'=4H, 'D'=1D) dengan warmup memadai."""
+def fetch_kline_native(symbol, interval_str, bar_ms, start_ms, end_ms, warmup_days=60, min_bars=60):
+    """Fetch candle native Bybit ('60'=1H, '240'=4H, 'D'=1D). Tetap lolos untuk koin baru selama >= min_bars."""
     warmup_ms = start_ms - warmup_days * 86_400_000
     all_rows = {}
     cur_end = end_ms
-    max_reqs = max(3, int((end_ms - warmup_ms) / (1000 * bar_ms)) + 3)
+    max_reqs = max(3, int((end_ms - warmup_ms) / (1000 * bar_ms)) + 4)
+    prev_oldest = None
     for _ in range(max_reqs):
         res = api_get("/v5/market/kline", {
-            "category": category,
+            "category": "linear",
             "symbol": symbol,
             "interval": interval_str,
             "limit": 1000,
@@ -219,11 +186,12 @@ def fetch_kline_native(symbol, interval_str, bar_ms, start_ms, end_ms, warmup_da
                 )
             if oldest_ts is None or ts < oldest_ts:
                 oldest_ts = ts
-        if oldest_ts is None or oldest_ts <= warmup_ms:
+        if oldest_ts is None or oldest_ts <= warmup_ms or oldest_ts == prev_oldest:
             break
+        prev_oldest = oldest_ts
         cur_end = oldest_ts - bar_ms
-        time.sleep(0.025)
-    if len(all_rows) < 60:
+        time.sleep(0.02)
+    if len(all_rows) < min_bars:
         return None
     s_ts = sorted(all_rows.keys())
     return {
@@ -306,10 +274,6 @@ def calc_adx(h, l, c, period=14):
 
 
 def align_htf_closed_to_ltf(ltf_t, htf_kl, htf_bar_ms):
-    """
-    Petakan data HTF native (4H atau 1D) ke setiap bar LTF (1H atau 4H) secara
-    ZERO LOOK-AHEAD: hanya memakai bar HTF yang sudah TUTUP penuh sebelum bar LTF.
-    """
     n = len(ltf_t)
     ht_t, ht_h, ht_l, ht_c = htf_kl["t"], htf_kl["h"], htf_kl["l"], htf_kl["c"]
     m = len(ht_t)
@@ -318,7 +282,6 @@ def align_htf_closed_to_ltf(ltf_t, htf_kl, htf_bar_ms):
     e50 = calc_ema(ht_c, 50)
     adx = calc_adx(ht_h, ht_l, ht_c, 14)
 
-    # MSNR Closing Pivots (A/V formation pada penutupan tubuh candle HTF)
     piv_hi = [None] * m
     piv_lo = [None] * m
     last_hi = last_lo = None
@@ -374,17 +337,10 @@ def is_lvn_zone(h, l, c, v, idx, lookback=36, bins=10):
 
 
 # ==============================================================================
-# SIMULATOR 1 TRADE — TANPA BREAKEVEN LOCK (PURE SL vs TP vs TIME-STOP)
+# SIMULATOR 1 TRADE (TANPA BREAKEVEN LOCK)
 # ==============================================================================
 
-def simulate_trade_outcome(
-    kl, i_sig, direction, sl_mult, rr_ratio, max_hold,
-    min_sl_pct=0.010, force_flat_ny_hm=None, force_flat_friday=False
-):
-    """
-    Entry pada Open bar berikutnya (i_sig + 1). TANPA Breakeven Lock!
-    SL dan TP tetap murni hingga salah satu tersentuh, Time-Stop, atau Force Flat.
-    """
+def simulate_trade_outcome(kl, i_sig, direction, sl_mult, rr_ratio, max_hold, min_sl_pct):
     t, o, h, l, c = kl["t"], kl["o"], kl["h"], kl["l"], kl["c"]
     i_entry = i_sig + 1
     if i_entry >= len(t):
@@ -414,24 +370,13 @@ def simulate_trade_outcome(
             exit_px, fee_use, exit_idx = tp_px, FEE_MAKER_PCT, k
             break
 
-        if force_flat_ny_hm is not None:
-            ny_k = to_ny_dt(t[k])
-            if (ny_k.hour, ny_k.minute) >= force_flat_ny_hm:
-                exit_px, fee_use, exit_idx = c[k], FEE_TAKER_PCT + SLIPPAGE_TAKER, k
-                break
-
-        if force_flat_friday:
-            ny_k = to_ny_dt(t[k])
-            if ny_k.weekday() == 4 and ny_k.hour >= 14:
-                exit_px, fee_use, exit_idx = c[k], FEE_TAKER_PCT + SLIPPAGE_TAKER, k
-                break
-
     if exit_px is None:
         exit_px = c[max_end - 1]
         exit_idx = max_end - 1
 
     pnl_pct = ((exit_px - entry) / entry) if is_long else ((entry - exit_px) / entry)
     return {
+        "ts_sig": t[i_sig],
         "ts_entry": t[i_entry],
         "ts_exit": t[exit_idx],
         "dir": direction,
@@ -443,206 +388,169 @@ def simulate_trade_outcome(
 
 
 # ==============================================================================
-# EKSTRAKTOR SINYAL NATIVE 1H & 4H (DENGAN FILTER HTF 4H / 1D)
+# EKSTRAKTOR SINYAL FINALIS + METRIK SCREENING KAUSAL PER BAR
 # ==============================================================================
 
-def extract_signals_tf(sym, kl, htf_kl, htf_bar_ms, tf_mode, strat_ids, eval_start_ms):
-    """
-    tf_mode = '1H' (htf = 4H native) atau '4H' (htf = 1D native).
-    """
-    t, o, h, l, c, v = kl["t"], kl["o"], kl["h"], kl["l"], kl["c"], kl["v"]
+def _healthy_vol_score(atr_pct):
+    """Sweet spot volatilitas 0.8%-4.5% (terlalu datar=0, terlalu ekstrem dipotong)."""
+    if atr_pct < 0.004:
+        return 0.0
+    if atr_pct <= 0.045:
+        return min(1.0, atr_pct / 0.025)
+    return max(0.2, 1.0 - (atr_pct - 0.045) * 8.0)
+
+
+def process_symbol_s1_1h(sym, kl_1h, kl_4h, eval_start_ms, screen_metrics_1h):
+    """Ekstrak sinyal S1 [1H] + simpan metrik kausal untuk Dynamic Screener 1H."""
+    t, o, h, l, c, v = kl_1h["t"], kl_1h["o"], kl_1h["h"], kl_1h["l"], kl_1h["c"], kl_1h["v"]
     n = len(t)
-    kl["ema8"] = calc_ema(c, 8)
-    kl["ema21"] = calc_ema(c, 21)
-    kl["ema125"] = calc_ema(c, 125)
-    kl["atr14"] = calc_atr(h, l, c, 14)
-    kl["adx14"] = calc_adx(h, l, c, 14)
+    kl_1h["atr14"] = calc_atr(h, l, c, 14)
+    htf_trend, htf_adx, _, _ = align_htf_closed_to_ltf(t, kl_4h, 14_400_000)
 
-    htf_trend, htf_adx, msnr_hi, msnr_lo = align_htf_closed_to_ltf(t, htf_kl, htf_bar_ms)
-
-    delta_proxy = [0.0] * n
+    # Prefix sum quote volume (close * volume) untuk rolling 24H turnover kausal
+    qvol = [c[i] * v[i] for i in range(n)]
+    pref_qv = [0.0] * (n + 1)
     for i in range(n):
-        rng = h[i] - l[i]
-        bp = ((c[i] - l[i]) / rng) if rng > 1e-12 else 0.5
-        delta_proxy[i] = v[i] * (2.0 * bp - 1.0)
+        pref_qv[i + 1] = pref_qv[i] + qvol[i]
 
-    out_events = {sid: [] for sid in strat_ids}
-    cooldown = {sid: 0 for sid in strat_ids}
-
-    s1_id = f"S1_{tf_mode}"
-    s2_id = f"S2_{tf_mode}"
-    s3_id = f"S3_{tf_mode}"
-    s4_id = f"S4_{tf_mode}"
-
-    # Parameter proporsional per TF (1H vs 4H)
-    max_hold = 48 if tf_mode == "1H" else 30    # 1H: 48 jam (2 hari) | 4H: 120 jam (5 hari)
-    cd_bars = 4 if tf_mode == "1H" else 2
-    min_sl = 0.010 if tf_mode == "1H" else 0.015
-
-    # State ORB 1H untuk S5A_1H / S5B_1H
-    orb_date = None
-    orb_hi = orb_lo = None
-    orb_traded = False
-
-    start_i = 130 if n > 140 else 40
-    for i in range(start_i, n - 2):
-        if t[i] < eval_start_ms:
+    events = []
+    cooldown = 0
+    for i in range(40, n - 2):
+        ts = t[i]
+        if ts < eval_start_ms:
             continue
-        atr = kl["atr14"][i]
-        adx = kl["adx14"][i]
-        e8, e21, e125 = kl["ema8"][i], kl["ema21"][i], kl["ema125"][i]
-        if atr is None or adx is None or e125 is None:
+        atr = kl_1h["atr14"][i]
+        if atr is None or c[i] <= 0:
             continue
 
-        tr_htf = htf_trend[i]
+        # Catat metrik screening pada jam Kill Zone (Zero Look-Ahead: hanya pakai data <= i)
+        if in_session_filter(ts, "1H"):
+            qv_24h = pref_qv[i + 1] - pref_qv[max(0, i + 1 - 24)]
+            atr_pct = atr / c[i]
+            screen_metrics_1h.setdefault(ts, []).append((sym, qv_24h, htf_adx[i], _healthy_vol_score(atr_pct)))
+
+        if i < cooldown or (not in_session_filter(ts, "1H")) or htf_trend[i] == 0:
+            continue
+
         vol_avg = sum(v[i - 20:i]) / 20.0
         vol_ratio = (v[i] / vol_avg) if vol_avg > 1e-12 else 0.0
         rng_i = max(h[i] - l[i], 1e-12)
         buy_press = (c[i] - l[i]) / rng_i
+        prev_lo = min(l[i - 10:i])
+        prev_hi = max(h[i - 10:i])
 
-        # ------------------------------------------------------------------
-        # S1: ICT KillZone/Sesi + Liquidity Sweep + Order Flow searah HTF
-        # ------------------------------------------------------------------
-        if s1_id in out_events and i >= cooldown[s1_id] and in_session_filter(t[i], tf_mode) and tr_htf != 0:
-            prev_lo = min(l[i - 10:i])
-            prev_hi = max(h[i - 10:i])
-            sig = None
-            if tr_htf == 1 and l[i] < prev_lo and c[i] > prev_lo and buy_press >= 0.60 and vol_ratio >= 1.25:
-                if is_lvn_zone(h, l, c, v, i):
-                    sig = "LONG"
-            elif tr_htf == -1 and h[i] > prev_hi and c[i] < prev_hi and buy_press <= 0.40 and vol_ratio >= 1.25:
-                if is_lvn_zone(h, l, c, v, i):
-                    sig = "SHORT"
-            if sig:
-                tr = simulate_trade_outcome(kl, i, sig, sl_mult=1.8, rr_ratio=2.2, max_hold=max_hold, min_sl_pct=min_sl)
-                if tr:
-                    tr["sym"] = sym; tr["score"] = vol_ratio
-                    out_events[s1_id].append(tr)
-                    cooldown[s1_id] = i + cd_bars
-
-        # ------------------------------------------------------------------
-        # S2: Alchemist (MSNR HTF Pivot + Sweep + Engulfing Strong OB)
-        # ------------------------------------------------------------------
-        if s2_id in out_events and i >= cooldown[s2_id] and in_session_filter(t[i], tf_mode) and tr_htf != 0:
-            sig = None
-            body_cur = abs(c[i] - o[i])
-            body_prev = abs(c[i - 1] - o[i - 1])
-            bull_engulf = (c[i] > o[i]) and (c[i - 1] < o[i - 1]) and (body_cur > body_prev * 1.05)
-            bear_engulf = (c[i] < o[i]) and (c[i - 1] > o[i - 1]) and (body_cur > body_prev * 1.05)
-            if tr_htf == 1 and msnr_lo[i] is not None:
-                near_msnr = abs(l[i] - msnr_lo[i]) <= 1.8 * atr
-                sweep_lo = l[i] < min(l[i - 5:i])
-                if near_msnr and sweep_lo and bull_engulf:
-                    sig = "LONG"
-            elif tr_htf == -1 and msnr_hi[i] is not None:
-                near_msnr = abs(h[i] - msnr_hi[i]) <= 1.8 * atr
-                sweep_hi = h[i] > max(h[i - 5:i])
-                if near_msnr and sweep_hi and bear_engulf:
-                    sig = "SHORT"
-            if sig:
-                tr = simulate_trade_outcome(kl, i, sig, sl_mult=1.8, rr_ratio=2.5, max_hold=max_hold, min_sl_pct=min_sl)
-                if tr:
-                    tr["sym"] = sym; tr["score"] = body_cur / max(atr, 1e-12)
-                    out_events[s2_id].append(tr)
-                    cooldown[s2_id] = i + cd_bars
-
-        # ------------------------------------------------------------------
-        # S3: Order Flow 3-Lapis (LVN + Delta Outlier + FVG) searah HTF
-        # ------------------------------------------------------------------
-        if s3_id in out_events and i >= cooldown[s3_id] and in_session_filter(t[i], tf_mode, include_london_close=True) and tr_htf != 0:
-            d_win = delta_proxy[i - 20:i]
-            d_mean = sum(d_win) / 20.0
-            d_var = sum((x - d_mean) ** 2 for x in d_win) / 20.0
-            d_std = math.sqrt(d_var) if d_var > 0 else 0.0
-            z_delta = ((delta_proxy[i] - d_mean) / d_std) if d_std > 1e-12 else 0.0
-
-            bull_fvg = l[i] > h[i - 2] and c[i] > o[i]
-            bear_fvg = h[i] < l[i - 2] and c[i] < o[i]
-            sig = None
-            if tr_htf == 1 and z_delta >= 1.7 and bull_fvg and is_lvn_zone(h, l, c, v, i):
+        sig = None
+        if htf_trend[i] == 1 and l[i] < prev_lo and c[i] > prev_lo and buy_press >= 0.60 and vol_ratio >= 1.25:
+            if is_lvn_zone(h, l, c, v, i):
                 sig = "LONG"
-            elif tr_htf == -1 and z_delta <= -1.7 and bear_fvg and is_lvn_zone(h, l, c, v, i):
+        elif htf_trend[i] == -1 and h[i] > prev_hi and c[i] < prev_hi and buy_press <= 0.40 and vol_ratio >= 1.25:
+            if is_lvn_zone(h, l, c, v, i):
                 sig = "SHORT"
-            if sig:
-                tr = simulate_trade_outcome(kl, i, sig, sl_mult=1.8, rr_ratio=2.2, max_hold=max_hold, min_sl_pct=min_sl)
-                if tr:
-                    tr["sym"] = sym; tr["score"] = abs(z_delta)
-                    out_events[s3_id].append(tr)
-                    cooldown[s3_id] = i + cd_bars
+        if sig:
+            tr = simulate_trade_outcome(kl_1h, i, sig, sl_mult=1.8, rr_ratio=2.2, max_hold=48, min_sl_pct=0.010)
+            if tr:
+                tr["sym"] = sym
+                tr["score"] = vol_ratio
+                tr["src"] = "S1_1H"
+                events.append(tr)
+                cooldown = i + 4
+    return events
 
-        # ------------------------------------------------------------------
-        # S4: 3 EMA (8/21/125) Pullback + ADX Guard searah HTF
-        # ------------------------------------------------------------------
-        if s4_id in out_events and i >= cooldown[s4_id] and in_session_filter(t[i], tf_mode) and tr_htf != 0 and adx >= 20.0:
-            sig = None
-            if tr_htf == 1 and c[i] > e125 and e8 > e21 > e125:
-                if l[i] <= e21 * 1.003 and c[i] > e8 and c[i] > o[i]:
-                    sig = "LONG"
-            elif tr_htf == -1 and c[i] < e125 and e8 < e21 < e125:
-                if h[i] >= e21 * 0.997 and c[i] < e8 and c[i] < o[i]:
-                    sig = "SHORT"
-            if sig:
-                tr = simulate_trade_outcome(kl, i, sig, sl_mult=1.8, rr_ratio=2.0, max_hold=max_hold, min_sl_pct=min_sl)
-                if tr:
-                    tr["sym"] = sym; tr["score"] = adx
-                    out_events[s4_id].append(tr)
-                    cooldown[s4_id] = i + cd_bars
 
-        # ------------------------------------------------------------------
-        # S5A_1H / S5B_1H: US Market Open 1H Breakout (Force Flat 15:00 ET)
-        # ------------------------------------------------------------------
-        s5_1h_key = "S5B_1H" if "S5B_1H" in out_events else ("S5A_1H" if "S5A_1H" in out_events else None)
-        if tf_mode == "1H" and s5_1h_key is not None:
-            ny_dt = to_ny_dt(t[i])
-            if is_us_equity_day(ny_dt):
-                d_str = ny_dt.strftime("%Y-%m-%d")
-                if d_str != orb_date:
-                    orb_date = d_str
-                    orb_hi = orb_lo = None
-                    orb_traded = False
-                if ny_dt.hour == 9:
-                    orb_hi, orb_lo = h[i], l[i]
-                elif 10 <= ny_dt.hour <= 13 and (not orb_traded) and orb_hi is not None and i >= cooldown[s5_1h_key]:
-                    sig = None
-                    if tr_htf == 1 and c[i] > orb_hi and vol_ratio >= 1.2 and buy_press >= 0.58:
-                        sig = "LONG"
-                    elif tr_htf == -1 and s5_1h_key == "S5A_1H" and c[i] < orb_lo and vol_ratio >= 1.2 and buy_press <= 0.42:
-                        sig = "SHORT"
-                    if sig:
-                        tr = simulate_trade_outcome(
-                            kl, i, sig, sl_mult=1.6, rr_ratio=2.2, max_hold=8,
-                            min_sl_pct=0.008, force_flat_ny_hm=(15, 0)
-                        )
-                        if tr:
-                            tr["sym"] = sym; tr["score"] = vol_ratio
-                            out_events[s5_1h_key].append(tr)
-                            orb_traded = True
-                            cooldown[s5_1h_key] = i + 4
+def process_symbol_s2_4h(sym, kl_4h, kl_1d, eval_start_ms, screen_metrics_4h):
+    """Ekstrak sinyal S2 [4H] (Alchemist) + simpan metrik kausal untuk Dynamic Screener 4H."""
+    t, o, h, l, c, v = kl_4h["t"], kl_4h["o"], kl_4h["h"], kl_4h["l"], kl_4h["c"], kl_4h["v"]
+    n = len(t)
+    kl_4h["atr14"] = calc_atr(h, l, c, 14)
+    htf_trend, htf_adx, msnr_hi, msnr_lo = align_htf_closed_to_ltf(t, kl_1d, 86_400_000)
 
-        # ------------------------------------------------------------------
-        # S5B_4H: Swing Koin Saham AS 4H (Hari Bursa Aktif, Force Flat Jumat)
-        # ------------------------------------------------------------------
-        if tf_mode == "4H" and "S5B_4H" in out_events and i >= cooldown["S5B_4H"]:
-            ny_dt = to_ny_dt(t[i])
-            if is_us_equity_day(ny_dt) and ny_dt.weekday() < 4 and 8 <= ny_dt.hour <= 16:
-                if tr_htf == 1 and c[i] > e21 and l[i] <= e21 * 1.005 and c[i] > o[i] and buy_press >= 0.55:
-                    tr = simulate_trade_outcome(
-                        kl, i, "LONG", sl_mult=1.8, rr_ratio=2.2, max_hold=18,
-                        min_sl_pct=0.012, force_flat_friday=True
-                    )
-                    if tr:
-                        tr["sym"] = sym; tr["score"] = vol_ratio
-                        out_events["S5B_4H"].append(tr)
-                        cooldown["S5B_4H"] = i + 3
+    qvol = [c[i] * v[i] for i in range(n)]
+    pref_qv = [0.0] * (n + 1)
+    for i in range(n):
+        pref_qv[i + 1] = pref_qv[i] + qvol[i]
 
-    return out_events
+    events = []
+    cooldown = 0
+    for i in range(30, n - 2):
+        ts = t[i]
+        if ts < eval_start_ms:
+            continue
+        atr = kl_4h["atr14"][i]
+        if atr is None or c[i] <= 0:
+            continue
+
+        # Catat metrik screening pada sesi aktif 4H (rolling 6 bar = 24H)
+        if in_session_filter(ts, "4H"):
+            qv_24h = pref_qv[i + 1] - pref_qv[max(0, i + 1 - 6)]
+            atr_pct = atr / c[i]
+            screen_metrics_4h.setdefault(ts, []).append((sym, qv_24h, htf_adx[i], _healthy_vol_score(atr_pct)))
+
+        if i < cooldown or (not in_session_filter(ts, "4H")) or htf_trend[i] == 0:
+            continue
+
+        body_cur = abs(c[i] - o[i])
+        body_prev = abs(c[i - 1] - o[i - 1])
+        bull_engulf = (c[i] > o[i]) and (c[i - 1] < o[i - 1]) and (body_cur > body_prev * 1.05)
+        bear_engulf = (c[i] < o[i]) and (c[i - 1] > o[i - 1]) and (body_cur > body_prev * 1.05)
+
+        sig = None
+        if htf_trend[i] == 1 and msnr_lo[i] is not None:
+            near_msnr = abs(l[i] - msnr_lo[i]) <= 1.8 * atr
+            sweep_lo = l[i] < min(l[i - 5:i])
+            if near_msnr and sweep_lo and bull_engulf:
+                sig = "LONG"
+        elif htf_trend[i] == -1 and msnr_hi[i] is not None:
+            near_msnr = abs(h[i] - msnr_hi[i]) <= 1.8 * atr
+            sweep_hi = h[i] > max(h[i - 5:i])
+            if near_msnr and sweep_hi and bear_engulf:
+                sig = "SHORT"
+
+        if sig:
+            tr = simulate_trade_outcome(kl_4h, i, sig, sl_mult=1.8, rr_ratio=2.5, max_hold=30, min_sl_pct=0.015)
+            if tr:
+                tr["sym"] = sym
+                tr["score"] = body_cur / max(atr, 1e-12)
+                tr["src"] = "S2_4H"
+                events.append(tr)
+                cooldown = i + 2
+    return events
+
+
+def build_dynamic_top_k_map(screen_metrics_by_ts, top_k=10):
+    """
+    Untuk setiap timestamp eksekusi `ts`, hitung peringkat kausal Top K koin terbaik
+    (45% Quote Volume 24H + 35% HTF ADX + 20% Volatilitas Sehat).
+    """
+    top_k_map = {}
+    for ts, rows in screen_metrics_by_ts.items():
+        m = len(rows)
+        if m <= top_k:
+            top_k_map[ts] = {r[0] for r in rows}
+            continue
+        # Rank-percentile normalization (tahan outlier volume BTC vs altcoin/meme)
+        by_qv = sorted(range(m), key=lambda idx: rows[idx][1])
+        by_adx = sorted(range(m), key=lambda idx: rows[idx][2])
+        by_vol = sorted(range(m), key=lambda idx: rows[idx][3])
+
+        scores = [0.0] * m
+        denom = float(max(1, m - 1))
+        for rank, idx in enumerate(by_qv):
+            scores[idx] += 0.45 * (rank / denom)
+        for rank, idx in enumerate(by_adx):
+            scores[idx] += 0.35 * (rank / denom)
+        for rank, idx in enumerate(by_vol):
+            scores[idx] += 0.20 * (rank / denom)
+
+        ranked = sorted(range(m), key=lambda idx: -scores[idx])
+        top_k_map[ts] = {rows[idx][0] for idx in ranked[:top_k]}
+    return top_k_map
 
 
 # ==============================================================================
-# ENGINE SIMULASI PORTOFOLIO & 4 METODE VALIDASI (IDENTIK DENGAN BACKTEST_APEX)
+# ENGINE SIMULASI PORTOFOLIO & 4 METODE VALIDASI (IDENTIK BACKTEST_APEX)
 # ==============================================================================
 
-def run_sim_events(events_list, specs, start_ms, end_ms, eff_leverage=LEVERAGE):
+def run_sim_events(events_list, specs, start_ms, end_ms):
     eq, peak, max_dd = INIT_CAP, INIT_CAP, 0.0
     max_sl, cur_sl = 0, 0
     trades_log, ret_fracs = [], []
@@ -690,14 +598,14 @@ def run_sim_events(events_list, specs, start_ms, end_ms, eff_leverage=LEVERAGE):
             sym = ev["sym"]
             if sym in open_syms:
                 continue
-            sp = specs.get(sym, {"min_qty": 0.0, "min_notional": MIN_ORDER_USD, "max_lev": eff_leverage})
-            lev_use = min(eff_leverage, sp["max_lev"])
+            sp = specs.get(sym, {"min_qty": 0.0, "min_notional": MIN_ORDER_USD, "max_lev": 25})
+            lev_use = min(LEVERAGE, sp["max_lev"])
             max_not = (eq_snap / float(base_slots)) * 0.95 * float(lev_use)
             coin_min = max(sp["min_notional"], sp["min_qty"] * ev["entry"])
             if max_not < coin_min:
                 continue
 
-            sl_pct = max(ev["sl_dist"] / ev["entry"], 0.006)
+            sl_pct = max(ev["sl_dist"] / ev["entry"], 0.008)
             notional = max(coin_min, min((eq_snap * RISK_PCT * risk_mult) / sl_pct, max_not))
             used_margin = notional / float(lev_use)
             pnl_usd = max(-used_margin, (notional * ev["pnl_pct"]) - (notional * ev["fee"]))
@@ -777,21 +685,20 @@ def run_mc_full(ret_fracs, n_runs=2000, seed=42):
     }
 
 
-def evaluate_4_tests(strat, events_list, specs, start_ms, end_ms):
+def evaluate_row(label, events_list, specs, start_ms, end_ms):
     day_ms = 86_400_000
     mid_ms = start_ms + (end_ms - start_ms) // 2
-    lev = strat["lev"]
 
-    r1 = run_sim_events(events_list, specs, start_ms, mid_ms, lev)
-    r2 = run_sim_events(events_list, specs, mid_ms, end_ms, lev)
-    rf = run_sim_events(events_list, specs, start_ms, end_ms, lev)
+    r1 = run_sim_events(events_list, specs, start_ms, mid_ms)
+    r2 = run_sim_events(events_list, specs, mid_ms, end_ms)
+    rf = run_sim_events(events_list, specs, start_ms, end_ms)
 
     n_m = max(1, int((end_ms - start_ms) // (30 * day_ms)))
     wf_pos = 0
     for m in range(n_m):
         qs = start_ms + m * 30 * day_ms
         qe = min(end_ms, qs + 30 * day_ms)
-        if run_sim_events(events_list, specs, qs, qe, lev)["growth"] > 0:
+        if run_sim_events(events_list, specs, qs, qe)["growth"] > 0:
             wf_pos += 1
 
     span_roll = max(1, (end_ms - 60 * day_ms) - start_ms)
@@ -799,7 +706,7 @@ def evaluate_4_tests(strat, events_list, specs, start_ms, end_ms):
     for k in range(12):
         rs = start_ms + int(span_roll * k / 11.0)
         re = min(end_ms, rs + 60 * day_ms)
-        rr = run_sim_events(events_list, specs, rs, re, lev)
+        rr = run_sim_events(events_list, specs, rs, re)
         r_gs.append(rr["growth"])
         r_dds.append(rr["max_dd"])
     r_gs.sort()
@@ -810,7 +717,7 @@ def evaluate_4_tests(strat, events_list, specs, start_ms, end_ms):
     mc = run_mc_full(rf["ret_fracs"], n_runs=MC_RUNS)
 
     return (
-        f"| **{strat['label']}** | `{r1['growth']:+.1f}%` | `{r2['growth']:+.1f}%` | "
+        f"| **{label}** | `{r1['growth']:+.1f}%` | `{r2['growth']:+.1f}%` | "
         f"**${rf['eq']:.2f} ({rf['growth']:+.1f}%)** | "
         f"{rf['tot']} (`{rf['trd_wk']:.2f}/mgg`) | "
         f"**`${rf['avg_pnl']:+.2f}`** (`+${rf['avg_w']:.2f} / -${rf['avg_l']:.2f}`) | "
@@ -821,25 +728,24 @@ def evaluate_4_tests(strat, events_list, specs, start_ms, end_ms):
 
 
 # ==============================================================================
-# MODE SELF-TEST OFFLINE (NATIVE 1H, 4H, 1D — TANPA BREAKEVEN)
+# MODE SELF-TEST OFFLINE (VERIFIKASI U1 vs U2 & KOIN BARU)
 # ==============================================================================
 
-def _gen_synthetic_series(start_ms, bar_ms, n_bars, seed=7, base_px=100.0):
+def _gen_synthetic_1h(start_ms, n_bars, seed=7, base_px=100.0, vol_scale=1.0):
     rng = random.Random(seed)
     t, o, h, l, c, v = [], [], [], [], [], []
     px = base_px
     drift = 0.0
-    scale = math.sqrt(bar_ms / 3_600_000.0)
     for i in range(n_bars):
-        ts = start_ms + i * bar_ms
-        if i % max(20, int(120 / scale)) == 0:
-            drift = rng.uniform(-0.0012, 0.0015) * scale
-        step = drift + rng.gauss(0, 0.0075 * scale)
+        ts = start_ms + i * 3_600_000
+        if i % 120 == 0:
+            drift = rng.uniform(-0.0012, 0.0014) * vol_scale
+        step = drift + rng.gauss(0, 0.0075 * vol_scale)
         op = px
-        cl = max(1.0, op * (1.0 + step))
-        hi = max(op, cl) * (1.0 + abs(rng.gauss(0, 0.005 * scale)))
-        lo = min(op, cl) * (1.0 - abs(rng.gauss(0, 0.005 * scale)))
-        vol = rng.uniform(200, 500) * (2.2 if abs(step) > 0.012 * scale else 1.0)
+        cl = max(0.01, op * (1.0 + step))
+        hi = max(op, cl) * (1.0 + abs(rng.gauss(0, 0.005 * vol_scale)))
+        lo = min(op, cl) * (1.0 - abs(rng.gauss(0, 0.005 * vol_scale)))
+        vol = rng.uniform(500, 1500) * (2.2 if abs(step) > 0.012 else 1.0)
         t.append(ts); o.append(op); h.append(hi); l.append(lo); c.append(cl); v.append(vol)
         px = cl
     return {"t": t, "o": o, "h": h, "l": l, "c": c, "v": v}
@@ -869,47 +775,55 @@ def _agg_bars(kl, bucket_ms):
 
 
 def run_self_test():
-    print("🧪 SELF-TEST OFFLINE KOMPARASI 1H vs 4H (TANPA BREAKEVEN • 180 HARI)...")
+    print("🧪 SELF-TEST OFFLINE: SKENARIO 1 (TOP 20) vs SKENARIO 2 (DYNAMIC TOP 10 SCREENER)...")
     end_ms = int(datetime(2026, 12, 30, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
     days = 180
     start_ms = end_ms - days * 86_400_000
     warmup_ms = start_ms - 90 * 86_400_000
-    n_1h = (days + 90) * 24
 
-    all_events = {s["id"]: [] for s in STRATEGIES}
-    specs = {}
+    # 12 koin: 6 likuid penuh + 6 meme/koin baru (sebagian baru listing di tengah periode!)
+    pool = [f"TOP{i}USDT" for i in range(1, 7)] + [f"MEME{i}USDT" for i in range(1, 7)]
+    top_set = set(pool[:6])
+    specs = {s: {"min_qty": 0.001, "min_notional": 5.0, "max_lev": 25} for s in pool}
 
-    for idx, sym in enumerate(["BTCUSDT", "ETHUSDT", "SOLUSDT"]):
-        specs[sym] = {"min_qty": 0.001, "min_notional": 5.0, "max_lev": 25}
-        kl_1h = _gen_synthetic_series(warmup_ms, 3_600_000, n_1h, seed=300 + idx, base_px=100.0 * (idx + 1))
+    all_s1, all_s2 = [], []
+    sm_1h, sm_4h = {}, {}
+
+    for idx, sym in enumerate(pool):
+        # Simulasikan 3 koin baru yang hanya punya 100 hari data
+        coin_start = (end_ms - 100 * 86_400_000) if idx >= 9 else warmup_ms
+        n_bars = int((end_ms - coin_start) / 3_600_000)
+        kl_1h = _gen_synthetic_1h(coin_start, n_bars, seed=500 + idx, base_px=50.0 + idx * 10, vol_scale=(1.4 if idx >= 6 else 1.0))
         kl_4h = _agg_bars(kl_1h, 14_400_000)
         kl_1d = _agg_bars(kl_4h, 86_400_000)
+        all_s1.extend(process_symbol_s1_1h(sym, kl_1h, kl_4h, start_ms, sm_1h))
+        all_s2.extend(process_symbol_s2_4h(sym, kl_4h, kl_1d, start_ms, sm_4h))
 
-        ev1 = extract_signals_tf(sym, kl_1h, kl_4h, 14_400_000, "1H", ["S1_1H", "S2_1H", "S3_1H", "S4_1H", "S5A_1H"], start_ms)
-        ev4 = extract_signals_tf(sym, kl_4h, kl_1d, 86_400_000, "4H", ["S1_4H", "S2_4H", "S3_4H", "S4_4H"], start_ms)
-        for k, vals in {**ev1, **ev4}.items():
-            all_events[k].extend(vals)
+    dyn_1h = build_dynamic_top_k_map(sm_1h, top_k=4)
+    dyn_4h = build_dynamic_top_k_map(sm_4h, top_k=4)
 
-    for idx, sym in enumerate(["NVDAXUSDT", "TSLAXUSDT"]):
-        specs[sym] = {"min_qty": 0.001, "min_notional": 5.0, "max_lev": 1}
-        kl_1h = _gen_synthetic_series(warmup_ms, 3_600_000, n_1h, seed=400 + idx, base_px=150.0)
-        kl_4h = _agg_bars(kl_1h, 14_400_000)
-        kl_1d = _agg_bars(kl_4h, 86_400_000)
+    u1_s1 = [e for e in all_s1 if e["sym"] in top_set]
+    u1_s2 = [e for e in all_s2 if e["sym"] in top_set]
+    u2_s1 = [e for e in all_s1 if e["sym"] in dyn_1h.get(e["ts_sig"], set())]
+    u2_s2 = [e for e in all_s2 if e["sym"] in dyn_4h.get(e["ts_sig"], set())]
 
-        ev1 = extract_signals_tf(sym, kl_1h, kl_4h, 14_400_000, "1H", ["S5B_1H"], start_ms)
-        ev4 = extract_signals_tf(sym, kl_4h, kl_1d, 86_400_000, "4H", ["S5B_4H"], start_ms)
-        all_events["S5B_1H"].extend(ev1["S5B_1H"])
-        all_events["S5B_4H"].extend(ev4["S5B_4H"])
-
-    print("| Strategi (1H vs 4H • No BE) | Paruh 1 OOS | Paruh 2 IS | Full (Saldo / Growth) | Trd (Trd/Mgg) | Avg PnL/Trd (W / L) | WR / PF / MaxSL / DD | WF 30H | Roll 12x60H | MC 2000x |")
+    rows = [
+        ("U1 [Top Likuid] S1 [1H] ICT+OF", u1_s1),
+        ("U1 [Top Likuid] S2 [4H] Alchemist", u1_s2),
+        ("U1 [Top Likuid] GABUNGAN S1+S2", u1_s1 + u1_s2),
+        ("U2 [Dynamic Top K] S1 [1H] ICT+OF", u2_s1),
+        ("U2 [Dynamic Top K] S2 [4H] Alchemist", u2_s2),
+        ("U2 [Dynamic Top K] GABUNGAN S1+S2", u2_s1 + u2_s2),
+    ]
+    print("| Skenario & Strategi | Paruh 1 OOS | Paruh 2 IS | Full (Saldo / Growth) | Trd (Trd/Mgg) | Avg PnL/Trd (W / L) | WR / PF / MaxSL / DD | WF 30H | Roll 12x60H | MC 2000x |")
     print("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
-    for st in STRATEGIES:
-        print(evaluate_4_tests(st, all_events[st["id"]], specs, start_ms, end_ms))
-    print("✅ SELF-TEST 1H vs 4H SELESAI TANPA ERROR.")
+    for lbl, evs in rows:
+        print(evaluate_row(lbl, evs, specs, start_ms, end_ms))
+    print("✅ SELF-TEST U1 vs U2 SELESAI TANPA ERROR.")
 
 
 # ==============================================================================
-# MAIN RUNNER (GITHUB ACTIONS)
+# MAIN RUNNER (GITHUB ACTIONS — 730 HARI)
 # ==============================================================================
 
 def main():
@@ -919,61 +833,60 @@ def main():
 
     end_ms = int(time.time() * 1000)
     start_ms = end_ms - SCAN_DAYS * 86_400_000
-    print(f"🔎 BACKTEST KOMPARASI NATIVE 1H vs 4H (NO BREAKEVEN • {SCAN_DAYS} HARI • MODAL ${INIT_CAP:.2f})...")
+    print(f"🔎 BACKTEST FINALIS {SCAN_DAYS} HARI: U1 (TOP {TOP_LIQUID_N}) vs U2 (DYNAMIC TOP {SCREEN_TOP_K} / POOL {SCAN_POOL_N})...")
 
-    specs = fetch_specs(CRYPTO_SYMS, category="linear")
-    stock_map = discover_stock_tokens()
-    if stock_map:
-        print(f"  🏦 Koin Saham AS terdeteksi di Bybit: {list(stock_map.keys())}")
-        for cat in ("spot", "linear"):
-            c_syms = [s for s, c in stock_map.items() if c == cat]
-            if c_syms:
-                specs.update(fetch_specs(c_syms, category=cat))
-    else:
-        print("  ℹ️ Tidak ada koin saham AS (*XUSDT/*ONUSDT) aktif di endpoint Bybit saat ini.")
+    pool = fetch_broad_pool(pool_n=SCAN_POOL_N, min_turnover=3_000_000.0)
+    top_liquid_set = set(pool[:TOP_LIQUID_N])
+    print(f"  ✅ Pool aktif: {len(pool)} koin (Top {TOP_LIQUID_N} Likuid + {max(0, len(pool)-TOP_LIQUID_N)} altcoin/meme/koin baru).")
+    specs = fetch_specs(pool)
 
-    all_events = {s["id"]: [] for s in STRATEGIES}
+    all_s1, all_s2 = [], []
+    screen_metrics_1h, screen_metrics_4h = {}, {}
+    loaded_count = 0
 
-    for idx, sym in enumerate(CRYPTO_SYMS, 1):
-        print(f"  ⬇️ Fetch Native 1H + 4H + 1D [{idx}/{len(CRYPTO_SYMS)}] {sym}...")
-        kl_1h = fetch_kline_native(sym, "60",  3_600_000,  start_ms, end_ms, warmup_days=30, category="linear")
-        kl_4h = fetch_kline_native(sym, "240", 14_400_000, start_ms, end_ms, warmup_days=60, category="linear")
-        kl_1d = fetch_kline_native(sym, "D",   86_400_000, start_ms, end_ms, warmup_days=120, category="linear")
+    for idx, sym in enumerate(pool, 1):
+        if idx % 10 == 0 or idx == 1 or idx == len(pool):
+            print(f"  ⬇️ Fetch Native 1H + 4H + 1D [{idx}/{len(pool)}] {sym}...")
+        kl_1h = fetch_kline_native(sym, "60",  3_600_000,  start_ms, end_ms, warmup_days=30,  min_bars=120)
+        kl_4h = fetch_kline_native(sym, "240", 14_400_000, start_ms, end_ms, warmup_days=60,  min_bars=60)
+        kl_1d = fetch_kline_native(sym, "D",   86_400_000, start_ms, end_ms, warmup_days=120, min_bars=55)
+
         if kl_1h and kl_4h:
-            ev1 = extract_signals_tf(sym, kl_1h, kl_4h, 14_400_000, "1H", ["S1_1H", "S2_1H", "S3_1H", "S4_1H", "S5A_1H"], start_ms)
-            for k, vals in ev1.items():
-                all_events[k].extend(vals)
+            all_s1.extend(process_symbol_s1_1h(sym, kl_1h, kl_4h, start_ms, screen_metrics_1h))
+            loaded_count += 1
         if kl_4h and kl_1d:
-            ev4 = extract_signals_tf(sym, kl_4h, kl_1d, 86_400_000, "4H", ["S1_4H", "S2_4H", "S3_4H", "S4_4H"], start_ms)
-            for k, vals in ev4.items():
-                all_events[k].extend(vals)
+            all_s2.extend(process_symbol_s2_4h(sym, kl_4h, kl_1d, start_ms, screen_metrics_4h))
 
-    for sym, cat in stock_map.items():
-        print(f"  ⬇️ Fetch Native 1H + 4H + 1D Koin Saham AS {sym} ({cat})...")
-        kl_1h = fetch_kline_native(sym, "60",  3_600_000,  start_ms, end_ms, warmup_days=30, category=cat)
-        kl_4h = fetch_kline_native(sym, "240", 14_400_000, start_ms, end_ms, warmup_days=60, category=cat)
-        kl_1d = fetch_kline_native(sym, "D",   86_400_000, start_ms, end_ms, warmup_days=120, category=cat)
-        if kl_1h and kl_4h:
-            ev1 = extract_signals_tf(sym, kl_1h, kl_4h, 14_400_000, "1H", ["S5B_1H"], start_ms)
-            all_events["S5B_1H"].extend(ev1["S5B_1H"])
-        if kl_4h and kl_1d:
-            ev4 = extract_signals_tf(sym, kl_4h, kl_1d, 86_400_000, "4H", ["S5B_4H"], start_ms)
-            all_events["S5B_4H"].extend(ev4["S5B_4H"])
+    print(f"  🧠 Menghitung Dynamic Screener Top {SCREEN_TOP_K} kausal per timestamp eksekusi...")
+    dyn_top_1h = build_dynamic_top_k_map(screen_metrics_1h, top_k=SCREEN_TOP_K)
+    dyn_top_4h = build_dynamic_top_k_map(screen_metrics_4h, top_k=SCREEN_TOP_K)
+
+    # Filter event untuk Skenario 1 (Static Top 20 Likuid) vs Skenario 2 (Dynamic Top 10 Screener)
+    u1_s1 = [e for e in all_s1 if e["sym"] in top_liquid_set]
+    u1_s2 = [e for e in all_s2 if e["sym"] in top_liquid_set]
+    u2_s1 = [e for e in all_s1 if e["sym"] in dyn_top_1h.get(e["ts_sig"], set())]
+    u2_s2 = [e for e in all_s2 if e["sym"] in dyn_top_4h.get(e["ts_sig"], set())]
+
+    comparisons = [
+        (f"U1 (Top {TOP_LIQUID_N} Likuid) — S1 [1H] ICT+Sweep+OF",   u1_s1),
+        (f"U1 (Top {TOP_LIQUID_N} Likuid) — S2 [4H] Alchemist",      u1_s2),
+        (f"U1 (Top {TOP_LIQUID_N} Likuid) — GABUNGAN S1 [1H]+S2 [4H]", u1_s1 + u1_s2),
+        (f"U2 (Screen Top {SCREEN_TOP_K}/{len(pool)}) — S1 [1H] ICT+Sweep+OF",   u2_s1),
+        (f"U2 (Screen Top {SCREEN_TOP_K}/{len(pool)}) — S2 [4H] Alchemist",      u2_s2),
+        (f"U2 (Screen Top {SCREEN_TOP_K}/{len(pool)}) — GABUNGAN S1 [1H]+S2 [4H]", u2_s1 + u2_s2),
+    ]
 
     lines = [
-        f"## 🔎 HASIL BACKTEST KOMPARASI NATIVE 1H vs 4H (TANPA BREAKEVEN • {SCAN_DAYS} HARI)",
-        f"- **Rentang Data:** `{fmt_date(start_ms)}` s/d `{fmt_date(end_ms)}` (`{SCAN_DAYS}` Hari) | **Modal Awal:** `${INIT_CAP:.2f}` | **Risk/Trade:** `{RISK_PCT*100:.1f}%` | **Daily Cap:** `-{DAILY_LOSS_CAP_PCT*100:.1f}%` | **Breakeven Lock:** `OFF`",
-        f"- **Koin Kripto ({len(CRYPTO_SYMS)}):** `{', '.join(CRYPTO_SYMS)}` | **Koin Saham AS ({len(stock_map)}):** `{', '.join(stock_map.keys()) if stock_map else 'Tidak tersedia'}`",
+        f"## 🏆 UJI KETAHANAN {SCAN_DAYS} HARI: TOP {TOP_LIQUID_N} LIKUID vs DYNAMIC SCREENING TOP {SCREEN_TOP_K} (NO BREAKEVEN)",
+        f"- **Rentang Data:** `{fmt_date(start_ms)}` s/d `{fmt_date(end_ms)}` (`{SCAN_DAYS}` Hari) | **Modal:** `${INIT_CAP:.2f}` | **Lev:** `{LEVERAGE}x` | **Risk:** `{RISK_PCT*100:.1f}%` | **Daily Cap:** `-{DAILY_LOSS_CAP_PCT*100:.1f}%` | **Max Slot:** `{MAX_SLOTS_100}`",
+        f"- **Pool Screener:** `{len(pool)}` koin aktif (`{loaded_count}` punya data cukup, termasuk meme, altcoin, & koin baru) | **Top {TOP_LIQUID_N} Likuid:** `{', '.join(pool[:TOP_LIQUID_N])}`",
         "",
-        "| Strategi (Native 1H vs 4H • No BE) | Paruh 1 OOS | Paruh 2 IS | Full (Saldo / Growth) | Trd (Trd/Mgg) | Avg PnL/Trd (W / L) | WR / PF / MaxSL / DD | WF 30H | Roll 12x60H (Pos / Med / WorstDD) | MC 2000x (Prob / P5 / Med / DD95 / DD>=50%) |",
+        "| Skenario & Strategi Finalis | Paruh 1 OOS | Paruh 2 IS | Full (Saldo / Growth) | Trd (Trd/Mgg) | Avg PnL/Trd (W / L) | WR / PF / MaxSL / DD | WF 30H | Roll 12x60H (Pos / Med / WorstDD) | MC 2000x (Prob / P5 / Med / DD95 / DD>=50%) |",
         "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
 
-    for st in STRATEGIES:
-        if st["universe"] == "stock" and not stock_map:
-            lines.append(f"| **{st['label']}** | `N/A` | `N/A` | `Ticker belum tersedia` | 0 | - | - | - | - | - |")
-            continue
-        lines.append(evaluate_4_tests(st, all_events[st["id"]], specs, start_ms, end_ms))
+    for lbl, evs in comparisons:
+        lines.append(evaluate_row(lbl, evs, specs, start_ms, end_ms))
 
     report = "\n".join(lines)
     print("\n" + report)
