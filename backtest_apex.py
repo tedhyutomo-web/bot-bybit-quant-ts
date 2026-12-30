@@ -8,99 +8,93 @@ import urllib.request
 from datetime import datetime, timezone
 
 # ==============================================================================
-# BACKTEST EARLY BREAKOUT + ASYMMETRIC TRAILING STOP (4H & 1H) — BYBIT LINEAR
+# STRESS TEST B3 (1H EARLY BREAKOUT + 4H BIAS) — 730 HARI (2 TAHUN) + SLIPPAGE
 # ==============================================================================
-# Filosofi Anti-Late-Stage Trend (Zero External Dependencies):
-#   - Alih-alih mengejar tren yang sudah matang (4H+1H+15m semua terkonfirmasi),
-#     strategi ini masuk tepat di AWAL ekspansi keluar dari fase kompresi
-#     (BB/KC Squeeze atau BB-Width sempit -> Donchian Breakout + lonjakan RVOL).
-#   - SL cukup lega (2.0x ATR) agar kebal wick stop-hunt 1H/4H.
-#   - Exit Asimetris: TANPA TP tetap yang memotong tren besar—gunakan
-#     Chandelier Trailing Stop berbasis ATR agar 1 tren besar (+3R s/d +8R)
-#     mampu menutup beberapa kali SL kecil (-1R) di fase chop.
+# Tujuan Stress Test:
+#   Memvalidasi apakah edge B3 (+320.8%, PF 1.27, MC 94.2% pada uji 365H) tetap
+#   kokoh selama 2 TAHUN PENUH (730 Hari) ketika diberi friksi ekstrem (Non-VIP
+#   Taker 0.055%/sisi + Slippage 0.050%/sisi = 0.210% round-trip!) sekaligus
+#   menemukan setelan Risk & Max Slot terbaik agar Max DD turun di bawah 20%.
 #
-# 3 Varian yang Diadu (Modal $100 | Lev 5x | Risk 4% | Max 4 Slot):
-#   B1. 4H Early Breakout Pure Runner : Donchian-20 + Kompresi | Trail 2.5x ATR
-#   B2. 4H Breakout + Partial 40%@2R  : Kunci 40% di +2R (Maker) + Trail 2.2x ATR
-#   B3. 1H Early Breakout (Bias 4H)   : Donchian-24 1H + Bias EMA100 4H | Trail 2.8x ATR
+# 4 Profil Stress Test yang Diadu (Modal $100 | Lev 5x):
+#   T1. B3 Baseline (Fee Only 0.11%)      : Risk 4.0% | Max 4 Slot | Pure Runner
+#   T2. B3 Stress Slippage (0.21% RT)     : Risk 4.0% | Max 4 Slot | Pure Runner
+#   T3. B3 Low-DD Tuning (0.21% RT)       : Risk 2.5% | Max 3 Slot | Pure Runner
+#   T4. B3 Safe-Compound (0.21% RT)       : Risk 2.0% | Max 3 Slot | Partial 30%@2R
 #
-# 4 Metode Validasi Penuh (Default 365 Hari / 1 Tahun):
-#   1. OOS vs IS    : Paruh 1 OOS (182H) vs Paruh 2 IS (182H) vs Full 365H
-#   2. Walk-Forward : Per 60 Hari (6 Blok x 2 Bulan)
-#   3. Rolling 12x  : 12 Titik Start x 90 Hari (Pos / Med / WorstDD)
+# 4 Metode Validasi Penuh (Default 730 Hari / 2 Tahun):
+#   1. OOS vs IS    : Tahun 1 OOS (365H) vs Tahun 2 IS (365H) vs Full 730H
+#   2. Walk-Forward : Per 60 Hari (12 Blok x 2 Bulan)
+#   3. Rolling 12x  : 12 Titik Start x 180 Hari (Pos / Med / WorstDD)
 #   4. Monte Carlo  : 2.000x (Order Shuffle + Bootstrap + P5 + DD>=50%)
 # ==============================================================================
 
 BYBIT_BASE = os.getenv("BYBIT_API_BASE", "https://api.bybit.com").rstrip("/")
 RELAY_SECRET = os.getenv("RELAY_SECRET", "").strip()
-SCAN_DAYS = int(os.getenv("SCAN_DAYS", "365"))
+SCAN_DAYS = int(os.getenv("SCAN_DAYS", "730"))
 SCAN_TOP_N = int(os.getenv("SCAN_TOP_N", "20"))
 MC_RUNS = int(os.getenv("MC_RUNS", "2000"))
 
 INIT_CAP = 100.00
-RISK_PCT = float(os.getenv("RISK_PCT", "0.04"))
 LEVERAGE = int(os.getenv("LEVERAGE", "5"))
-MAX_SLOTS_100 = 4
 MIN_ORDER_USD = 5.0
 
-# Biaya Realistis Bybit Non-VIP (Taker 0.055%/sisi, Maker 0.020%/sisi)
 FEE_MAKER_SIDE = 0.00020
 FEE_TAKER_SIDE = 0.00055
+STRESS_SLIP_SIDE = float(os.getenv("STRESS_SLIP_SIDE", "0.00050"))  # +0.05%/sisi
 
-STRATEGIES = [
+PROFILES = [
     {
-        "id": "B1",
-        "label": "B1. 4H Early Breakout Pure Runner (Trail 2.5x)",
-        "tf": "240",
-        "dc_len": 20,
-        "rvol_min": 1.4,
-        "body_min": 0.45,
-        "sl_atr_mult": 2.0,
-        "trail_atr_mult": 2.5,
-        "trail_activate_r": 1.2,
+        "id": "T1",
+        "label": "T1. B3 Baseline (Risk 4% | 4 Slot | Fee 0.11%)",
+        "risk_pct": 0.040,
+        "max_slots": 4,
+        "slip_side": 0.0,
         "partial_w": 0.0,
         "partial_r": 2.0,
-        "max_hold_bars": 90,   # 90 x 4H = 15 hari
-        "use_4h_bias": False,
     },
     {
-        "id": "B2",
-        "label": "B2. 4H Breakout + Partial 40%@2R (Trail 2.2x)",
-        "tf": "240",
-        "dc_len": 20,
-        "rvol_min": 1.4,
-        "body_min": 0.45,
-        "sl_atr_mult": 2.0,
-        "trail_atr_mult": 2.2,
-        "trail_activate_r": 1.5,
-        "partial_w": 0.40,
-        "partial_r": 2.0,
-        "max_hold_bars": 90,
-        "use_4h_bias": False,
-    },
-    {
-        "id": "B3",
-        "label": "B3. 1H Early Breakout + 4H Bias (Trail 2.8x)",
-        "tf": "60",
-        "dc_len": 24,
-        "rvol_min": 1.6,
-        "body_min": 0.50,
-        "sl_atr_mult": 2.0,
-        "trail_atr_mult": 2.8,
-        "trail_activate_r": 1.5,
+        "id": "T2",
+        "label": "T2. B3 Stress Slip (Risk 4% | 4 Slot | 0.21% RT)",
+        "risk_pct": 0.040,
+        "max_slots": 4,
+        "slip_side": STRESS_SLIP_SIDE,
         "partial_w": 0.0,
         "partial_r": 2.0,
-        "max_hold_bars": 120,  # 120 x 1H = 5 hari
-        "use_4h_bias": True,
+    },
+    {
+        "id": "T3",
+        "label": "T3. B3 Low-DD (Risk 2.5% | 3 Slot | 0.21% RT)",
+        "risk_pct": 0.025,
+        "max_slots": 3,
+        "slip_side": STRESS_SLIP_SIDE,
+        "partial_w": 0.0,
+        "partial_r": 2.0,
+    },
+    {
+        "id": "T4",
+        "label": "T4. B3 Safe (Risk 2% | 3 Slot | Part 30%@2R)",
+        "risk_pct": 0.020,
+        "max_slots": 3,
+        "slip_side": STRESS_SLIP_SIDE,
+        "partial_w": 0.30,
+        "partial_r": 2.0,
     },
 ]
 
+# Parameter Inti B3 (terkunci dari uji 365H agar bebas curve-fitting)
+B3_CFG = {
+    "dc_len": 24,
+    "rvol_min": 1.6,
+    "body_min": 0.50,
+    "sl_atr_mult": 2.0,
+    "trail_atr_mult": 2.8,
+    "trail_activate_r": 1.5,
+    "max_hold_bars": 120,
+}
+
 EXCLUDE_SYMS = {"USDCUSDT", "USDEUSDT", "FDUSDUSDT", "DAIUSDT", "TUSDUSDT", "PYUSDUSDT"}
 
-
-# ------------------------------------------------------------------------------
-# UTILITAS WAKTU, STATISTIK & API BYBIT
-# ------------------------------------------------------------------------------
 
 def fmt_date(ts_ms):
     return datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
@@ -117,7 +111,7 @@ def percentile(sorted_vals, p):
 
 
 def _headers():
-    h = {"Accept": "application/json", "User-Agent": "ApexEarlyBreakout/1.0"}
+    h = {"Accept": "application/json", "User-Agent": "ApexB3Stress730d/1.0"}
     if RELAY_SECRET:
         h["x-relay-secret"] = RELAY_SECRET
     return h
@@ -215,10 +209,6 @@ def fetch_klines_range(symbol, interval, start_ms, end_ms):
     }
 
 
-# ------------------------------------------------------------------------------
-# INDIKATOR KOMPRESI & BREAKOUT (ZERO EXTERNAL LIBS)
-# ------------------------------------------------------------------------------
-
 def calc_ema_series(values, period):
     n = len(values)
     out = [None] * n
@@ -250,7 +240,6 @@ def calc_atr_series(h, l, c, period=14):
 
 
 def calc_bb_width_series(c, period=20):
-    """Bollinger Band Width relatif terhadap SMA20 (semakin kecil = kompresi)."""
     n = len(c)
     out = [None] * n
     for i in range(period, n):
@@ -259,8 +248,7 @@ def calc_bb_width_series(c, period=20):
         if mean <= 1e-12:
             continue
         var = sum((x - mean) ** 2 for x in win) / float(period)
-        std = math.sqrt(max(0.0, var))
-        out[i] = (4.0 * std) / mean
+        out[i] = (4.0 * math.sqrt(max(0.0, var))) / mean
     return out
 
 
@@ -274,15 +262,13 @@ def calc_rvol_series(v, period=20):
 
 
 def build_4h_bias_map(kl_4h):
-    """Bias makro ringan 4H: harga vs EMA100 (Zero Look-Ahead, aktif setelah bar tutup)."""
     t, c = kl_4h["t"], kl_4h["c"]
     ema100 = calc_ema_series(c, 100)
     out = []
     for i in range(100, len(t)):
         if ema100[i] is None:
             continue
-        bias = "BULL" if c[i] > ema100[i] else "BEAR"
-        out.append((t[i] + 14_400_000, bias))
+        out.append((t[i] + 14_400_000, "BULL" if c[i] > ema100[i] else "BEAR"))
     return out
 
 
@@ -296,21 +282,20 @@ def lookup_bias_at(bias_map, ts_ms, ptr_hint=0):
     return "NEUTRAL", p
 
 
-# ------------------------------------------------------------------------------
-# SCANNER EARLY BREAKOUT + CHANDELIER TRAILING STOP
-# ------------------------------------------------------------------------------
-
-def scan_early_breakout(sym, kl, bias_4h_coin, bias_4h_btc, cfg):
-    t, o, h, l, c, v = kl["t"], kl["o"], kl["h"], kl["l"], kl["c"], kl["v"]
+def scan_b3_signals(sym, kl_1h, bias_4h_coin, bias_4h_btc, partial_w=0.0, partial_r=2.0, slip_side=0.0):
+    """Scan sinyal B3 (1H Early Breakout + 4H Bias) dengan opsi Partial & Slippage."""
+    t, o, h, l, c, v = kl_1h["t"], kl_1h["o"], kl_1h["h"], kl_1h["l"], kl_1h["c"], kl_1h["v"]
     n = len(t)
-    dc = cfg["dc_len"]
+    dc = B3_CFG["dc_len"]
     if n < 120:
         return []
 
-    ema100 = calc_ema_series(c, 100)
     atr14 = calc_atr_series(h, l, c, 14)
     bbw = calc_bb_width_series(c, 20)
     rvol = calc_rvol_series(v, 20)
+
+    taker_cost = FEE_TAKER_SIDE + slip_side
+    maker_cost = FEE_MAKER_SIDE
 
     signals = []
     ptr_c, ptr_b = 0, 0
@@ -319,30 +304,23 @@ def scan_early_breakout(sym, kl, bias_4h_coin, bias_4h_btc, cfg):
     for i in range(100, n - 2):
         if i < cooldown_until_idx:
             continue
-        if None in (ema100[i], atr14[i], bbw[i]):
+        if atr14[i] is None or bbw[i] is None:
             continue
-        if rvol[i] < cfg["rvol_min"]:
+        if rvol[i] < B3_CFG["rvol_min"]:
             continue
 
-        # 1. Syarat Kompresi (Early-Stage): minimal 1 dari 3 bar sebelum breakout
-        #    memiliki BB Width di persentil <= 40% dari 50 bar terakhir (baru bangun dari tidur)
         hist_bbw = [x for x in bbw[max(20, i - 50):i] if x is not None]
         if len(hist_bbw) < 20:
             continue
-        hist_bbw_sorted = sorted(hist_bbw)
-        p40_bbw = percentile(hist_bbw_sorted, 40)
-        had_compression = any(
-            (bbw[k] is not None and bbw[k] <= p40_bbw) for k in range(i - 3, i)
-        )
-        if not had_compression:
+        p40_bbw = percentile(sorted(hist_bbw), 40)
+        if not any((bbw[k] is not None and bbw[k] <= p40_bbw) for k in range(i - 3, i)):
             continue
 
-        # 2. Syarat Breakout Donchian + Candle Ekspansi Solid
         prev_hi = max(h[i - dc:i])
         prev_lo = min(l[i - dc:i])
         body = abs(c[i] - o[i])
         rng = max(1e-12, h[i] - l[i])
-        if (body / rng) < cfg["body_min"]:
+        if (body / rng) < B3_CFG["body_min"]:
             continue
 
         direction = None
@@ -353,23 +331,12 @@ def scan_early_breakout(sym, kl, bias_4h_coin, bias_4h_btc, cfg):
         if direction is None:
             continue
 
-        # 3. Filter Bias Makro Ringan (tidak melawan tren besar EMA100 & BTC 4H)
-        if cfg["use_4h_bias"]:
-            bc, ptr_c = lookup_bias_at(bias_4h_coin, t[i], ptr_c)
-            bb, ptr_b = lookup_bias_at(bias_4h_btc, t[i], ptr_b)
-            need = "BULL" if direction == "LONG" else "BEAR"
-            if bc != need or bb != need:
-                continue
-        else:
-            if direction == "LONG" and c[i] < ema100[i]:
-                continue
-            if direction == "SHORT" and c[i] > ema100[i]:
-                continue
-            bb, ptr_b = lookup_bias_at(bias_4h_btc, t[i], ptr_b)
-            if (direction == "LONG" and bb == "BEAR") or (direction == "SHORT" and bb == "BULL"):
-                continue
+        bc, ptr_c = lookup_bias_at(bias_4h_coin, t[i], ptr_c)
+        bb, ptr_b = lookup_bias_at(bias_4h_btc, t[i], ptr_b)
+        need = "BULL" if direction == "LONG" else "BEAR"
+        if bc != need or bb != need:
+            continue
 
-        # 4. Entry Zero Look-Ahead di Open candle berikutnya (i + 1)
         i_entry = i + 1
         entry = o[i_entry]
         atr_in = atr14[i]
@@ -377,15 +344,13 @@ def scan_early_breakout(sym, kl, bias_4h_coin, bias_4h_btc, cfg):
             continue
 
         is_long = (direction == "LONG")
-        sl_dist = max(cfg["sl_atr_mult"] * atr_in, entry * 0.010)
+        sl_dist = max(B3_CFG["sl_atr_mult"] * atr_in, entry * 0.010)
         if (sl_dist / entry) > 0.08:
-            continue  # Hindari koin anomali / gap ekstrem
+            continue
 
         cur_sl = (entry - sl_dist) if is_long else (entry + sl_dist)
-        be_px = (entry * 1.0015) if is_long else (entry * 0.9985)
-
-        partial_w = cfg["partial_w"]
-        partial_px = (entry + sl_dist * cfg["partial_r"]) if is_long else (entry - sl_dist * cfg["partial_r"])
+        be_px = (entry * (1.0 + 2.0 * taker_cost + 0.0005)) if is_long else (entry * (1.0 - 2.0 * taker_cost - 0.0005))
+        partial_px = (entry + sl_dist * partial_r) if is_long else (entry - sl_dist * partial_r)
         partial_done = (partial_w <= 0.0)
 
         rem_w = 1.0
@@ -396,47 +361,43 @@ def scan_early_breakout(sym, kl, bias_4h_coin, bias_4h_btc, cfg):
         exit_idx = i_entry
         exit_reason = "MAX_HOLD"
 
-        max_end = min(n, i_entry + cfg["max_hold_bars"])
+        max_end = min(n, i_entry + B3_CFG["max_hold_bars"])
         for k in range(i_entry, max_end):
-            # Konservatif: cek SL / Trailing Stop terlebih dahulu
             hit_sl = (l[k] <= cur_sl) if is_long else (h[k] >= cur_sl)
             if hit_sl:
                 leg_pnl = ((cur_sl - entry) / entry) if is_long else ((entry - cur_sl) / entry)
                 realized_pnl_pct += rem_w * leg_pnl
-                realized_fee_pct += rem_w * (FEE_TAKER_SIDE + FEE_TAKER_SIDE)
+                realized_fee_pct += rem_w * (taker_cost + taker_cost)
                 rem_w = 0.0
                 exit_idx = k
                 exit_reason = "TRAIL" if trail_active else "SL"
                 break
 
-            # Cek Partial TP (Limit Maker) jika diaktifkan
             if not partial_done:
                 hit_part = (h[k] >= partial_px) if is_long else (l[k] <= partial_px)
                 if hit_part:
                     leg_p = ((partial_px - entry) / entry) if is_long else ((entry - partial_px) / entry)
                     realized_pnl_pct += partial_w * leg_p
-                    realized_fee_pct += partial_w * (FEE_TAKER_SIDE + FEE_MAKER_SIDE)
+                    realized_fee_pct += partial_w * (taker_cost + maker_cost)
                     rem_w -= partial_w
                     partial_done = True
-                    # Geser SL minimal ke Breakeven + fee
                     cur_sl = max(cur_sl, be_px) if is_long else min(cur_sl, be_px)
 
-            # Update Chandelier Trailing Stop untuk candle berikutnya
             atr_k = atr14[k] if atr14[k] is not None else atr_in
             if is_long:
                 if h[k] > peak_px:
                     peak_px = h[k]
-                if (peak_px - entry) >= sl_dist * cfg["trail_activate_r"]:
+                if (peak_px - entry) >= sl_dist * B3_CFG["trail_activate_r"]:
                     trail_active = True
-                    new_sl = max(be_px, peak_px - cfg["trail_atr_mult"] * atr_k)
+                    new_sl = max(be_px, peak_px - B3_CFG["trail_atr_mult"] * atr_k)
                     if new_sl > cur_sl:
                         cur_sl = new_sl
             else:
                 if l[k] < peak_px:
                     peak_px = l[k]
-                if (entry - peak_px) >= sl_dist * cfg["trail_activate_r"]:
+                if (entry - peak_px) >= sl_dist * B3_CFG["trail_activate_r"]:
                     trail_active = True
-                    new_sl = min(be_px, peak_px + cfg["trail_atr_mult"] * atr_k)
+                    new_sl = min(be_px, peak_px + B3_CFG["trail_atr_mult"] * atr_k)
                     if new_sl < cur_sl:
                         cur_sl = new_sl
 
@@ -445,7 +406,7 @@ def scan_early_breakout(sym, kl, bias_4h_coin, bias_4h_btc, cfg):
             exit_px = c[exit_idx]
             leg_pnl = ((exit_px - entry) / entry) if is_long else ((entry - exit_px) / entry)
             realized_pnl_pct += rem_w * leg_pnl
-            realized_fee_pct += rem_w * (FEE_TAKER_SIDE + FEE_TAKER_SIDE)
+            realized_fee_pct += rem_w * (taker_cost + taker_cost)
 
         r_mult = (realized_pnl_pct - realized_fee_pct) / (sl_dist / entry)
         signals.append({
@@ -466,11 +427,7 @@ def scan_early_breakout(sym, kl, bias_4h_coin, bias_4h_btc, cfg):
     return signals
 
 
-# ------------------------------------------------------------------------------
-# SIMULATOR PORTOFOLIO & MONTE CARLO
-# ------------------------------------------------------------------------------
-
-def run_sim_portfolio(all_signals, specs, start_ms, end_ms):
+def run_sim_portfolio(all_signals, specs, start_ms, end_ms, risk_pct, max_slots):
     eq, peak, max_dd = INIT_CAP, INIT_CAP, 0.0
     max_sl, cur_sl = 0, 0
     trades_log, ret_fracs, r_mults = [], [], []
@@ -488,7 +445,7 @@ def run_sim_portfolio(all_signals, specs, start_ms, end_ms):
         if any(x[1] == ev["sym"] for x in active_exits):
             continue
 
-        base_slots = MAX_SLOTS_100 if eq >= 75.0 else (3 if eq >= 45.0 else 2)
+        base_slots = max_slots if eq >= 60.0 else min(max_slots, 2)
         dd_now = (peak - eq) / peak if peak > 0 else 0.0
         risk_mult, allow_slots = 1.0, base_slots
         if dd_now >= 0.20:
@@ -509,7 +466,7 @@ def run_sim_portfolio(all_signals, specs, start_ms, end_ms):
             continue
 
         sl_frac = max(ev["sl_dist"] / ev["entry"], 0.005)
-        notional = max(coin_min, min((eq * RISK_PCT * risk_mult) / sl_frac, max_not))
+        notional = max(coin_min, min((eq * risk_pct * risk_mult) / sl_frac, max_not))
         used_margin = notional / float(eff_lev)
         pnl_usd = max(-used_margin, (notional * ev["pnl_pct"]) - (notional * ev["fee"]))
 
@@ -598,78 +555,84 @@ def run_mc_full(ret_fracs, n_runs=2000, seed=42):
     }
 
 
-# ------------------------------------------------------------------------------
-# MAIN RUNNER
-# ------------------------------------------------------------------------------
-
 def main():
     end_ms = int(time.time() * 1000)
     day_ms = 86_400_000
     start_ms = end_ms - SCAN_DAYS * day_ms
-    warmup_4h_ms = start_ms - 25 * day_ms  # Warmup 150 bar 4H untuk EMA100
+    warmup_4h_ms = start_ms - 25 * day_ms
     warmup_1h_ms = start_ms - 7 * day_ms
 
     print(
-        f"🚀 BACKTEST EARLY BREAKOUT + TRAILING STOP (TOP {SCAN_TOP_N} KOIN BYBIT • {SCAN_DAYS} HARI)..."
+        f"🔥 STRESS TEST B3 (1H EARLY BREAKOUT + 4H BIAS • TOP {SCAN_TOP_N} KOIN • {SCAN_DAYS} HARI)..."
     )
 
     coins = fetch_top_liquid_coins(top_n=SCAN_TOP_N, min_turnover=15_000_000.0)
-    print(f"  ✅ Ditemukan {len(coins)} koin likuid (Turnover 24H >= $15M, termasuk BTCUSDT).")
+    print(f"  ✅ Ditemukan {len(coins)} koin likuid (Turnover 24H >= $15M).")
     specs = fetch_specs(coins)
 
-    print("  📡 Mengambil data 4H BTCUSDT (filter bias makro)...")
+    print("  📡 Mengambil data 4H BTCUSDT (2 tahun)...")
     btc_4h = fetch_klines_range("BTCUSDT", "240", warmup_4h_ms, end_ms)
     if not btc_4h:
         print("❌ Gagal mengambil data 4H BTCUSDT.")
         return
     btc_bias_4h = build_4h_bias_map(btc_4h)
 
-    signals_by_strat = {s["id"]: [] for s in STRATEGIES}
+    # Kumpulkan sinyal 3 mode friksi/partial (hemat komputasi: T2 & T3 berbagi sinyal!)
+    sigs_no_slip = []
+    sigs_slip = []
+    sigs_slip_part = []
+
     for idx, sym in enumerate(coins, 1):
-        print(f"  ⬇️ Unduh & Scan [{idx}/{len(coins)}] {sym}...")
+        print(f"  ⬇️ Unduh & Scan 2Y [{idx}/{len(coins)}] {sym}...")
         kl_4h = btc_4h if sym == "BTCUSDT" else fetch_klines_range(sym, "240", warmup_4h_ms, end_ms)
         kl_1h = fetch_klines_range(sym, "60", warmup_1h_ms, end_ms)
         if not kl_4h or not kl_1h:
             continue
         coin_bias_4h = btc_bias_4h if sym == "BTCUSDT" else build_4h_bias_map(kl_4h)
-        for cfg in STRATEGIES:
-            kl_use = kl_4h if cfg["tf"] == "240" else kl_1h
-            sigs = scan_early_breakout(sym, kl_use, coin_bias_4h, btc_bias_4h, cfg)
-            signals_by_strat[cfg["id"]].extend(sigs)
+        sigs_no_slip.extend(scan_b3_signals(sym, kl_1h, coin_bias_4h, btc_bias_4h, 0.0, 2.0, 0.0))
+        sigs_slip.extend(scan_b3_signals(sym, kl_1h, coin_bias_4h, btc_bias_4h, 0.0, 2.0, STRESS_SLIP_SIDE))
+        sigs_slip_part.extend(scan_b3_signals(sym, kl_1h, coin_bias_4h, btc_bias_4h, 0.30, 2.0, STRESS_SLIP_SIDE))
+
+    sig_map = {
+        "T1": sigs_no_slip,
+        "T2": sigs_slip,
+        "T3": sigs_slip,
+        "T4": sigs_slip_part,
+    }
 
     mid_ms = start_ms + (end_ms - start_ms) // 2
-    wf_days = 60 if SCAN_DAYS >= 240 else 30
-    roll_days = 90 if SCAN_DAYS >= 270 else 60
+    wf_days = 60
+    roll_days = 180 if SCAN_DAYS >= 540 else 90
 
     lines = [
-        f"## 🚀 HASIL BACKTEST EARLY BREAKOUT + TRAILING STOP (TOP {len(coins)} KOIN BYBIT • {SCAN_DAYS} HARI)",
+        f"## 🔥 HASIL STRESS TEST B3 — 2 TAHUN + SLIPPAGE & TUNING RISK (TOP {len(coins)} KOIN BYBIT • {SCAN_DAYS} HARI)",
         (
             f"- **Rentang Data:** `{fmt_date(start_ms)}` s/d `{fmt_date(end_ms)}` (`{SCAN_DAYS}` Hari) | "
-            f"**Modal:** `${INIT_CAP:.2f}` | **Lev:** `{LEVERAGE}x` | **Risk:** `{RISK_PCT*100:.0f}%` | **Max Slot:** `{MAX_SLOTS_100}`"
+            f"**Modal:** `${INIT_CAP:.2f}` | **Lev:** `{LEVERAGE}x`"
         ),
         (
-            "- **Logika Inti:** Kompresi BB-Width (<=P40) -> Donchian Breakout + RVOL | "
-            "SL `2.0x ATR` + Chandelier Trailing Stop Asimetris | Non-VIP Fee (`0.055%` Taker / `0.020%` Maker)"
+            f"- **Uji Ketahanan Friksi:** Baseline Fee Taker `0.110%` RT vs Stress Fee + Slippage "
+            f"`{(FEE_TAKER_SIDE + STRESS_SLIP_SIDE)*200:.3f}%` RT"
         ),
         "",
-        f"| Varian Early Breakout | Paruh 1 OOS | Paruh 2 IS | Full (Saldo / Growth) | Trd (Trd/Mgg) | Avg PnL/Trd (W / L) | Best R | WR / PF / MaxSL / DD | Exit (TRL/SL/MH) | WF {wf_days}H | Roll 12x{roll_days}H (Pos / Med / WorstDD) | MC 2000x (Prob / P5 / Med / DD95 / DD>=50%) |",
-        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+        f"| Profil Stress Test B3 (1H + 4H Bias) | Tahun 1 OOS | Tahun 2 IS | Full 2Y (Saldo / Growth) | Trd (Trd/Mgg) | Avg PnL/Trd (W / L) | Best R | WR / PF / MaxSL / DD | WF {wf_days}H | Roll 12x{roll_days}H (Pos / Med / WorstDD) | MC 2000x (Prob / P5 / Med / DD95 / DD>=50%) |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
 
-    for cfg in STRATEGIES:
-        sid = cfg["id"]
-        sigs = signals_by_strat[sid]
+    for pr in PROFILES:
+        sigs = sig_map[pr["id"]]
+        rp, ms = pr["risk_pct"], pr["max_slots"]
 
-        r1 = run_sim_portfolio(sigs, specs, start_ms, mid_ms)
-        r2 = run_sim_portfolio(sigs, specs, mid_ms, end_ms)
-        rf = run_sim_portfolio(sigs, specs, start_ms, end_ms)
+        r1 = run_sim_portfolio(sigs, specs, start_ms, mid_ms, rp, ms)
+        r2 = run_sim_portfolio(sigs, specs, mid_ms, end_ms, rp, ms)
+        rf = run_sim_portfolio(sigs, specs, start_ms, end_ms, rp, ms)
 
         n_m = max(1, int((end_ms - start_ms) // (wf_days * day_ms)))
         wf_pos = 0
         for m in range(n_m):
             qs = start_ms + m * wf_days * day_ms
             qe = min(end_ms, qs + wf_days * day_ms)
-            if run_sim_portfolio(sigs, specs, qs, qe)["growth"] > 0:
+            if run_sim_portfolio(sigs, specs, qs, qe, rp, ms)["growth"] > 0:
                 wf_pos += 1
 
         span_roll = max(1, (end_ms - roll_days * day_ms) - start_ms)
@@ -677,7 +640,7 @@ def main():
         for k in range(12):
             rs = start_ms + int(span_roll * k / 11.0)
             re = min(end_ms, rs + roll_days * day_ms)
-            rr = run_sim_portfolio(sigs, specs, rs, re)
+            rr = run_sim_portfolio(sigs, specs, rs, re, rp, ms)
             r_gs.append(rr["growth"])
             r_dds.append(rr["max_dd"])
         r_gs.sort()
@@ -686,16 +649,14 @@ def main():
         r_wdd = max(r_dds) if r_dds else 0.0
 
         mc = run_mc_full(rf["ret_fracs"], n_runs=MC_RUNS)
-        ec = rf["exit_counts"]
 
         lines.append(
-            f"| **{cfg['label']}** | `{r1['growth']:+.1f}%` | `{r2['growth']:+.1f}%` | "
+            f"| **{pr['label']}** | `{r1['growth']:+.1f}%` | `{r2['growth']:+.1f}%` | "
             f"**${rf['eq']:.2f} ({rf['growth']:+.1f}%)** | "
             f"{rf['tot']} (`{rf['trd_wk']:.1f}/mgg`) | "
             f"**`${rf['avg_pnl']:+.2f}`** (`+${rf['avg_w']:.2f} / -${rf['avg_l']:.2f}`) | "
             f"`+{rf['best_r']:.1f}R` | "
             f"**{rf['wr']:.1f}%** / PF {rf['pf']:.2f} / {rf['max_sl']}x / -{rf['max_dd']:.1f}% | "
-            f"`{ec['TRAIL']}/{ec['SL']}/{ec['MAX_HOLD']}` | "
             f"`{wf_pos}/{n_m}` | `{r_pos}/12` / `{r_med:+.1f}%` / `-{r_wdd:.1f}%` | "
             f"`{mc['bt_prob']:.1f}%` / `{mc['bt_p5']:+.1f}%` / `{mc['bt_med']:+.1f}%` / `-{mc['sh_dd95']:.1f}%` / `{mc['sh_dd50']:.1f}%` |"
         )
