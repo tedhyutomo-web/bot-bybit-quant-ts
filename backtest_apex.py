@@ -8,15 +8,20 @@ import urllib.request
 from datetime import datetime, timezone
 
 # ==============================================================================
-# BACKTEST EKSPANSI F3 COMBO 730 HARI (2 TAHUN)
+# BACKTEST FINAL F3 DREAM TEAM — 730 HARI (2 TAHUN) + SPLIT THN 1/THN 2 & STRESS S2
 # ==============================================================================
-# Menguji secara kuantitatif 3 jalur ekspansi F3 COMBO pada kondisi S1 Realistis
-# (Funding 0.01%/8j, Slippage Taker 0.02%, Maker 0.02%/sisi, Taker 0.055%/sisi):
-#   1. Matriks Slot (2 vs 3 vs 4 Slot) x Modal ($60, $90, $120) — Base 6 Koin
-#   2. Ekspansi Pool 10 Koin (+ BNB, ADA, LINK, AVAX) & Scaling Lot Altcoin $10
-#      serta perbandingan langsung di $120: Tambah Slot vs Scale 2x Lot (2 Slot)
-#   3. Audit Kontribusi Per Koin (10 Koin Individual) agar terlihat koin baru
-#      mana yang benar-benar menambah PF/profit dan mana yang membebani DD.
+# Membandingkan 4 konfigurasi pool koin pada pemenang E3 ($60, 2 Slot, Alt $10)
+# dan E6 ($90, 3 Slot, Alt $10) — plus bonus E3-3Slot ($60, 3 Slot, Alt $10)
+# untuk pool tanpa BTC:
+#   - P10: Baseline 10 Koin (ETH, BTC, SOL, XRP, DOGE, SUI, BNB, ADA, LINK, AVAX)
+#   - P9 : Tanpa LINK (9 Koin)
+#   - P8 : Tanpa LINK & BTC (8 Koin)
+#   - P6 : Dream Team PF>=1.30 (6 Koin: ETH, SOL, XRP, DOGE, BNB, AVAX)
+#
+# Dilengkapi:
+#   1. Split Konsistensi Tahun 1 vs Tahun 2 (anti-overfitting seleksi koin)
+#   2. Uji Stress S1 Realistis (Fund 0.01%/8j, Slip 0.02%) & S2 3x (Fund 0.03%/8j, Slip 0.05%)
+#   3. Audit Tahun 1 vs Tahun 2 untuk masing-masing koin individual
 # ==============================================================================
 
 BYBIT_BASE = os.getenv("BYBIT_API_BASE", "https://api.bybit.com").rstrip("/")
@@ -24,27 +29,24 @@ RELAY_SECRET = os.getenv("RELAY_SECRET", "").strip()
 SCAN_DAYS = int(os.getenv("SCAN_DAYS", "730"))
 MC_RUNS = int(os.getenv("MC_RUNS", "2000"))
 
-BASE_SYMBOLS = ["ETHUSDT", "BTCUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT", "SUIUSDT"]
-NEW_ALTS = ["BNBUSDT", "ADAUSDT", "LINKUSDT", "AVAXUSDT"]
-ALL_SYMBOLS = BASE_SYMBOLS + NEW_ALTS
-
+ALL_SYMBOLS = [
+    "ETHUSDT", "BTCUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT",
+    "SUIUSDT", "BNBUSDT", "ADAUSDT", "LINKUSDT", "AVAXUSDT",
+]
 BLUECHIPS = {"ETHUSDT", "BTCUSDT"}
-BASE_SET = set(BASE_SYMBOLS)
-ALL_SET = set(ALL_SYMBOLS)
+
+POOLS = [
+    ("P10. Baseline 10 Koin", ALL_SYMBOLS),
+    ("P9. Tanpa LINK (9 Koin)", [s for s in ALL_SYMBOLS if s != "LINKUSDT"]),
+    ("P8. Tanpa LINK & BTC (8 Koin)", [s for s in ALL_SYMBOLS if s not in ("LINKUSDT", "BTCUSDT")]),
+    ("P6. Dream Team PF>=1.30 (6 Koin)", ["ETHUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT", "BNBUSDT", "AVAXUSDT"]),
+]
 
 FEE_MAKER_SIDE = 0.0002
 FEE_TAKER_SIDE = 0.00055
-FUNDING_PER_8H = 0.0001   # S1 Realistis: 0.01% per 8 jam
-SLIPPAGE_TAKER = 0.0002   # S1 Realistis: 0.02% slippage taker
 LEVERAGE_F3 = 100
 DAILY_LOSS_KILL = 0.04
 MIN_ORDER_USD = 5.0
-
-CAP_CONFIGS = [
-    (60.0, 10.0),   # Modal $60  -> Auto-WD Step $10
-    (90.0, 15.0),   # Modal $90  -> Auto-WD Step $15
-    (120.0, 20.0),  # Modal $120 -> Auto-WD Step $20
-]
 
 
 def fmt_date(ts_ms):
@@ -80,7 +82,7 @@ def count_funding_settlements(entry_ts_ms, exit_ts_ms):
 
 
 def _headers():
-    h = {"Accept": "application/json", "User-Agent": "ApexF3Expansion730d/1.0"}
+    h = {"Accept": "application/json", "User-Agent": "ApexF3DreamTeam730d/1.0"}
     if RELAY_SECRET:
         h["x-relay-secret"] = RELAY_SECRET
     return h
@@ -416,15 +418,13 @@ def merge_pool(by_sym, pool_syms):
 
 
 def run_sim(signals, specs, start_ms, end_ms, init_cap=60.0, wd_step=10.0,
-            max_slots=2, alt_base_usd=5.0, bluechip_mult=1.0,
-            funding_per_8h=FUNDING_PER_8H, slippage_taker=SLIPPAGE_TAKER,
-            use_vault_wd=False):
+            max_slots=2, alt_base_usd=10.0, funding_per_8h=0.0001,
+            slippage_taker=0.0002, use_vault_wd=False):
     eq, peak, max_dd = init_cap, init_cap, 0.0
     vault = 0.0
     max_sl, cur_sl = 0, 0
     trades_log, ret_fracs = [], []
     day_pnl, day_sl_count, day_start_eq = {}, {}, {}
-    total_funding_usd = 0.0
     active_exits = []
 
     for sig in signals:
@@ -450,7 +450,7 @@ def run_sim(signals, specs, start_ms, end_ms, init_cap=60.0, wd_step=10.0,
         sp = specs.get(sym, {"min_qty": 0.001, "qty_step": 0.001, "min_notional": MIN_ORDER_USD, "max_lev": 50})
         px = sig["entry_px"]
         if sym in BLUECHIPS:
-            base_qty = max(sp["min_qty"], round_step_ceil(sp["min_notional"] / px, sp["qty_step"])) * bluechip_mult
+            base_qty = max(sp["min_qty"], round_step_ceil(sp["min_notional"] / px, sp["qty_step"]))
         else:
             target_notional = max(sp["min_notional"], alt_base_usd)
             base_qty = max(sp["min_qty"], round_step_ceil(target_notional / px, sp["qty_step"]))
@@ -463,7 +463,6 @@ def run_sim(signals, specs, start_ms, end_ms, init_cap=60.0, wd_step=10.0,
 
         fee_cost_pct = sig["base_fee_rt"] + (sig["taker_sides"] * slippage_taker)
         fund_cost_usd = notional * funding_per_8h * sig["fund_events"]
-        total_funding_usd += fund_cost_usd
 
         raw_pnl = (notional * sig["gross_pct"]) - (notional * fee_cost_pct) - fund_cost_usd
         pnl_usd = max(-eq * 0.95, raw_pnl)
@@ -509,8 +508,8 @@ def run_sim(signals, specs, start_ms, end_ms, init_cap=60.0, wd_step=10.0,
         "tot": tot, "trd_day": tot / days_span, "wr": wr, "pf": pf,
         "max_sl": max_sl, "max_dd": max_dd, "eq": eq, "vault": vault,
         "wealth": wealth, "growth": growth, "ret_fracs": ret_fracs,
-        "fund_usd": total_funding_usd, "days_2sl": days_2sl,
-        "worst_day_pct": worst_day_pct, "net_usd": wealth - init_cap,
+        "days_2sl": days_2sl, "worst_day_pct": worst_day_pct,
+        "net_usd": wealth - init_cap,
     }
 
 
@@ -544,22 +543,24 @@ def run_mc(ret_fracs, init_cap=60.0, n_runs=2000, seed=42):
     }
 
 
-def evaluate_config(label, signals, specs, start_ms, end_ms, init_cap, wd_step,
-                    max_slots, alt_base_usd=5.0, bluechip_mult=1.0):
+def eval_row(label, signals, specs, start_ms, mid_ms, end_ms, init_cap, wd_step,
+             max_slots, alt_base_usd=10.0, f_rate=0.0001, slip=0.0002):
     day_ms = 86_400_000
     n_m = max(1, int((end_ms - start_ms) // (30 * day_ms)))
     roll_win = 90 if SCAN_DAYS >= 365 else 60
     span_roll = max(1, (end_ms - roll_win * day_ms) - start_ms)
 
-    r = run_sim(signals, specs, start_ms, end_ms, init_cap, wd_step, max_slots, alt_base_usd, bluechip_mult, use_vault_wd=False)
-    rw = run_sim(signals, specs, start_ms, end_ms, init_cap, wd_step, max_slots, alt_base_usd, bluechip_mult, use_vault_wd=True)
+    r_y1 = run_sim(signals, specs, start_ms, mid_ms, init_cap, wd_step, max_slots, alt_base_usd, f_rate, slip, False)
+    r_y2 = run_sim(signals, specs, mid_ms, end_ms, init_cap, wd_step, max_slots, alt_base_usd, f_rate, slip, False)
+    r = run_sim(signals, specs, start_ms, end_ms, init_cap, wd_step, max_slots, alt_base_usd, f_rate, slip, False)
+    rw = run_sim(signals, specs, start_ms, end_ms, init_cap, wd_step, max_slots, alt_base_usd, f_rate, slip, True)
 
     wf_pos = sum(
         1 for m in range(n_m)
         if run_sim(
             signals, specs,
             start_ms + m * 30 * day_ms, min(end_ms, start_ms + (m + 1) * 30 * day_ms),
-            init_cap, wd_step, max_slots, alt_base_usd, bluechip_mult
+            init_cap, wd_step, max_slots, alt_base_usd, f_rate, slip
         )["growth"] > 0
     )
 
@@ -568,7 +569,7 @@ def evaluate_config(label, signals, specs, start_ms, end_ms, init_cap, wd_step,
         rs = start_ms + int(span_roll * k / 11.0)
         rr = run_sim(
             signals, specs, rs, min(end_ms, rs + roll_win * day_ms),
-            init_cap, wd_step, max_slots, alt_base_usd, bluechip_mult
+            init_cap, wd_step, max_slots, alt_base_usd, f_rate, slip
         )
         r_gs.append(rr["growth"])
         r_dds.append(rr["max_dd"])
@@ -576,15 +577,19 @@ def evaluate_config(label, signals, specs, start_ms, end_ms, init_cap, wd_step,
     r_wdd = max(r_dds) if r_dds else 0.0
     mc = run_mc(r["ret_fracs"], init_cap, MC_RUNS)
 
-    if r["growth"] > 0 and r["pf"] >= 1.15 and mc["bt_prob"] >= 80.0 and mc["sh_dd50"] <= 5.0 and r["max_dd"] <= 45.0:
+    both_years_pos = (r_y1["growth"] > 0 and r_y2["growth"] > 0)
+    if both_years_pos and r["pf"] >= 1.20 and mc["bt_prob"] >= 85.0 and mc["sh_dd50"] <= 2.0 and r["max_dd"] <= 35.0:
+        verdict = "🏆 **GO+**"
+    elif r["growth"] > 0 and r["pf"] >= 1.15 and mc["bt_prob"] >= 80.0 and mc["sh_dd50"] <= 5.0 and r["max_dd"] <= 45.0:
         verdict = "✅ **GO**"
-    elif r["growth"] > 0 and r["pf"] >= 1.10 and mc["sh_dd50"] <= 15.0:
+    elif r["growth"] > 0 and r["pf"] >= 1.10:
         verdict = "⚠️ **RISKY**"
     else:
         verdict = "❌ **NO-GO**"
 
     return (
-        f"| **{label}** | **${r['eq']:.2f} (`{r['growth']:+.1f}%`)** | "
+        f"| **{label}** | `{r_y1['growth']:+.1f}%` / `{r_y2['growth']:+.1f}%` | "
+        f"**${r['eq']:.2f} (`{r['growth']:+.1f}%`)** | "
         f"WD `${rw['vault']:.0f}` → **${rw['wealth']:.2f} (`{rw['growth']:+.1f}%`)** | "
         f"{r['tot']} (`{r['trd_day']:.2f}/hr`) | "
         f"**{r['wr']:.1f}%** / PF {r['pf']:.2f} / `-{r['max_dd']:.1f}%` | "
@@ -595,70 +600,61 @@ def evaluate_config(label, signals, specs, start_ms, end_ms, init_cap, wd_step,
 
 
 def build_report(by_sym, specs, start_ms, end_ms):
-    sig_base6 = merge_pool(by_sym, BASE_SYMBOLS)
-    sig_all10 = merge_pool(by_sym, ALL_SYMBOLS)
+    mid_ms = start_ms + (end_ms - start_ms) // 2
+    pool_sigs = [(name, merge_pool(by_sym, syms)) for name, syms in POOLS]
 
     hdr = (
-        "| Skenario | Compound (`Growth`) | Auto-WD (`WD / Wealth`) | Trd (`Trd/Hr`) | "
-        "WR / PF / MaxDD | Hari ≥2x SL / Worst Day | WF 30H | Roll 12x90H (`Pos / WorstDD`) | "
+        "| Konfigurasi & Pool | Thn 1 / Thn 2 | Compound (`Growth`) | Auto-WD (`WD / Wealth`) | "
+        "Trd (`Trd/Hr`) | WR / PF / MaxDD | Hari ≥2x SL / Worst Day | WF 30H | Roll 12x90H (`Pos / WorstDD`) | "
         "MC 2000x (`Prob / DD>=50%`) | Verdict |"
     )
-    sep = "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |"
+    sep = "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |"
 
     lines = [
-        f"## 🚀 UJI EKSPANSI F3 COMBO {SCAN_DAYS} HARI: 2–4 SLOT, POOL 10 KOIN & SCALING LOT ALTCOIN",
-        f"- **Rentang Data:** `{fmt_date(start_ms)}` s/d `{fmt_date(end_ms)}` (`{SCAN_DAYS}` Hari) | **S1 Realistis:** Funding `0.01%/8j`, Slippage `0.02%`, Kill-Switch `-4%/hari`",
-        f"- **Pool 6 Koin (Base):** `{', '.join(BASE_SYMBOLS)}`",
-        f"- **Pool 10 Koin (+Top-15 Likuid):** Base + `{', '.join(NEW_ALTS)}`",
+        f"## 🏆 UJI FINAL F3 DREAM TEAM {SCAN_DAYS} HARI (SPLIT THN 1/THN 2 + STRESS S2)",
+        f"- **Rentang Data:** `{fmt_date(start_ms)}` s/d `{fmt_date(end_ms)}` (Mid: `{fmt_date(mid_ms)}`) | **Alt Lot:** `$10` | **Kill-Switch:** `-4%/hari`",
         "",
-        "### 🧩 BAGIAN 1: Matriks Slot (2 vs 3 vs 4 Slot) × Modal ($60, $90, $120) — Base 6 Koin (Alt $5)",
+        "### 💎 BAGIAN 1: S1 Realistis (Fund `0.01%/8j`, Slip `0.02%`) — `E3 ($60, 2 Slot)` & `E6 ($90, 3 Slot)`",
         hdr, sep,
     ]
 
-    for cap, wd_step in CAP_CONFIGS:
-        for slots in (2, 3, 4):
-            lbl = f"Cap ${cap:.0f} (WD ${wd_step:.0f}) — {slots} Slot (6 Koin)"
-            lines.append(evaluate_config(lbl, sig_base6, specs, start_ms, end_ms, cap, wd_step, slots, alt_base_usd=5.0))
+    # E3 ($60, 2 Slot, Alt $10)
+    for p_name, sigs in pool_sigs:
+        lines.append(eval_row(f"E3 ($60, 2S) — {p_name}", sigs, specs, start_ms, mid_ms, end_ms, 60.0, 10.0, 2, 10.0, 0.0001, 0.0002))
+    # Bonus E3-3S ($60, 3 Slot, Alt $10) untuk pool tanpa BTC (P8 & P6)
+    for p_name, sigs in pool_sigs[2:]:
+        lines.append(eval_row(f"E3+ ($60, 3S) — {p_name}", sigs, specs, start_ms, mid_ms, end_ms, 60.0, 10.0, 3, 10.0, 0.0001, 0.0002))
+    # E6 ($90, 3 Slot, Alt $10)
+    for p_name, sigs in pool_sigs:
+        lines.append(eval_row(f"E6 ($90, 3S) — {p_name}", sigs, specs, start_ms, mid_ms, end_ms, 90.0, 15.0, 3, 10.0, 0.0001, 0.0002))
 
     lines.extend([
         "",
-        "### 🌐 BAGIAN 2: Ekspansi Pool 10 Koin (+BNB, ADA, LINK, AVAX) & Scaling Lot Altcoin $10",
+        "### 🔥 BAGIAN 2: Uji Stress S2 3x (Fund `0.03%/8j`, Slip `0.05%`) — Ketahanan Dream Team",
         hdr, sep,
     ])
-
-    expansion_cases = [
-        # Modal $60
-        ("Cap $60 | E0. Baseline (6 Koin, 2 Slot, Alt $5)", sig_base6, 60.0, 10.0, 2, 5.0, 1.0),
-        ("Cap $60 | E1. 10 Koin (2 Slot, Alt $5)", sig_all10, 60.0, 10.0, 2, 5.0, 1.0),
-        ("Cap $60 | E2. 6 Koin (2 Slot, Alt $10)", sig_base6, 60.0, 10.0, 2, 10.0, 1.0),
-        ("Cap $60 | E3. 10 Koin (2 Slot, Alt $10)", sig_all10, 60.0, 10.0, 2, 10.0, 1.0),
-        # Modal $90
-        ("Cap $90 | E4. 10 Koin (3 Slot, Alt $5)", sig_all10, 90.0, 15.0, 3, 5.0, 1.0),
-        ("Cap $90 | E5. 6 Koin (2 Slot, Alt $10)", sig_base6, 90.0, 15.0, 2, 10.0, 1.0),
-        ("Cap $90 | E6. 10 Koin (3 Slot, Alt $10)", sig_all10, 90.0, 15.0, 3, 10.0, 1.0),
-        # Modal $120 (Head-to-head: Tambah Slot vs Scale 2x Lot)
-        ("Cap $120 | E7. 10 Koin (4 Slot, Alt $5)", sig_all10, 120.0, 20.0, 4, 5.0, 1.0),
-        ("Cap $120 | E8. 10 Koin (4 Slot, Alt $10)", sig_all10, 120.0, 20.0, 4, 10.0, 1.0),
-        ("Cap $120 | E9. 6 Koin (2 Slot, Full 2x Lot: Blue 2x + Alt $10)", sig_base6, 120.0, 20.0, 2, 10.0, 2.0),
-        ("Cap $120 | E10. 10 Koin (2 Slot, Full 2x Lot: Blue 2x + Alt $10)", sig_all10, 120.0, 20.0, 2, 10.0, 2.0),
-    ]
-    for lbl, sigs, cap, wd_step, slots, alt_usd, bc_mult in expansion_cases:
-        lines.append(evaluate_config(lbl, sigs, specs, start_ms, end_ms, cap, wd_step, slots, alt_usd, bc_mult))
+    for p_name, sigs in pool_sigs:
+        lines.append(eval_row(f"S2 E3 ($60, 2S) — {p_name}", sigs, specs, start_ms, mid_ms, end_ms, 60.0, 10.0, 2, 10.0, 0.0003, 0.0005))
+    for p_name, sigs in pool_sigs:
+        lines.append(eval_row(f"S2 E6 ($90, 3S) — {p_name}", sigs, specs, start_ms, mid_ms, end_ms, 90.0, 15.0, 3, 10.0, 0.0003, 0.0005))
 
     lines.extend([
         "",
-        "### 🔍 BAGIAN 3: Audit Performa Per Koin Individual (Standalone di Modal $60, 1 Slot, Alt $5)",
-        "| Koin | Grup | Total Trade | Win Rate | Profit Factor | Net PnL ($) | MaxDD | Status Kontribusi |",
-        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+        "### 🔍 BAGIAN 3: Audit Stabilitas Tahun 1 vs Tahun 2 Per Koin (Standalone $60, Alt $10, S1 Realistis)",
+        "| Koin | Thn 1 PnL (`PF`) | Thn 2 PnL (`PF`) | Total 2 Thn PnL (`PF`) | WR 2 Thn | MaxDD | Konsisten 2 Thn? |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
     ])
     for sym in ALL_SYMBOLS:
         sigs = by_sym.get(sym, [])
-        r_coin = run_sim(sigs, specs, start_ms, end_ms, init_cap=60.0, wd_step=10.0, max_slots=1, alt_base_usd=5.0)
-        grp = "BLUECHIP" if sym in BLUECHIPS else ("BASE ALT" if sym in BASE_SET else "NEW ALT")
-        status = "✅ Kuat" if (r_coin["pf"] >= 1.20 and r_coin["net_usd"] > 0) else ("⚠️ Moderat" if r_coin["net_usd"] > 0 else "❌ Beban")
+        y1 = run_sim(sigs, specs, start_ms, mid_ms, 60.0, 10.0, 1, 10.0, 0.0001, 0.0002)
+        y2 = run_sim(sigs, specs, mid_ms, end_ms, 60.0, 10.0, 1, 10.0, 0.0001, 0.0002)
+        tot = run_sim(sigs, specs, start_ms, end_ms, 60.0, 10.0, 1, 10.0, 0.0001, 0.0002)
+        cons = "✅ Ya (2/2 Thn)" if (y1["net_usd"] > 0 and y2["net_usd"] > 0) else ("⚠️ 1/2 Thn" if tot["net_usd"] > 0 else "❌ Rugi")
         lines.append(
-            f"| **{sym}** | `{grp}` | {r_coin['tot']} | **{r_coin['wr']:.1f}%** | "
-            f"PF {r_coin['pf']:.2f} | `${r_coin['net_usd']:+.2f}` | `-{r_coin['max_dd']:.1f}%` | {status} |"
+            f"| **{sym}** | `${y1['net_usd']:+.2f}` (`PF {y1['pf']:.2f}`) | "
+            f"`${y2['net_usd']:+.2f}` (`PF {y2['pf']:.2f}`) | "
+            f"**`${tot['net_usd']:+.2f}`** (`PF {tot['pf']:.2f}`) | "
+            f"**{tot['wr']:.1f}%** | `-{tot['max_dd']:.1f}%` | {cons} |"
         )
 
     return "\n".join(lines)
@@ -669,7 +665,7 @@ def main():
     start_ms = end_ms - SCAN_DAYS * 86_400_000
     warmup_start_ms = start_ms - 14 * 86_400_000
 
-    print(f"🚀 BACKTEST EKSPANSI F3 COMBO {SCAN_DAYS} HARI (10 KOIN, 2-4 SLOT, ALT LOT $10)...")
+    print(f"🏆 BACKTEST FINAL F3 DREAM TEAM {SCAN_DAYS} HARI (P10 vs P9 vs P8 vs P6)...")
     specs = fetch_specs(ALL_SYMBOLS)
     features_by_sym = {}
     for idx, sym in enumerate(ALL_SYMBOLS, 1):
@@ -677,14 +673,8 @@ def main():
         kl = fetch_15m_klines(sym, warmup_start_ms, end_ms)
         if len(kl["t"]) >= 1000:
             features_by_sym[sym] = prepare_symbol_features(kl)
-        else:
-            print(f"  ⚠️ Skip {sym}: data kurang ({len(kl['t'])} bar)")
 
     by_sym = extract_signals_by_symbol(features_by_sym)
-    tot_base = sum(len(by_sym.get(s, [])) for s in BASE_SYMBOLS)
-    tot_new = sum(len(by_sym.get(s, [])) for s in NEW_ALTS)
-    print(f"  🎯 Sinyal ditemukan: Base 6 Koin = {tot_base} | 4 Altcoin Baru = {tot_new}")
-
     report = build_report(by_sym, specs, start_ms, end_ms)
     print("\n" + report)
     summary_path = os.getenv("GITHUB_STEP_SUMMARY", "").strip()
