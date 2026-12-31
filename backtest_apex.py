@@ -10,18 +10,28 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 
 # ==============================================================================
-# UJI 1-MENIT 730 HARI — B5 (M5-G8 HYBRID 50/50): FILTER FUNDING & SAME-DIR CAP
+# UJI 1-MENIT 730 HARI — B5 + S4: UPGRADE LAPIS 4 (OI FLUSH, L1 RUNNER, RESIDUAL)
 # ==============================================================================
-# Menguji 2 lapis pengaman tambahan pada juara B5 (P6, $60, 4 Slot, Alt $25,
-# ADX 4H <= 25, Sesi 07:00-16:00 UTC, Exit 8J, Hybrid Auto-Compound 50/50):
-#   1. Real Historical Funding Rate dari Bybit V5 (/v5/market/funding/history):
-#      - Menghitung funding riil yang dibayar/diterima di setiap settlement
-#        (LONG bayar jika rate > 0, terima jika rate < 0; SHORT sebaliknya).
-#      - Zero Look-Ahead Filter: hanya membaca funding rate terakhir yang SUDAH
-#        settled sebelum waktu entry (t_settle < entry_ts).
-#   2. Batas Same-Direction Exposure (max_same_dir):
-#      - Total slot tetap 4, tetapi membatasi maksimal 2 atau 3 posisi searah
-#        (mis. maks 2 LONG serempak) guna meredam risiko crash serempak altcoin.
+# Menguji 3 upgrade alpha gratis dari REST API Publik Bybit V5 di atas juara
+# B5 + S4 (P6, $60, 4 Slot, Alt $25, ADX 4H <= 25, Sesi 07:00-16:00 UTC,
+# Exit 8J, Hybrid Auto-Compound 50/50, Post-Only Maker, Fund Veto >= 0.05%):
+#
+#   1. OI Flush vs Falling-Knife (/v5/market/open-interest 1h base-coin +
+#      /v5/market/account-ratio 1h):
+#      - Falling-Knife Veto: blokir LONG jika harga 1J turun & OI 1J naik > +0.5%
+#        (atau +1.0%); blokir SHORT jika harga 1J naik & OI 1J naik > threshold.
+#      - A+ OI Flush Front-Loading: jika OI 1J turun <= -1.5% (likuidasi massal)
+#        & arah crowd washout cocok (dLS <= 0 utk LONG / dLS >= 0 utk SHORT),
+#        ubah bobot DCA dari [1.0, 2.0, 3.0] -> [1.25, 2.0, 2.75] (total tetap 6.0x!).
+#   2. 70/30 Partial-TP Runner Khusus L1:
+#      - Jika posisi hanya terisi L1 dan menyentuh TP1 (+1.2% Maker), tutup 70%
+#        sebagai Maker, pindahkan SL sisa 30% ke Breakeven (+0.08%), lalu biarkan
+#        30% runner berjalan ke TP2 (+2.5% Maker) atau Trailing Stop 0.65% (cap +3.5%).
+#      - L2 & L3 tetap 100% Fixed TP Avg 0.65% demi pemulihan modal cepat.
+#   3. Beta-Residual Ranking terhadap BTC (ε_i = R_i(1H) - β_i * R_BTC(1H)):
+#      - Menghitung rolling beta 24J (96 bar 15m) Zero Look-Ahead terhadap BTCUSDT.
+#      - Memprioritaskan kandidat dengan overshoot idiosinkratik terbesar saat
+#        slot terbatas, serta menguji filter ambang residual (>= 0.3% / >= 0.5%).
 # ==============================================================================
 
 BYBIT_BASE = os.getenv("BYBIT_API_BASE", "https://api.bybit.com").rstrip("/")
@@ -31,6 +41,7 @@ MC_RUNS = int(os.getenv("MC_RUNS", "2000"))
 MAX_WORKERS = int(os.getenv("MAX_WORKERS", "6"))
 
 P6_SYMBOLS = ["ETHUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT", "BNBUSDT", "AVAXUSDT"]
+BENCHMARK_SYM = "BTCUSDT"
 BLUECHIPS = {"ETHUSDT", "BTCUSDT"}
 
 INIT_CAP = 60.0
@@ -45,26 +56,40 @@ LEVERAGE_F3 = 100
 DAILY_LOSS_KILL = 0.04
 MIN_ORDER_USD = 5.0
 
-# Parameter Final M5
+# Parameter Final B5 + S4
 ADX_4H_MAX = 25.0
 RSI_LONG = 38.0
 RSI_SHORT = 62.0
 STEP2 = 0.008
 STEP3 = 0.016
+TP_L1_PCT = 0.012
 TP_AVG_PCT = 0.0065
+FUND_VETO_S4 = 0.0005
 
-# (label, max_same_dir, fund_veto_rate, pre_settle_min, pre_settle_rate)
+# Parameter Upgrade Lapis 4
+OI_FLUSH_THRESH = -0.015       # -1.5% base-coin OI drop dalam 1 jam
+RUNNER_BE_BUF = 0.0008         # +0.08% di atas entry (aman tutup fee Maker+Taker)
+RUNNER_FIXED_TP2 = 0.025       # +2.5% Maker target untuk 30% runner
+RUNNER_TRAIL_DIST = 0.0065     # 0.65% trailing distance dari puncak 1m
+RUNNER_TRAIL_CAP = 0.035       # +3.5% hard Maker cap untuk trailing runner
+BETA_WINDOW_15M = 96           # 24 jam rolling beta terhadap BTC
+
+# Matriks Ablasi 12 Konfigurasi:
+# (label, oi_veto_pct, oi_frontload, runner_mode, rank_by_resid, min_resid_pct)
+# runner_mode: "none" | "fixed_25" | "trail_065" | "flush_only_25"
 TEST_CONFIGS = [
-    ("S0. Baseline B5 (SameDir 4 · No Fund Filter)", 4, None, 0, None),
-    ("S1. SameDir <= 3 (No Fund Filter)", 3, None, 0, None),
-    ("S2. SameDir <= 2 (No Fund Filter)", 2, None, 0, None),
-    ("S3. Fund Veto >= 0.03% (SameDir 4)", 4, 0.0003, 0, None),
-    ("S4. Fund Veto >= 0.05% (SameDir 4)", 4, 0.0005, 0, None),
-    ("S5. Pre-Settle Guard 30m >= 0.02% (SameDir 4)", 4, None, 30, 0.0002),
-    ("S6. SameDir <= 3 + Fund Veto >= 0.03%", 3, 0.0003, 0, None),
-    ("S7. SameDir <= 3 + Fund Veto >= 0.05%", 3, 0.0005, 0, None),
-    ("S8. SameDir <= 2 + Fund Veto >= 0.03%", 2, 0.0003, 0, None),
-    ("S9. SameDir <= 2 + Pre-Settle Guard 30m", 2, None, 30, 0.0002),
+    ("L0. Baseline B5+S4 (No Lapis 4)", None, False, "none", False, None),
+    ("L1. OI Veto Knife (dOI > +0.5%)", 0.005, False, "none", False, None),
+    ("L2. OI Veto Knife (dOI > +1.0%)", 0.010, False, "none", False, None),
+    ("L3. OI Flush Front-Load [1.25/2/2.75]", None, True, "none", False, None),
+    ("L4. OI Combo (Veto +0.5% + Front-Load)", 0.005, True, "none", False, None),
+    ("L5. L1 Runner 70/30 (BE + TP2 2.5%)", None, False, "fixed_25", False, None),
+    ("L6. L1 Runner 70/30 (BE + Trail 0.65%)", None, False, "trail_065", False, None),
+    ("L7. L1 Runner 70/30 Khusus A+ OI Flush", None, True, "flush_only_25", False, None),
+    ("L8. Beta-Residual Priority Rank Only", None, False, "none", True, None),
+    ("L9. Beta-Residual Rank + Filter >= 0.3%", None, False, "none", True, 0.003),
+    ("L10. Full Lapis 4 (OI Combo + Run 2.5% + Resid)", 0.005, True, "fixed_25", True, None),
+    ("L11. Full Lapis 4 Selective (OI+Trail+Resid>=0.3%)", 0.005, True, "trail_065", True, 0.003),
 ]
 
 
@@ -81,7 +106,7 @@ def round_step_ceil(val, step):
 
 
 def _headers():
-    h = {"Accept": "application/json", "User-Agent": "ApexF3B5FundSameDir1m/1.0"}
+    h = {"Accept": "application/json", "User-Agent": "ApexF3B5Layer4Alpha1m/1.0"}
     if RELAY_SECRET:
         h["x-relay-secret"] = RELAY_SECRET
     return h
@@ -148,49 +173,124 @@ def fetch_funding_history(symbol, start_ms, end_ms):
         cur_end = oldest - 1
         time.sleep(0.025)
     sorted_items = sorted(rows.items(), key=lambda x: x[0])
-    return {
-        "ts": [x[0] for x in sorted_items],
-        "rate": [x[1] for x in sorted_items],
-    }
+    return {"ts": [x[0] for x in sorted_items], "rate": [x[1] for x in sorted_items]}
+
+
+def fetch_open_interest_1h(symbol, start_ms, end_ms):
+    """Tarik riwayat Open Interest 1H Bybit V5 dalam unit base-coin (bebas distorsi harga)."""
+    rows = {}
+    cur_end = end_ms
+    max_pages = int((end_ms - start_ms) / (200 * 3_600_000)) + 15
+    for _ in range(max_pages):
+        res = api_get("/v5/market/open-interest", {
+            "category": "linear", "symbol": symbol,
+            "intervalTime": "1h", "limit": 200, "endTime": cur_end,
+        })
+        raw = res.get("list", [])
+        if not raw:
+            break
+        oldest = None
+        for r in raw:
+            ts = int(r["timestamp"])
+            val = float(r["openInterest"])
+            if ts >= start_ms - 86_400_000:
+                rows[ts] = val
+            if oldest is None or ts < oldest:
+                oldest = ts
+        if oldest is None or oldest <= start_ms - 86_400_000:
+            break
+        cur_end = oldest - 1
+        time.sleep(0.025)
+    sorted_items = sorted(rows.items(), key=lambda x: x[0])
+    return {"ts": [x[0] for x in sorted_items], "oi": [x[1] for x in sorted_items]}
+
+
+def fetch_account_ratio_1h(symbol, start_ms, end_ms):
+    """Tarik riwayat Long/Short Account Ratio 1H Bybit V5 (buyRatio)."""
+    rows = {}
+    cur_end = end_ms
+    max_pages = int((end_ms - start_ms) / (500 * 3_600_000)) + 12
+    for _ in range(max_pages):
+        res = api_get("/v5/market/account-ratio", {
+            "category": "linear", "symbol": symbol,
+            "period": "1h", "limit": 500, "endTime": cur_end,
+        })
+        raw = res.get("list", [])
+        if not raw:
+            break
+        oldest = None
+        for r in raw:
+            ts = int(r["timestamp"])
+            buy_r = float(r["buyRatio"])
+            if ts >= start_ms - 86_400_000:
+                rows[ts] = buy_r
+            if oldest is None or ts < oldest:
+                oldest = ts
+        if oldest is None or oldest <= start_ms - 86_400_000:
+            break
+        cur_end = oldest - 1
+        time.sleep(0.025)
+    sorted_items = sorted(rows.items(), key=lambda x: x[0])
+    return {"ts": [x[0] for x in sorted_items], "buy": [x[1] for x in sorted_items]}
 
 
 def get_last_settled_funding(fund_series, entry_ts_ms):
-    """Zero Look-Ahead: ambil funding rate terakhir yang SUDAH settled ketat < entry_ts_ms."""
     ts_list = fund_series.get("ts", [])
     if not ts_list:
         return 0.0001
     idx = bisect.bisect_left(ts_list, entry_ts_ms) - 1
-    if idx < 0:
-        return 0.0001
-    return fund_series["rate"][idx]
+    return fund_series["rate"][idx] if idx >= 0 else 0.0001
 
 
 def calc_real_funding_cost_pct(fund_series, entry_ts_ms, exit_ts_ms, direction):
-    """Hitung total biaya funding riil (positif = bayar, negatif = terima) selama posisi terbuka."""
     ts_list = fund_series.get("ts", [])
     rates = fund_series.get("rate", [])
     if not ts_list:
-        # Fallback standar 8 jam 0.01%
         eight_h = 8 * 3_600_000
         first_s = ((entry_ts_ms // eight_h) + 1) * eight_h
         cnt = 0 if first_s > exit_ts_ms else int((exit_ts_ms - first_s) // eight_h) + 1
         return cnt * 0.0001 if direction == "LONG" else -cnt * 0.0001
-
     lo = bisect.bisect_right(ts_list, entry_ts_ms)
     hi = bisect.bisect_right(ts_list, exit_ts_ms)
     total_rate = 0.0
     for i in range(lo, hi):
         r = rates[i]
-        # LONG bayar jika funding > 0; SHORT bayar jika funding < 0
         total_rate += r if direction == "LONG" else -r
     return total_rate
 
 
-def minutes_to_next_settlement(ts_ms):
-    """Jarak menit menuju settlement 8-jam berikutnya (00:00, 08:00, 16:00 UTC)."""
-    eight_h = 8 * 3_600_000
-    next_s = ((ts_ms // eight_h) + 1) * eight_h
-    return (next_s - ts_ms) / 60_000.0
+def get_oi_chg_1h(oi_series, sig_close_ms):
+    """Zero Look-Ahead: ambil perubahan OI 1H terbaru yang timestamp-nya <= sig_close_ms."""
+    ts_list = oi_series.get("ts", [])
+    vals = oi_series.get("oi", [])
+    if len(ts_list) < 2:
+        return None
+    idx = bisect.bisect_right(ts_list, sig_close_ms) - 1
+    if idx < 1:
+        return None
+    # Pastikan snapshot tidak basi (> 2 jam) dan pasangan bar tepat 1 jam
+    if (sig_close_ms - ts_list[idx]) > 2 * 3_600_000:
+        return None
+    if (ts_list[idx] - ts_list[idx - 1]) > 2 * 3_600_000:
+        return None
+    prev_oi = vals[idx - 1]
+    if prev_oi <= 1e-12:
+        return None
+    return (vals[idx] - prev_oi) / prev_oi
+
+
+def get_ls_chg_1h(ls_series, sig_close_ms):
+    """Zero Look-Ahead: ambil perubahan buyRatio 1H terbaru yang timestamp-nya <= sig_close_ms."""
+    ts_list = ls_series.get("ts", [])
+    vals = ls_series.get("buy", [])
+    if len(ts_list) < 2:
+        return None
+    idx = bisect.bisect_right(ts_list, sig_close_ms) - 1
+    if idx < 1:
+        return None
+    if (sig_close_ms - ts_list[idx]) > 2 * 3_600_000:
+        return None
+    return vals[idx] - vals[idx - 1]
 
 
 def fetch_15m_klines(symbol, start_ms, end_ms):
@@ -366,14 +466,85 @@ def aggregate_htf_closed(kl_15m, tf_ms):
     return bias_out, adx_out
 
 
-def prepare_symbol_features(kl):
+def calc_rolling_beta_residual(kl_sym, btc_close_map, window=BETA_WINDOW_15M):
+    """
+    Hitung rolling beta 24J (96 bar 15m) terhadap BTC dan residual return 1J:
+        ε_i(1H) = R_i(1H) - β_i * R_BTC(1H)
+    Strict Zero Look-Ahead: hanya memakai bar 15m yang sudah ditutup <= i.
+    """
+    t, c = kl_sym["t"], kl_sym["c"]
+    n = len(t)
+    beta_out = [1.0] * n
+    resid_1h_out = [0.0] * n
+    ret_1h_out = [0.0] * n
+
+    # Pre-align 15m returns
+    ri = [0.0] * n
+    rb = [0.0] * n
+    valid = [False] * n
+    for i in range(1, n):
+        bc_now = btc_close_map.get(t[i])
+        bc_prev = btc_close_map.get(t[i - 1])
+        if bc_now and bc_prev and bc_prev > 0 and c[i - 1] > 0:
+            ri[i] = (c[i] - c[i - 1]) / c[i - 1]
+            rb[i] = (bc_now - bc_prev) / bc_prev
+            valid[i] = True
+
+    # Running sums untuk O(N) rolling covariance & variance
+    sum_b = 0.0
+    sum_i = 0.0
+    sum_bb = 0.0
+    sum_bi = 0.0
+    cnt = 0
+
+    for i in range(1, n):
+        if valid[i]:
+            sum_b += rb[i]
+            sum_i += ri[i]
+            sum_bb += rb[i] * rb[i]
+            sum_bi += rb[i] * ri[i]
+            cnt += 1
+        out_idx = i - window
+        if out_idx >= 1 and valid[out_idx]:
+            sum_b -= rb[out_idx]
+            sum_i -= ri[out_idx]
+            sum_bb -= rb[out_idx] * rb[out_idx]
+            sum_bi -= rb[out_idx] * ri[out_idx]
+            cnt -= 1
+
+        if cnt >= 30:
+            mean_b = sum_b / cnt
+            mean_i = sum_i / cnt
+            var_b = (sum_bb / cnt) - (mean_b * mean_b)
+            cov_bi = (sum_bi / cnt) - (mean_b * mean_i)
+            beta = (cov_bi / var_b) if var_b > 1e-12 else 1.0
+            beta = max(0.2, min(3.0, beta))
+        else:
+            beta = 1.0
+        beta_out[i] = beta
+
+        if i >= 4 and c[i - 4] > 0:
+            r_sym_1h = (c[i] - c[i - 4]) / c[i - 4]
+            ret_1h_out[i] = r_sym_1h
+            bc_now = btc_close_map.get(t[i])
+            bc_4 = btc_close_map.get(t[i - 4])
+            if bc_now and bc_4 and bc_4 > 0:
+                r_btc_1h = (bc_now - bc_4) / bc_4
+                resid_1h_out[i] = r_sym_1h - (beta * r_btc_1h)
+
+    return beta_out, resid_1h_out, ret_1h_out
+
+
+def prepare_symbol_features(kl, btc_close_map):
     b1h, _ = aggregate_htf_closed(kl, 3_600_000)
     _, adx4h = aggregate_htf_closed(kl, 14_400_000)
+    beta24, resid1h, ret1h = calc_rolling_beta_residual(kl, btc_close_map)
     return {
         "t": kl["t"], "o": kl["o"], "h": kl["h"], "l": kl["l"], "c": kl["c"],
         "rsi14": calc_rsi_series(kl["c"], 14),
         "atr14": calc_atr_series(kl["h"], kl["l"], kl["c"], 14),
         "bias_1h": b1h, "adx_4h": adx4h,
+        "beta_24h": beta24, "resid_1h": resid1h, "ret_1h": ret1h,
     }
 
 
@@ -398,27 +569,17 @@ def merge_1m_windows(windows, max_span_ms=980 * 60_000):
     return blocks
 
 
-def simulate_m5_1m(sym, sig_close_ms, c15_val, atr15_val, direction, bars_1m, fund_series):
+def simulate_trade_variant_1m(entry_ts, p1, direction, bars_1m, fund_series,
+                              layer_mults, runner_mode="none"):
+    """
+    Simulasi eksekusi kronologis 1-menit untuk 1 kombinasi (layer_mults, runner_mode).
+    - runner_mode == 'none': 100% Fixed TP (1.2% L1, 0.65% L2/L3).
+    - runner_mode == 'fixed_25': khusus L1, tutup 70% di +1.2% Maker, sisa 30%
+      SL pindah ke BE (+0.08%) dengan target TP2 +2.5% Maker.
+    - runner_mode == 'trail_065': khusus L1, tutup 70% di +1.2% Maker, sisa 30%
+      SL lantai BE (+0.08%), trailing 0.65% dari puncak, hard cap +3.5% Maker.
+    """
     is_long = (direction == "LONG")
-    limit_px = (c15_val - 0.12 * atr15_val) if is_long else (c15_val + 0.12 * atr15_val)
-
-    entry_ts, p1 = None, None
-    for m in range(30):
-        ts = sig_close_ms + m * 60_000
-        bar = bars_1m.get(ts)
-        if not bar:
-            continue
-        op, hi, lo, cl = bar
-        if is_long and op >= limit_px and lo < limit_px:
-            entry_ts, p1 = ts, limit_px
-            break
-        if (not is_long) and op <= limit_px and hi > limit_px:
-            entry_ts, p1 = ts, limit_px
-            break
-    if entry_ts is None:
-        return None
-
-    layer_mults = [1.0, 2.0, 3.0]
     layer_pxs = [
         p1,
         p1 * (1.0 - STEP2) if is_long else p1 * (1.0 + STEP2),
@@ -435,6 +596,14 @@ def simulate_m5_1m(sym, sig_close_ms, c15_val, atr15_val, direction, bars_1m, fu
     exit_px = p1
     exit_fee, exit_is_taker, is_sl_hit = FEE_TAKER_SIDE, 1.0, False
 
+    # State khusus 70/30 L1 Runner
+    runner_active = False
+    tp1_ts = None
+    runner_be_px = p1 * (1.0 + RUNNER_BE_BUF) if is_long else p1 * (1.0 - RUNNER_BE_BUF)
+    runner_tp2_px = p1 * (1.0 + RUNNER_FIXED_TP2) if is_long else p1 * (1.0 - RUNNER_FIXED_TP2)
+    runner_cap_px = p1 * (1.0 + RUNNER_TRAIL_CAP) if is_long else p1 * (1.0 - RUNNER_TRAIL_CAP)
+    runner_best_px = p1
+
     for m in range(1, max_hold_min + 1):
         ts = entry_ts + m * 60_000
         bar = bars_1m.get(ts)
@@ -443,6 +612,47 @@ def simulate_m5_1m(sym, sig_close_ms, c15_val, atr15_val, direction, bars_1m, fu
         op, hi, lo, cl = bar
         last_close = cl
 
+        if runner_active:
+            # Sisa 30% runner berjalan (konservatif: cek stop dulu sebelum TP)
+            if runner_mode == "fixed_25":
+                hit_be = (lo <= runner_be_px) if is_long else (hi >= runner_be_px)
+                if hit_be:
+                    exit_ts, exit_px = ts, runner_be_px
+                    exit_fee, exit_is_taker = FEE_TAKER_SIDE, 1.0
+                    break
+                hit_tp2 = (hi >= runner_tp2_px) if is_long else (lo <= runner_tp2_px)
+                if hit_tp2:
+                    exit_ts, exit_px = ts, runner_tp2_px
+                    exit_fee, exit_is_taker = FEE_MAKER_SIDE, 0.0
+                    break
+            elif runner_mode == "trail_065":
+                if is_long:
+                    trail_sl = max(runner_be_px, runner_best_px * (1.0 - RUNNER_TRAIL_DIST))
+                    if lo <= trail_sl:
+                        exit_ts, exit_px = ts, trail_sl
+                        exit_fee, exit_is_taker = FEE_TAKER_SIDE, 1.0
+                        break
+                    if hi >= runner_cap_px:
+                        exit_ts, exit_px = ts, runner_cap_px
+                        exit_fee, exit_is_taker = FEE_MAKER_SIDE, 0.0
+                        break
+                    if hi > runner_best_px:
+                        runner_best_px = hi
+                else:
+                    trail_sl = min(runner_be_px, runner_best_px * (1.0 + RUNNER_TRAIL_DIST))
+                    if hi >= trail_sl:
+                        exit_ts, exit_px = ts, trail_sl
+                        exit_fee, exit_is_taker = FEE_TAKER_SIDE, 1.0
+                        break
+                    if lo <= runner_cap_px:
+                        exit_ts, exit_px = ts, runner_cap_px
+                        exit_fee, exit_is_taker = FEE_MAKER_SIDE, 0.0
+                        break
+                    if lo < runner_best_px:
+                        runner_best_px = lo
+            continue
+
+        # Fase normal (belum TP1 runner)
         hit_sl = (lo <= sl_px) if is_long else (hi >= sl_px)
         if hit_sl:
             while filled_layers < len(layer_mults):
@@ -469,40 +679,59 @@ def simulate_m5_1m(sym, sig_close_ms, c15_val, atr15_val, direction, bars_1m, fu
 
         if not added_this_min:
             avg_entry = tot_cost / tot_units
-            cur_tp_pct = 0.012 if filled_layers == 1 else TP_AVG_PCT
+            cur_tp_pct = TP_L1_PCT if filled_layers == 1 else TP_AVG_PCT
             tp_px = avg_entry * (1.0 + cur_tp_pct) if is_long else avg_entry * (1.0 - cur_tp_pct)
             hit_tp = (hi >= tp_px) if is_long else (lo <= tp_px)
             if hit_tp:
-                exit_ts, exit_px = ts, tp_px
-                exit_fee, exit_is_taker = FEE_MAKER_SIDE, 0.0
-                break
+                if filled_layers == 1 and runner_mode in ("fixed_25", "trail_065"):
+                    runner_active = True
+                    tp1_ts = ts
+                    runner_best_px = hi if is_long else lo
+                else:
+                    exit_ts, exit_px = ts, tp_px
+                    exit_fee, exit_is_taker = FEE_MAKER_SIDE, 0.0
+                    break
     else:
         exit_px = last_close
 
     avg_entry = tot_cost / tot_units
-    gross_pct = ((exit_px - avg_entry) / avg_entry) if is_long else ((avg_entry - exit_px) / avg_entry)
-    last_fund = get_last_settled_funding(fund_series, entry_ts)
-    real_fund_cost_pct = calc_real_funding_cost_pct(fund_series, entry_ts, exit_ts, direction)
+
+    if runner_active:
+        # Gabungan bobot 70% TP1 Maker + 30% Leg2 Runner
+        leg1_gross = TP_L1_PCT
+        leg2_gross = ((exit_px - p1) / p1) if is_long else ((p1 - exit_px) / p1)
+        gross_pct = 0.70 * leg1_gross + 0.30 * leg2_gross
+        base_fee_rt = FEE_MAKER_SIDE + (0.70 * FEE_MAKER_SIDE + 0.30 * exit_fee)
+        taker_sides = 0.30 * exit_is_taker
+        fc1 = calc_real_funding_cost_pct(fund_series, entry_ts, tp1_ts, direction)
+        fc2 = calc_real_funding_cost_pct(fund_series, entry_ts, exit_ts, direction)
+        real_fc = 0.70 * fc1 + 0.30 * fc2
+    else:
+        gross_pct = ((exit_px - avg_entry) / avg_entry) if is_long else ((avg_entry - exit_px) / avg_entry)
+        base_fee_rt = FEE_MAKER_SIDE + exit_fee
+        taker_sides = exit_is_taker
+        real_fc = calc_real_funding_cost_pct(fund_series, entry_ts, exit_ts, direction)
 
     return {
-        "sym": sym, "dir": direction,
-        "entry_ts": entry_ts, "exit_ts": exit_ts,
-        "entry_px": avg_entry, "gross_pct": gross_pct,
-        "base_fee_rt": FEE_MAKER_SIDE + exit_fee,
-        "taker_sides": exit_is_taker, "size_mult": tot_units,
+        "exit_ts": exit_ts,
+        "entry_px": avg_entry,
+        "gross_pct": gross_pct,
+        "base_fee_rt": base_fee_rt,
+        "taker_sides": taker_sides,
+        "size_mult": tot_units,
         "is_sl_hit": is_sl_hit,
-        "last_fund_rate": last_fund,
-        "real_fund_cost_pct": real_fund_cost_pct,
-        "mins_to_settle": minutes_to_next_settlement(entry_ts),
+        "real_fund_cost_pct": real_fc,
     }
 
 
-def extract_b5_1m_signals(features_by_sym, funding_by_sym, start_ms, end_ms, custom_1m_map=None):
+def extract_layer4_1m_signals(features_by_sym, funding_by_sym, oi_by_sym, ls_by_sym,
+                              start_ms, end_ms, custom_1m_map=None):
     cands_by_sym = {}
     all_blocks = []
     for sym, f in features_by_sym.items():
         t, rsi14, atr14, c = f["t"], f["rsi14"], f["atr14"], f["c"]
         b1h, adx4h = f["bias_1h"], f["adx_4h"]
+        resid1h, ret1h = f["resid_1h"], f["ret_1h"]
         cands, wins = [], []
         for i in range(120, len(t) - 40):
             if t[i] < start_ms - 86_400_000 or t[i] > end_ms:
@@ -519,7 +748,9 @@ def extract_b5_1m_signals(features_by_sym, funding_by_sym, start_ms, end_ms, cus
             if not direction:
                 continue
             sig_close_ms = t[i] + 900_000
-            cands.append((sig_close_ms, c[i], atr14[i], direction))
+            # Skor overshoot idiosinkratik positif = koin overshoot berlawanan arah BTC
+            resid_score = (-resid1h[i]) if direction == "LONG" else resid1h[i]
+            cands.append((sig_close_ms, c[i], atr14[i], direction, resid_score, ret1h[i]))
             wins.append((sig_close_ms, sig_close_ms + 515 * 60_000))
         cands_by_sym[sym] = cands
         for bs, be in merge_1m_windows(wins):
@@ -547,60 +778,125 @@ def extract_b5_1m_signals(features_by_sym, funding_by_sym, start_ms, end_ms, cus
     for sym, cands in cands_by_sym.items():
         b1m = bars_1m_by_sym.get(sym, {})
         fser = funding_by_sym.get(sym, {"ts": [], "rate": []})
-        cd = 0
-        for sig_close_ms, c15_val, atr15_val, direction in cands:
-            if sig_close_ms < cd:
+        oiser = oi_by_sym.get(sym, {"ts": [], "oi": []})
+        lsser = ls_by_sym.get(sym, {"ts": [], "buy": []})
+
+        for sig_close_ms, c15_val, atr15_val, direction, resid_score, ret_1h in cands:
+            is_long = (direction == "LONG")
+            limit_px = (c15_val - 0.12 * atr15_val) if is_long else (c15_val + 0.12 * atr15_val)
+            entry_ts, p1 = None, None
+            for m in range(30):
+                ts = sig_close_ms + m * 60_000
+                bar = b1m.get(ts)
+                if not bar:
+                    continue
+                op, hi, lo, cl = bar
+                if is_long and op >= limit_px and lo < limit_px:
+                    entry_ts, p1 = ts, limit_px
+                    break
+                if (not is_long) and op <= limit_px and hi > limit_px:
+                    entry_ts, p1 = ts, limit_px
+                    break
+            if entry_ts is None:
                 continue
-            out = simulate_m5_1m(sym, sig_close_ms, c15_val, atr15_val, direction, b1m, fser)
-            if out:
-                merged.append(out)
-                cd = out["exit_ts"]
-    merged.sort(key=lambda x: x["entry_ts"])
+
+            oi_chg = get_oi_chg_1h(oiser, sig_close_ms)
+            ls_chg = get_ls_chg_1h(lsser, sig_close_ms)
+            last_fr = get_last_settled_funding(fser, entry_ts)
+
+            # Deteksi A+ OI Flush (Zero Look-Ahead)
+            is_oi_flush = False
+            if oi_chg is not None and oi_chg <= OI_FLUSH_THRESH:
+                if ls_chg is None:
+                    is_oi_flush = True
+                elif is_long and ls_chg <= 0.0:
+                    is_oi_flush = True
+                elif (not is_long) and ls_chg >= 0.0:
+                    is_oi_flush = True
+
+            # Pre-simulasi profil eksekusi (base vs frontload × none / fixed_25 / trail_065)
+            outcomes = {
+                ("base", "none"): simulate_trade_variant_1m(entry_ts, p1, direction, b1m, fser, [1.0, 2.0, 3.0], "none"),
+                ("base", "fixed_25"): simulate_trade_variant_1m(entry_ts, p1, direction, b1m, fser, [1.0, 2.0, 3.0], "fixed_25"),
+                ("base", "trail_065"): simulate_trade_variant_1m(entry_ts, p1, direction, b1m, fser, [1.0, 2.0, 3.0], "trail_065"),
+            }
+            if is_oi_flush:
+                outcomes[("fl", "none")] = simulate_trade_variant_1m(entry_ts, p1, direction, b1m, fser, [1.25, 2.0, 2.75], "none")
+                outcomes[("fl", "fixed_25")] = simulate_trade_variant_1m(entry_ts, p1, direction, b1m, fser, [1.25, 2.0, 2.75], "fixed_25")
+                outcomes[("fl", "trail_065")] = simulate_trade_variant_1m(entry_ts, p1, direction, b1m, fser, [1.25, 2.0, 2.75], "trail_065")
+
+            merged.append({
+                "sym": sym, "dir": direction,
+                "sig_close_ms": sig_close_ms, "entry_ts": entry_ts,
+                "last_fund_rate": last_fr,
+                "oi_chg_1h": oi_chg, "ls_chg_1h": ls_chg,
+                "ret_1h": ret_1h, "is_oi_flush": is_oi_flush,
+                "resid_score": resid_score,
+                "outcomes": outcomes,
+            })
+
+    merged.sort(key=lambda x: (x["entry_ts"], x["sym"]))
     return merged
 
 
-def run_sim_b5(signals, specs, start_ms, end_ms,
-               max_same_dir=4, fund_veto_rate=None,
-               pre_settle_min=0, pre_settle_rate=None,
-               fund_mult=1.0, slippage_taker=0.0002):
+def run_sim_layer4(signals, specs, start_ms, end_ms,
+                   oi_veto_pct=None, oi_frontload=False,
+                   runner_mode="none", rank_by_resid=False,
+                   min_resid_pct=None,
+                   fund_mult=1.0, slippage_taker=0.0002):
+    # Urutkan berdasarkan waktu entry; jika rank_by_resid aktif, prioritaskan
+    # residual overshoot terbesar pada menit/bar yang sama.
+    if rank_by_resid:
+        ordered = sorted(signals, key=lambda x: (x["entry_ts"] // 900_000, -x["resid_score"], x["entry_ts"]))
+    else:
+        ordered = signals
+
     eq, peak, max_dd = INIT_CAP, INIT_CAP, 0.0
     base_cap = INIT_CAP
     vault = 0.0
     trades_log, ret_fracs = [], []
     day_pnl, day_start_eq = {}, {}
-    active_pos = []  # list of (exit_ts, direction)
-    blocked_samedir = 0
-    blocked_fund = 0
-    net_funding_usd = 0.0
+    active_pos = []       # list of (exit_ts, sym)
+    sym_busy_until = {}   # per-symbol active position lock (pengganti cooldown statis)
 
-    for sig in signals:
+    blocked_oi = 0
+    blocked_resid = 0
+    flush_boosted = 0
+
+    for sig in ordered:
         ts = sig["entry_ts"]
         if ts < start_ms or ts > end_ms:
             continue
         if eq < 1.5:
             break
 
-        active_pos = [(ex, d) for ex, d in active_pos if ex > ts]
+        sym = sig["sym"]
+        if sym_busy_until.get(sym, 0) > ts:
+            continue
+
+        active_pos = [(ex, s) for ex, s in active_pos if ex > ts]
         if len(active_pos) >= MAX_SLOTS:
             continue
 
         direction = sig["dir"]
-        # 1. Batas Same-Direction Exposure
-        same_dir_cnt = sum(1 for _, d in active_pos if d == direction)
-        if same_dir_cnt >= max_same_dir:
-            blocked_samedir += 1
-            continue
-
-        # 2. Zero Look-Ahead Funding Rate Filter (hanya blokir jika sisi kita MEMBAYAR funding ekstrem)
+        # S4 Baseline Safeguard: Fund Veto >= 0.05% (paying side only)
         last_fr = sig["last_fund_rate"]
         paying_rate = last_fr if direction == "LONG" else -last_fr
-        if fund_veto_rate is not None and paying_rate >= fund_veto_rate:
-            blocked_fund += 1
+        if paying_rate >= FUND_VETO_S4:
             continue
-        if pre_settle_min > 0 and pre_settle_rate is not None:
-            if sig["mins_to_settle"] <= pre_settle_min and paying_rate >= pre_settle_rate:
-                blocked_fund += 1
+
+        # Upgrade 1A: Falling-Knife OI Veto
+        if oi_veto_pct is not None and sig["oi_chg_1h"] is not None:
+            is_knife_long = (direction == "LONG" and sig["ret_1h"] < 0 and sig["oi_chg_1h"] > oi_veto_pct)
+            is_knife_short = (direction == "SHORT" and sig["ret_1h"] > 0 and sig["oi_chg_1h"] > oi_veto_pct)
+            if is_knife_long or is_knife_short:
+                blocked_oi += 1
                 continue
+
+        # Upgrade 3B: Beta-Residual Filter
+        if min_resid_pct is not None and sig["resid_score"] < min_resid_pct:
+            blocked_resid += 1
+            continue
 
         day_key = fmt_date(ts)
         if day_key not in day_start_eq:
@@ -609,10 +905,21 @@ def run_sim_b5(signals, specs, start_ms, end_ms,
         if day_pnl[day_key] <= -(day_start_eq[day_key] * DAILY_LOSS_KILL):
             continue
 
+        # Pilih profil eksekusi (Front-Load & Runner)
+        use_fl = oi_frontload and sig["is_oi_flush"]
+        size_key = "fl" if use_fl else "base"
+        if runner_mode == "flush_only_25":
+            run_key = "fixed_25" if sig["is_oi_flush"] else "none"
+        else:
+            run_key = runner_mode
+
+        out = sig["outcomes"].get((size_key, run_key)) or sig["outcomes"][("base", "none")]
+        if use_fl:
+            flush_boosted += 1
+
         scale = min(HYBRID_SCALE_CAP, max(1.0, base_cap / INIT_CAP))
-        sym = sig["sym"]
         sp = specs.get(sym, {"min_qty": 0.001, "qty_step": 0.001, "min_notional": MIN_ORDER_USD, "max_lev": 50})
-        px = sig["entry_px"]
+        px = out["entry_px"]
         if sym in BLUECHIPS:
             base_qty = max(sp["min_qty"], round_step_floor(sp["min_qty"] * scale, sp["qty_step"]))
             if base_qty * px < sp["min_notional"]:
@@ -621,27 +928,26 @@ def run_sim_b5(signals, specs, start_ms, end_ms,
             target_notional = max(sp["min_notional"], ALT_BASE_USD * scale)
             base_qty = max(sp["min_qty"], round_step_ceil(target_notional / px, sp["qty_step"]))
 
-        total_qty = round_step_floor(base_qty * sig["size_mult"], sp["qty_step"])
+        total_qty = round_step_floor(base_qty * out["size_mult"], sp["qty_step"])
         notional = total_qty * px
         eff_lev = min(LEVERAGE_F3, sp["max_lev"])
         if notional / float(eff_lev) > eq * 0.85:
             continue
 
-        fee_cost_pct = sig["base_fee_rt"] + (sig["taker_sides"] * slippage_taker)
-        # Stress S2: perbesar hanya beban funding yang dibayar (paying), jangan perbesar rebate
-        raw_fc = sig["real_fund_cost_pct"]
+        fee_cost_pct = out["base_fee_rt"] + (out["taker_sides"] * slippage_taker)
+        raw_fc = out["real_fund_cost_pct"]
         eff_fc = (raw_fc * fund_mult) if raw_fc > 0 else raw_fc
         fund_cost_usd = notional * eff_fc
-        net_funding_usd += fund_cost_usd
 
-        raw_pnl = (notional * sig["gross_pct"]) - (notional * fee_cost_pct) - fund_cost_usd
+        raw_pnl = (notional * out["gross_pct"]) - (notional * fee_cost_pct) - fund_cost_usd
         pnl_usd = max(-eq * 0.95, raw_pnl)
 
         eq_before = max(0.01, eq)
         eq = max(0.01, eq + pnl_usd)
         ret_fracs.append(max(-0.95, pnl_usd / eq_before))
         day_pnl[day_key] += pnl_usd
-        active_pos.append((sig["exit_ts"], direction))
+        active_pos.append((out["exit_ts"], sym))
+        sym_busy_until[sym] = out["exit_ts"]
 
         # Hybrid Auto-Compound 50/50
         while eq >= (base_cap + WD_STEP):
@@ -672,8 +978,8 @@ def run_sim_b5(signals, specs, start_ms, end_ms,
         "avg_usd_mo": (wealth - INIT_CAP) / months,
         "wd_per_yr": vault / max(0.5, months / 12.0),
         "ret_fracs": ret_fracs, "worst_day_pct": worst_day_pct,
-        "blocked_samedir": blocked_samedir, "blocked_fund": blocked_fund,
-        "net_funding_usd": net_funding_usd,
+        "blocked_oi": blocked_oi, "blocked_resid": blocked_resid,
+        "flush_boosted": flush_boosted,
     }
 
 
@@ -707,20 +1013,21 @@ def run_mc(ret_fracs, n_runs=2000, seed=42):
 
 
 def eval_row(label, signals, specs, start_ms, mid_ms, end_ms,
-             max_same_dir, fund_veto, pre_min, pre_rate, fund_mult=1.0, slip=0.0002):
+             oi_veto, oi_fl, run_mode, rank_resid, min_resid,
+             fund_mult=1.0, slip=0.0002):
     day_ms = 86_400_000
     roll_win = 90 if SCAN_DAYS >= 365 else 60
     span_roll = max(1, (end_ms - roll_win * day_ms) - start_ms)
 
-    y1 = run_sim_b5(signals, specs, start_ms, mid_ms, max_same_dir, fund_veto, pre_min, pre_rate, fund_mult, slip)
-    y2 = run_sim_b5(signals, specs, mid_ms, end_ms, max_same_dir, fund_veto, pre_min, pre_rate, fund_mult, slip)
-    r = run_sim_b5(signals, specs, start_ms, end_ms, max_same_dir, fund_veto, pre_min, pre_rate, fund_mult, slip)
+    y1 = run_sim_layer4(signals, specs, start_ms, mid_ms, oi_veto, oi_fl, run_mode, rank_resid, min_resid, fund_mult, slip)
+    y2 = run_sim_layer4(signals, specs, mid_ms, end_ms, oi_veto, oi_fl, run_mode, rank_resid, min_resid, fund_mult, slip)
+    r = run_sim_layer4(signals, specs, start_ms, end_ms, oi_veto, oi_fl, run_mode, rank_resid, min_resid, fund_mult, slip)
 
     r_gs, r_dds = [], []
     for k in range(12):
         rs = start_ms + int(span_roll * k / 11.0)
-        rr = run_sim_b5(signals, specs, rs, min(end_ms, rs + roll_win * day_ms),
-                        max_same_dir, fund_veto, pre_min, pre_rate, fund_mult, slip)
+        rr = run_sim_layer4(signals, specs, rs, min(end_ms, rs + roll_win * day_ms),
+                            oi_veto, oi_fl, run_mode, rank_resid, min_resid, fund_mult, slip)
         r_gs.append(rr["growth"])
         r_dds.append(rr["max_dd"])
     r_pos = sum(1 for g in r_gs if g > 0)
@@ -736,11 +1043,12 @@ def eval_row(label, signals, specs, start_ms, mid_ms, end_ms,
     else:
         verdict = "❌ **NO-GO**"
 
+    info_tag = f"`{r['tot']}` (`-{r['blocked_oi']}OI/-{r['blocked_resid']}RS/+{r['flush_boosted']}FL`)"
     row = (
         f"| **{label}** | `{y1['growth']:+.1f}%` / `{y2['growth']:+.1f}%` | "
         f"**`${r['avg_usd_mo']:+.2f}/bln`** (`WD ${r['wd_per_yr']:.0f}/thn`) | "
         f"WD `${r['vault']:.0f}` + Cap `${r['base_cap']:.0f}` → **${r['wealth']:.2f} (`{r['growth']:+.1f}%`)** | "
-        f"`{r['tot']}` (Blok `{r['blocked_samedir']}SD/{r['blocked_fund']}FN`) | "
+        f"{info_tag} | "
         f"**{r['wr']:.1f}%** / PF {r['pf']:.2f} / `-{r['max_dd']:.1f}%` | "
         f"`{r['worst_day_pct']:+.1f}%` | `{r_pos}/12` / `-{r_wdd:.1f}%` | "
         f"`{mc['bt_prob']:.1f}%` / **`{mc['sh_dd50']:.1f}%`** | {verdict} |"
@@ -748,67 +1056,67 @@ def eval_row(label, signals, specs, start_ms, mid_ms, end_ms,
     return row, r, is_go
 
 
-def build_report(signals, funding_by_sym, specs, start_ms, end_ms):
+def build_report(signals, features_by_sym, oi_by_sym, ls_by_sym, specs, start_ms, end_ms):
     mid_ms = start_ms + (end_ms - start_ms) // 2
     hdr = (
-        "| Varian Pengaman `B5` (`M5-G8` Hybrid 50/50, P6, $60) | Thn 1 / Thn 2 | Avg Profit/Bln (`WD/Thn`) | "
-        "WD + Modal Kerja → Total Wealth | Trd (`Diblok SD/FN`) | WR / PF / MaxDD | Worst Day | "
+        "| Varian Upgrade Lapis 4 pada `B5+S4` (`P6`, $60) | Thn 1 / Thn 2 | Avg Profit/Bln (`WD/Thn`) | "
+        "WD + Modal Kerja → Total Wealth | Trd (`-OI/-RS/+FL`) | WR / PF / MaxDD | Worst Day | "
         "Roll 12x90H (`Pos / WorstDD`) | MC 2000x (`Prob / DD>=50%`) | Verdict |"
     )
     sep = "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |"
 
     lines = [
-        f"## 🛡️ UJI 1-MENIT {SCAN_DAYS} HARI — `B5` HYBRID 50/50: FILTER FUNDING RIIL & SAME-DIR CAP",
-        f"- **Rentang Data:** `{fmt_date(start_ms)}` s/d `{fmt_date(end_ms)}` | **Funding:** Data Historis Riil Bybit V5 (Zero Look-Ahead)",
+        f"## 🚀 UJI 1-MENIT {SCAN_DAYS} HARI — `B5+S4` UPGRADE LAPIS 4 (OI FLUSH · 70/30 RUNNER · BETA-RESIDUAL)",
+        f"- **Rentang Data:** `{fmt_date(start_ms)}` s/d `{fmt_date(end_ms)}` | **Data API V5:** 1m Kline, Funding Riil, OI 1H (Base-Coin), Account Ratio 1H, & BTC Benchmark (Zero Look-Ahead)",
         "",
-        "### 💎 BAGIAN 1: S1 Realistis (Funding Riil Bybit + Slip `0.02%`) — 10 Kombinasi",
+        "### 💎 BAGIAN 1: S1 Realistis (Funding Riil + Slip `0.02%`) — Ablasi 12 Konfigurasi",
         hdr, sep,
     ]
 
     s1_results = []
-    for idx, (lbl, msd, fv, pm, pr) in enumerate(TEST_CONFIGS):
-        row, res, is_go = eval_row(lbl, signals, specs, start_ms, mid_ms, end_ms, msd, fv, pm, pr, 1.0, 0.0002)
+    for idx, (lbl, oiv, oifl, rmode, rrank, mres) in enumerate(TEST_CONFIGS):
+        row, res, is_go = eval_row(lbl, signals, specs, start_ms, mid_ms, end_ms, oiv, oifl, rmode, rrank, mres, 1.0, 0.0002)
         lines.append(row)
-        s1_results.append((idx, lbl, msd, fv, pm, pr, res, is_go))
+        s1_results.append((idx, lbl, oiv, oifl, rmode, rrank, mres, res, is_go))
 
-    ranked = sorted(s1_results[1:], key=lambda x: (1 if x[7] else 0, x[6]["wealth"] - x[6]["max_dd"] * 1.5), reverse=True)
+    ranked = sorted(s1_results[1:], key=lambda x: (1 if x[8] else 0, x[7]["wealth"] - x[7]["max_dd"] * 1.5), reverse=True)
     s2_picks = [s1_results[0]] + ranked[:5]
 
     lines.extend([
         "",
-        "### 🔥 BAGIAN 2: Stress-Test S2 (Funding Bayar 2× + Slip `0.05%`) — Baseline `S0` vs Top-5",
+        "### 🔥 BAGIAN 2: Stress-Test S2 (Funding Bayar 2× + Slip `0.05%`) — Baseline `L0` vs Top-5",
         hdr, sep,
     ])
-    for _, lbl, msd, fv, pm, pr, _, _ in s2_picks:
-        row_s2, _, _ = eval_row(f"[S2] {lbl}", signals, specs, start_ms, mid_ms, end_ms, msd, fv, pm, pr, 2.0, 0.0005)
+    for _, lbl, oiv, oifl, rmode, rrank, mres, _, _ in s2_picks:
+        row_s2, _, _ = eval_row(f"[S2] {lbl}", signals, specs, start_ms, mid_ms, end_ms, oiv, oifl, rmode, rrank, mres, 2.0, 0.0005)
         lines.append(row_s2)
 
     lines.extend([
         "",
-        "### 📊 BAGIAN 3: Audit Funding Rate Historis Riil Bybit (`P6`, 730 Hari)",
-        "| Koin | Total Settle | Median Rate/8J | Max Rate/8J | Min Rate/8J | Settle `|r| >= 0.03%` | Settle `|r| >= 0.05%` |",
-        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
+        "### 📊 BAGIAN 3: Audit Kualitas Data OI 1H, Account Ratio 1H, & Beta-Residual (`P6` vs `BTCUSDT`)",
+        "| Koin | Bar OI 1H | Bar LS 1H | Median Beta 24J | Sinyal Total | Sinyal A+ OI Flush (`<= -1.5%`) | Sinyal Knife (`dOI > +0.5%`) | Median Resid Score |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ])
     for sym in P6_SYMBOLS:
-        rates = funding_by_sym.get(sym, {}).get("rate", [])
-        if not rates:
-            lines.append(f"| **{sym}** | `0` | `-` | `-` | `-` | `-` | `-` |")
-            continue
-        sr = sorted(rates)
-        med = sr[len(sr) // 2] * 100.0
-        mx = sr[-1] * 100.0
-        mn = sr[0] * 100.0
-        c3 = sum(1 for x in rates if abs(x) >= 0.0003)
-        c5 = sum(1 for x in rates if abs(x) >= 0.0005)
+        oi_cnt = len(oi_by_sym.get(sym, {}).get("ts", []))
+        ls_cnt = len(ls_by_sym.get(sym, {}).get("ts", []))
+        betas = features_by_sym.get(sym, {}).get("beta_24h", [])
+        med_beta = sorted(betas)[len(betas) // 2] if betas else 1.0
+        sym_sigs = [s for s in signals if s["sym"] == sym and start_ms <= s["entry_ts"] <= end_ms]
+        fl_cnt = sum(1 for s in sym_sigs if s["is_oi_flush"])
+        kn_cnt = sum(
+            1 for s in sym_sigs
+            if s["oi_chg_1h"] is not None and s["oi_chg_1h"] > 0.005
+            and ((s["dir"] == "LONG" and s["ret_1h"] < 0) or (s["dir"] == "SHORT" and s["ret_1h"] > 0))
+        )
+        rscores = sorted(s["resid_score"] for s in sym_sigs)
+        med_rs = (rscores[len(rscores) // 2] * 100.0) if rscores else 0.0
         lines.append(
-            f"| **{sym}** | `{len(rates)}` | `{med:+.4f}%` | `{mx:+.4f}%` | `{mn:+.4f}%` | "
-            f"`{c3}` ({c3/len(rates)*100:.1f}%) | `{c5}` ({c5/len(rates)*100:.1f}%) |"
+            f"| **{sym}** | `{oi_cnt}` | `{ls_cnt}` | `{med_beta:.2f}` | `{len(sym_sigs)}` | "
+            f"`{fl_cnt}` ({(fl_cnt/max(1,len(sym_sigs))*100):.1f}%) | "
+            f"`{kn_cnt}` ({(kn_cnt/max(1,len(sym_sigs))*100):.1f}%) | `{med_rs:+.2f}%` |"
         )
 
-    best_s1 = s1_results[0][6]
-    lines.append(
-        f"\n- **Net Funding USD `S0` (Positif = Bayar, Negatif = Terima):** `${best_s1['net_funding_usd']:+.2f}` selama {SCAN_DAYS} hari."
-    )
     return "\n".join(lines)
 
 
@@ -817,20 +1125,27 @@ def main():
     start_ms = end_ms - SCAN_DAYS * 86_400_000
     warmup_start_ms = start_ms - 14 * 86_400_000
 
-    print(f"🛡️ UJI 1-MENIT {SCAN_DAYS} HARI — B5 HYBRID 50/50 (FUNDING RIIL + SAME-DIR CAP)...")
+    print(f"🚀 UJI 1-MENIT {SCAN_DAYS} HARI — B5+S4 UPGRADE LAPIS 4 (OI FLUSH + L1 RUNNER + BETA-RESIDUAL)...")
     specs = fetch_specs(P6_SYMBOLS)
-    features_by_sym, funding_by_sym = {}, {}
+
+    print(f"  ⬇️ Fetch 15m Benchmark: {BENCHMARK_SYM}...")
+    btc_kl = fetch_15m_klines(BENCHMARK_SYM, warmup_start_ms, end_ms)
+    btc_close_map = dict(zip(btc_kl["t"], btc_kl["c"]))
+
+    features_by_sym, funding_by_sym, oi_by_sym, ls_by_sym = {}, {}, {}, {}
     for idx, sym in enumerate(P6_SYMBOLS, 1):
-        print(f"  ⬇️ Fetch 15m Kline & Funding Riil [{idx}/{len(P6_SYMBOLS)}]: {sym}...")
+        print(f"  ⬇️ Fetch 15m Kline, Funding, OI 1H & LS Ratio [{idx}/{len(P6_SYMBOLS)}]: {sym}...")
         kl = fetch_15m_klines(sym, warmup_start_ms, end_ms)
         if len(kl["t"]) >= 1000:
-            features_by_sym[sym] = prepare_symbol_features(kl)
+            features_by_sym[sym] = prepare_symbol_features(kl, btc_close_map)
         funding_by_sym[sym] = fetch_funding_history(sym, start_ms, end_ms)
+        oi_by_sym[sym] = fetch_open_interest_1h(sym, warmup_start_ms, end_ms)
+        ls_by_sym[sym] = fetch_account_ratio_1h(sym, warmup_start_ms, end_ms)
 
-    signals = extract_b5_1m_signals(features_by_sym, funding_by_sym, start_ms, end_ms)
-    print(f"  🎯 Total trade 1m B5 P6 ditemukan: {len(signals)}")
+    signals = extract_layer4_1m_signals(features_by_sym, funding_by_sym, oi_by_sym, ls_by_sym, start_ms, end_ms)
+    print(f"  🎯 Total kandidat entry 1m B5+S4 P6 ditemukan: {len(signals)}")
 
-    report = build_report(signals, funding_by_sym, specs, start_ms, end_ms)
+    report = build_report(signals, features_by_sym, oi_by_sym, ls_by_sym, specs, start_ms, end_ms)
     print("\n" + report)
     summary_path = os.getenv("GITHUB_STEP_SUMMARY", "").strip()
     if summary_path:
