@@ -9,15 +9,20 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 
 # ==============================================================================
-# UJI GAS-PEDAL 1-MENIT (730 HARI) — F3 M5 (P6, MODAL $60)
+# UJI 3 TUAS PENINGKATAN 1-MENIT (730 HARI) — F3 M5-G8 (P6, $60, 4 SLOT, ALT $25)
 # ==============================================================================
-# Memetakan batas maksimal profit bulanan ($/bln) yang masih aman (MC DD>=50% < 5%)
-# pada konfigurasi pemenang M5 (Step 0.8/1.6%, TP 0.65%, RSI 38/62, ADX4H<=25):
-#   - Pool P6     : ETHUSDT, SOLUSDT, XRPUSDT, DOGEUSDT, BNBUSDT, AVAXUSDT
-#   - Alt Lot L1  : $10 vs $15 vs $20 vs $25 (ETH tetap 1x minQty = 0.01 ETH)
-#   - Slot Paralel: 3 Slot vs 4 Slot
-#   - Auto-WD     : Step $10 (Modal kerja dijaga di $60)
-#   - Aturan 1m   : Kronologis ketat, Anti-Phantom TP, SL menang jika bentrok
+# Menguji 3 tuas struktural di atas pemenang M5-G8 secara kronologis 1-menit:
+#   1. Perpanjangan Sesi : 07:00-16:00 UTC (Baseline) vs 07:00-20:00 UTC (Full NY)
+#   2. Manajemen Exit    : Time-Exit 8J vs Time-Exit 12J vs Soft BE-6J (+0.15%)
+#   3. Manajemen Modal   : Auto-WD 100% (Fixed $60) vs Hybrid Auto-Compound 50/50
+#                          (tiap profit $10 -> $5 WD ke Vault, $5 tambah modal kerja
+#                           & scale lot proporsional hingga cap aman 3.0x)
+#
+# Aturan 1m Ketat:
+#   - Anti-Phantom TP (TP avg baru aktif menit m+1 setelah layer baru terisi)
+#   - Worst-Case SL (jika SL dan TP/Layer kena di menit yang sama, SL menang)
+#   - Realisme Soft BE-6J: jika open menit ke-360 sudah melewati target BE,
+#     eksekusi dihitung Taker di harga open (bukan limit khayalan).
 # ==============================================================================
 
 BYBIT_BASE = os.getenv("BYBIT_API_BASE", "https://api.bybit.com").rstrip("/")
@@ -31,6 +36,10 @@ BLUECHIPS = {"ETHUSDT", "BTCUSDT"}
 
 INIT_CAP = 60.0
 WD_STEP = 10.0
+MAX_SLOTS = 4
+ALT_BASE_USD = 25.0
+HYBRID_SCALE_CAP = 3.0  # Batas aman maksimal scaling lot (3x = Alt $75 L1)
+
 FEE_MAKER_SIDE = 0.0002
 FEE_TAKER_SIDE = 0.00055
 LEVERAGE_F3 = 100
@@ -44,16 +53,23 @@ RSI_SHORT = 62.0
 STEP2 = 0.008
 STEP3 = 0.016
 TP_AVG_PCT = 0.0065
+SOFT_BE_TP_PCT = 0.0015  # +0.15% di atas avg_entry (tutup fee + funding, tetap hijau)
 
-GAS_CONFIGS = [
-    ("G1. 3 Slot | Alt $10 (M5 Baseline)", 3, 10.0),
-    ("G2. 3 Slot | Alt $15", 3, 15.0),
-    ("G3. 3 Slot | Alt $20", 3, 20.0),
-    ("G4. 3 Slot | Alt $25", 3, 25.0),
-    ("G5. 4 Slot | Alt $10", 4, 10.0),
-    ("G6. 4 Slot | Alt $15", 4, 15.0),
-    ("G7. 4 Slot | Alt $20", 4, 20.0),
-    ("G8. 4 Slot | Alt $25", 4, 25.0),
+# (label, sess_end_utc, max_hold_min, soft_be_min, cap_mode)
+# cap_mode: "wd100" (Auto-WD 100% tiap $10) | "hybrid50" ($5 WD + $5 compound & scale lot)
+BOOST_CONFIGS = [
+    ("B0. Baseline M5-G8 (07-16 · Exit 8J · WD 100%)", 16, 480, None, "wd100"),
+    ("B1. Sesi 07-20 (Exit 8J · WD 100%)", 20, 480, None, "wd100"),
+    ("B2. Time-Exit 12J (07-16 · Exit 12J · WD 100%)", 16, 720, None, "wd100"),
+    ("B3. Soft BE-6J / Max 8J (07-16 · WD 100%)", 16, 480, 360, "wd100"),
+    ("B4. Soft BE-6J / Max 12J (07-16 · WD 100%)", 16, 720, 360, "wd100"),
+    ("B5. Hybrid 50/50 (07-16 · Exit 8J · Comp 50/50)", 16, 480, None, "hybrid50"),
+    ("B6. Sesi 07-20 + Exit 12J (WD 100%)", 20, 720, None, "wd100"),
+    ("B7. Sesi 07-20 + Soft BE-6J / Max 8J (WD 100%)", 20, 480, 360, "wd100"),
+    ("B8. Sesi 07-20 + Soft BE-6J / Max 12J (WD 100%)", 20, 720, 360, "wd100"),
+    ("B9. Sesi 07-20 + Exit 8J + Hybrid 50/50", 20, 480, None, "hybrid50"),
+    ("B10. Sesi 07-16 + Soft BE-6J/12J + Hybrid 50/50", 16, 720, 360, "hybrid50"),
+    ("B11. Sesi 07-20 + Soft BE-6J/12J + Hybrid 50/50", 20, 720, 360, "hybrid50"),
 ]
 
 
@@ -80,7 +96,7 @@ def count_funding_settlements(entry_ts_ms, exit_ts_ms):
 
 
 def _headers():
-    h = {"Accept": "application/json", "User-Agent": "ApexF3GasPedal1m/1.0"}
+    h = {"Accept": "application/json", "User-Agent": "ApexF3M5G8Boost1m/1.0"}
     if RELAY_SECRET:
         h["x-relay-secret"] = RELAY_SECRET
     return h
@@ -311,9 +327,9 @@ def prepare_symbol_features(kl):
     }
 
 
-def is_liquid_session(ts_ms):
+def is_in_session(ts_ms, sess_end_utc):
     dt = datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc)
-    return (dt.weekday() < 5) and (7 <= dt.hour < 16)
+    return (dt.weekday() < 5) and (7 <= dt.hour < sess_end_utc)
 
 
 def merge_1m_windows(windows, max_span_ms=980 * 60_000):
@@ -332,7 +348,60 @@ def merge_1m_windows(windows, max_span_ms=980 * 60_000):
     return blocks
 
 
-def simulate_m5_1m(sym, sig_close_ms, c15_val, atr15_val, direction, bars_1m):
+def fetch_superset_1m_and_cands(features_by_sym, start_ms, end_ms, custom_1m_map=None):
+    """Tarik semua kandidat sesi terluas (07:00-20:00 UTC) dan jendela 1m hingga 12 jam (755 mnt) SEKALI saja."""
+    cands_by_sym = {}
+    all_blocks = []
+    for sym, f in features_by_sym.items():
+        t, rsi14, atr14, c = f["t"], f["rsi14"], f["atr14"], f["c"]
+        b1h, adx4h = f["bias_1h"], f["adx_4h"]
+        cands, wins = [], []
+        for i in range(120, len(t) - 55):
+            if t[i] < start_ms - 86_400_000 or t[i] > end_ms:
+                continue
+            if not is_in_session(t[i], 20) or rsi14[i] is None or atr14[i] is None:
+                continue
+            if adx4h[i] is not None and adx4h[i] > ADX_4H_MAX:
+                continue
+            direction = None
+            if rsi14[i] <= RSI_LONG and b1h[i] >= 0:
+                direction = "LONG"
+            elif rsi14[i] >= RSI_SHORT and b1h[i] <= 0:
+                direction = "SHORT"
+            if not direction:
+                continue
+            dt_hour = datetime.fromtimestamp(t[i] / 1000.0, tz=timezone.utc).hour
+            sig_close_ms = t[i] + 900_000
+            cands.append((sig_close_ms, dt_hour, c[i], atr14[i], direction))
+            # 30 mnt entry + 720 mnt hold (12 jam) + 5 mnt buffer = 755 mnt
+            wins.append((sig_close_ms, sig_close_ms + 755 * 60_000))
+        cands_by_sym[sym] = cands
+        for bs, be in merge_1m_windows(wins):
+            all_blocks.append((sym, bs, be))
+
+    bars_1m_by_sym = {sym: {} for sym in features_by_sym}
+    if custom_1m_map is not None:
+        bars_1m_by_sym = custom_1m_map
+    else:
+        print(f"  ⏱️ Tarik superset {len(all_blocks)} blok 1-menit (07-20 UTC, hold s/d 12J, {MAX_WORKERS} worker)...")
+        done = 0
+        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
+            futs = {ex.submit(fetch_1m_block, sym, bs, be): sym for sym, bs, be in all_blocks}
+            for fut in as_completed(futs):
+                sym = futs[fut]
+                try:
+                    bars_1m_by_sym[sym].update(fut.result())
+                except Exception as e:
+                    print(f"  ⚠️ Error blok 1m {sym}: {e}")
+                done += 1
+                if done % 300 == 0 or done == len(all_blocks):
+                    print(f"     ... progres 1m: {done}/{len(all_blocks)} blok selesai")
+
+    return cands_by_sym, bars_1m_by_sym
+
+
+def simulate_trade_1m(sym, sig_close_ms, c15_val, atr15_val, direction, bars_1m,
+                      max_hold_min=480, soft_be_min=None):
     is_long = (direction == "LONG")
     limit_px = (c15_val - 0.12 * atr15_val) if is_long else (c15_val + 0.12 * atr15_val)
 
@@ -363,11 +432,11 @@ def simulate_m5_1m(sym, sig_close_ms, c15_val, atr15_val, direction, bars_1m):
     filled_layers = 1
     tot_units = layer_mults[0]
     tot_cost = layer_mults[0] * p1
-    max_hold_min = 480
     exit_ts = entry_ts + max_hold_min * 60_000
     last_close = p1
     exit_px = p1
     exit_fee, exit_is_taker, is_sl_hit = FEE_TAKER_SIDE, 1.0, False
+    exit_type = "TIME_EXIT"
 
     for m in range(1, max_hold_min + 1):
         ts = entry_ts + m * 60_000
@@ -377,6 +446,7 @@ def simulate_m5_1m(sym, sig_close_ms, c15_val, atr15_val, direction, bars_1m):
         op, hi, lo, cl = bar
         last_close = cl
 
+        # 1. Worst-Case SL selalu dicek duluan
         hit_sl = (lo <= sl_px) if is_long else (hi >= sl_px)
         if hit_sl:
             while filled_layers < len(layer_mults):
@@ -387,8 +457,10 @@ def simulate_m5_1m(sym, sig_close_ms, c15_val, atr15_val, direction, bars_1m):
                 filled_layers += 1
             exit_ts, exit_px = ts, sl_px
             exit_fee, exit_is_taker, is_sl_hit = FEE_TAKER_SIDE, 1.0, True
+            exit_type = "SL"
             break
 
+        # 2. Layer baru (Anti-Phantom TP: jika layer baru terisi, TP baru aktif menit m+1)
         added_this_min = False
         while filled_layers < len(layer_mults):
             nxt_px = layer_pxs[filled_layers]
@@ -401,15 +473,44 @@ def simulate_m5_1m(sym, sig_close_ms, c15_val, atr15_val, direction, bars_1m):
             else:
                 break
 
+        # 3. Cek TP Normal atau Soft BE-6J
         if not added_this_min:
             avg_entry = tot_cost / tot_units
-            cur_tp_pct = 0.012 if filled_layers == 1 else TP_AVG_PCT
-            tp_px = avg_entry * (1.0 + cur_tp_pct) if is_long else avg_entry * (1.0 - cur_tp_pct)
-            hit_tp = (hi >= tp_px) if is_long else (lo <= tp_px)
-            if hit_tp:
-                exit_ts, exit_px = ts, tp_px
-                exit_fee, exit_is_taker = FEE_MAKER_SIDE, 0.0
-                break
+            in_soft_be = (soft_be_min is not None and m >= soft_be_min)
+            if in_soft_be:
+                tp_px = avg_entry * (1.0 + SOFT_BE_TP_PCT) if is_long else avg_entry * (1.0 - SOFT_BE_TP_PCT)
+                # Realisme: jika harga open sudah melewati target BE saat TP digeser, isi sebagai Taker di open
+                if is_long:
+                    if op >= tp_px:
+                        exit_ts, exit_px = ts, op
+                        exit_fee, exit_is_taker = FEE_TAKER_SIDE, 1.0
+                        exit_type = "SOFT_BE"
+                        break
+                    if hi >= tp_px:
+                        exit_ts, exit_px = ts, tp_px
+                        exit_fee, exit_is_taker = FEE_MAKER_SIDE, 0.0
+                        exit_type = "SOFT_BE"
+                        break
+                else:
+                    if op <= tp_px:
+                        exit_ts, exit_px = ts, op
+                        exit_fee, exit_is_taker = FEE_TAKER_SIDE, 1.0
+                        exit_type = "SOFT_BE"
+                        break
+                    if lo <= tp_px:
+                        exit_ts, exit_px = ts, tp_px
+                        exit_fee, exit_is_taker = FEE_MAKER_SIDE, 0.0
+                        exit_type = "SOFT_BE"
+                        break
+            else:
+                cur_tp_pct = 0.012 if filled_layers == 1 else TP_AVG_PCT
+                tp_px = avg_entry * (1.0 + cur_tp_pct) if is_long else avg_entry * (1.0 - cur_tp_pct)
+                hit_tp = (hi >= tp_px) if is_long else (lo <= tp_px)
+                if hit_tp:
+                    exit_ts, exit_px = ts, tp_px
+                    exit_fee, exit_is_taker = FEE_MAKER_SIDE, 0.0
+                    exit_type = f"TP_L{filled_layers}"
+                    break
     else:
         exit_px = last_close
 
@@ -421,65 +522,25 @@ def simulate_m5_1m(sym, sig_close_ms, c15_val, atr15_val, direction, bars_1m):
         "entry_px": avg_entry, "gross_pct": gross_pct,
         "base_fee_rt": FEE_MAKER_SIDE + exit_fee,
         "taker_sides": exit_is_taker, "size_mult": tot_units,
-        "is_sl_hit": is_sl_hit,
+        "is_sl_hit": is_sl_hit, "exit_type": exit_type,
         "fund_events": count_funding_settlements(entry_ts, exit_ts),
     }
 
 
-def extract_m5_1m_signals(features_by_sym, start_ms, end_ms, custom_1m_map=None):
-    cands_by_sym = {}
-    all_blocks = []
-    for sym, f in features_by_sym.items():
-        t, rsi14, atr14, c = f["t"], f["rsi14"], f["atr14"], f["c"]
-        b1h, adx4h = f["bias_1h"], f["adx_4h"]
-        cands, wins = [], []
-        for i in range(120, len(t) - 40):
-            if t[i] < start_ms - 86_400_000 or t[i] > end_ms:
-                continue
-            if not is_liquid_session(t[i]) or rsi14[i] is None or atr14[i] is None:
-                continue
-            if adx4h[i] is not None and adx4h[i] > ADX_4H_MAX:
-                continue
-            direction = None
-            if rsi14[i] <= RSI_LONG and b1h[i] >= 0:
-                direction = "LONG"
-            elif rsi14[i] >= RSI_SHORT and b1h[i] <= 0:
-                direction = "SHORT"
-            if not direction:
-                continue
-            sig_close_ms = t[i] + 900_000
-            cands.append((sig_close_ms, c[i], atr14[i], direction))
-            wins.append((sig_close_ms, sig_close_ms + 515 * 60_000))
-        cands_by_sym[sym] = cands
-        for bs, be in merge_1m_windows(wins):
-            all_blocks.append((sym, bs, be))
-
-    bars_1m_by_sym = {sym: {} for sym in features_by_sym}
-    if custom_1m_map is not None:
-        bars_1m_by_sym = custom_1m_map
-    else:
-        print(f"  ⏱️ Tarik cepat {len(all_blocks)} blok 1-menit khusus M5 P6 ({MAX_WORKERS} worker)...")
-        done = 0
-        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
-            futs = {ex.submit(fetch_1m_block, sym, bs, be): sym for sym, bs, be in all_blocks}
-            for fut in as_completed(futs):
-                sym = futs[fut]
-                try:
-                    bars_1m_by_sym[sym].update(fut.result())
-                except Exception as e:
-                    print(f"  ⚠️ Error blok 1m {sym}: {e}")
-                done += 1
-                if done % 250 == 0 or done == len(all_blocks):
-                    print(f"     ... progres 1m: {done}/{len(all_blocks)} blok selesai")
-
+def build_signals_for_profile(cands_by_sym, bars_1m_by_sym, sess_end_utc, max_hold_min, soft_be_min):
     merged = []
     for sym, cands in cands_by_sym.items():
         b1m = bars_1m_by_sym.get(sym, {})
         cd = 0
-        for sig_close_ms, c15_val, atr15_val, direction in cands:
+        for sig_close_ms, dt_hour, c15_val, atr15_val, direction in cands:
+            if dt_hour >= sess_end_utc:
+                continue
             if sig_close_ms < cd:
                 continue
-            out = simulate_m5_1m(sym, sig_close_ms, c15_val, atr15_val, direction, b1m)
+            out = simulate_trade_1m(
+                sym, sig_close_ms, c15_val, atr15_val, direction, b1m,
+                max_hold_min=max_hold_min, soft_be_min=soft_be_min,
+            )
             if out:
                 merged.append(out)
                 cd = out["exit_ts"]
@@ -487,12 +548,14 @@ def extract_m5_1m_signals(features_by_sym, start_ms, end_ms, custom_1m_map=None)
     return merged
 
 
-def run_sim(signals, specs, start_ms, end_ms, max_slots=3, alt_base_usd=10.0,
-            funding_per_8h=0.0001, slippage_taker=0.0002, use_vault_wd=False):
+def run_sim(signals, specs, start_ms, end_ms, cap_mode="wd100",
+            funding_per_8h=0.0001, slippage_taker=0.0002):
     eq, peak, max_dd = INIT_CAP, INIT_CAP, 0.0
+    base_cap = INIT_CAP
     vault = 0.0
     trades_log, ret_fracs = [], []
-    day_pnl, day_sl_count, day_start_eq = {}, {}, {}
+    exit_counts = {"TP_L1": 0, "TP_L2": 0, "TP_L3": 0, "SOFT_BE": 0, "SL": 0, "TIME_EXIT": 0}
+    day_pnl, day_start_eq = {}, {}
     active_exits = []
 
     for sig in signals:
@@ -503,24 +566,31 @@ def run_sim(signals, specs, start_ms, end_ms, max_slots=3, alt_base_usd=10.0,
             break
 
         active_exits = [ex for ex in active_exits if ex > ts]
-        if len(active_exits) >= max_slots:
+        if len(active_exits) >= MAX_SLOTS:
             continue
 
         day_key = fmt_date(ts)
         if day_key not in day_start_eq:
             day_start_eq[day_key] = eq
             day_pnl[day_key] = 0.0
-            day_sl_count[day_key] = 0
         if day_pnl[day_key] <= -(day_start_eq[day_key] * DAILY_LOSS_KILL):
             continue
+
+        # Scaling lot khusus Hybrid 50/50 mengikuti pertumbuhan base_cap (dibatasi cap aman)
+        scale = 1.0
+        if cap_mode == "hybrid50":
+            scale = min(HYBRID_SCALE_CAP, max(1.0, base_cap / INIT_CAP))
 
         sym = sig["sym"]
         sp = specs.get(sym, {"min_qty": 0.001, "qty_step": 0.001, "min_notional": MIN_ORDER_USD, "max_lev": 50})
         px = sig["entry_px"]
         if sym in BLUECHIPS:
-            base_qty = max(sp["min_qty"], round_step_ceil(sp["min_notional"] / px, sp["qty_step"]))
+            raw_blue_qty = sp["min_qty"] * scale
+            base_qty = max(sp["min_qty"], round_step_floor(raw_blue_qty, sp["qty_step"]))
+            if base_qty * px < sp["min_notional"]:
+                base_qty = max(sp["min_qty"], round_step_ceil(sp["min_notional"] / px, sp["qty_step"]))
         else:
-            target_notional = max(sp["min_notional"], alt_base_usd)
+            target_notional = max(sp["min_notional"], ALT_BASE_USD * scale)
             base_qty = max(sp["min_qty"], round_step_ceil(target_notional / px, sp["qty_step"]))
 
         total_qty = round_step_floor(base_qty * sig["size_mult"], sp["qty_step"])
@@ -539,14 +609,22 @@ def run_sim(signals, specs, start_ms, end_ms, max_slots=3, alt_base_usd=10.0,
         eq = max(0.01, eq + pnl_usd)
         ret_fracs.append(max(-0.95, pnl_usd / eq_before))
         day_pnl[day_key] += pnl_usd
-        if sig.get("is_sl_hit") and pnl_usd < 0:
-            day_sl_count[day_key] += 1
         active_exits.append(sig["exit_ts"])
 
-        if use_vault_wd:
+        et = sig.get("exit_type", "TIME_EXIT")
+        exit_counts[et] = exit_counts.get(et, 0) + 1
+
+        if cap_mode == "wd100":
             while eq >= (INIT_CAP + WD_STEP):
                 eq -= WD_STEP
                 vault += WD_STEP
+                peak = min(peak, eq)
+        elif cap_mode == "hybrid50":
+            while eq >= (base_cap + WD_STEP):
+                half = WD_STEP * 0.5
+                eq -= half
+                vault += half
+                base_cap += half
                 peak = min(peak, eq)
 
         peak = max(peak, eq)
@@ -566,10 +644,11 @@ def run_sim(signals, specs, start_ms, end_ms, max_slots=3, alt_base_usd=10.0,
 
     return {
         "tot": tot, "wr": wr, "pf": pf, "max_dd": max_dd,
-        "eq": eq, "vault": vault, "wealth": wealth, "growth": growth,
+        "eq": eq, "base_cap": base_cap, "vault": vault, "wealth": wealth, "growth": growth,
         "avg_usd_mo": (wealth - INIT_CAP) / months,
         "wd_per_yr": vault / max(0.5, months / 12.0),
         "ret_fracs": ret_fracs, "worst_day_pct": worst_day_pct,
+        "exit_counts": exit_counts,
     }
 
 
@@ -602,20 +681,19 @@ def run_mc(ret_fracs, n_runs=2000, seed=42):
     }
 
 
-def eval_gas_row(label, signals, specs, start_ms, mid_ms, end_ms, max_slots, alt_usd, f_rate=0.0001, slip=0.0002):
+def eval_boost_row(label, signals, specs, start_ms, mid_ms, end_ms, cap_mode, f_rate=0.0001, slip=0.0002):
     day_ms = 86_400_000
     roll_win = 90 if SCAN_DAYS >= 365 else 60
     span_roll = max(1, (end_ms - roll_win * day_ms) - start_ms)
 
-    y1 = run_sim(signals, specs, start_ms, mid_ms, max_slots, alt_usd, f_rate, slip, False)
-    y2 = run_sim(signals, specs, mid_ms, end_ms, max_slots, alt_usd, f_rate, slip, False)
-    r = run_sim(signals, specs, start_ms, end_ms, max_slots, alt_usd, f_rate, slip, False)
-    rw = run_sim(signals, specs, start_ms, end_ms, max_slots, alt_usd, f_rate, slip, True)
+    y1 = run_sim(signals, specs, start_ms, mid_ms, cap_mode, f_rate, slip)
+    y2 = run_sim(signals, specs, mid_ms, end_ms, cap_mode, f_rate, slip)
+    r = run_sim(signals, specs, start_ms, end_ms, cap_mode, f_rate, slip)
 
     r_gs, r_dds = [], []
     for k in range(12):
         rs = start_ms + int(span_roll * k / 11.0)
-        rr = run_sim(signals, specs, rs, min(end_ms, rs + roll_win * day_ms), max_slots, alt_usd, f_rate, slip)
+        rr = run_sim(signals, specs, rs, min(end_ms, rs + roll_win * day_ms), cap_mode, f_rate, slip)
         r_gs.append(rr["growth"])
         r_dds.append(rr["max_dd"])
     r_pos = sum(1 for g in r_gs if g > 0)
@@ -623,57 +701,96 @@ def eval_gas_row(label, signals, specs, start_ms, mid_ms, end_ms, max_slots, alt
     mc = run_mc(r["ret_fracs"], MC_RUNS)
 
     both_pos = (y1["growth"] > 0 and y2["growth"] > 0)
-    if both_pos and r["pf"] >= 1.15 and mc["bt_prob"] >= 85.0 and mc["sh_dd50"] < 5.0 and r["max_dd"] <= 40.0:
+    is_go = both_pos and r["pf"] >= 1.15 and mc["bt_prob"] >= 85.0 and mc["sh_dd50"] < 5.0 and r["max_dd"] <= 40.0
+    if is_go:
         verdict = "✅ **GO**"
     elif both_pos and r["pf"] >= 1.10 and mc["sh_dd50"] < 10.0:
         verdict = "⚠️ **BATAS**"
     else:
-        verdict = "❌ **OVER-RISK**"
+        verdict = "❌ **NO-GO**"
+
+    days = max(1.0, (end_ms - start_ms) / 86_400_000.0)
+    trd_day = r["tot"] / days
+    cap_tag = f"Cap `${r['base_cap']:.0f}`" if cap_mode == "hybrid50" else "Cap `$60`"
 
     row = (
         f"| **{label}** | `{y1['growth']:+.1f}%` / `{y2['growth']:+.1f}%` | "
-        f"**`${rw['avg_usd_mo']:+.2f}/bln`** (`WD ${rw['wd_per_yr']:.0f}/thn`) | "
-        f"**${r['eq']:.2f} (`{r['growth']:+.1f}%`)** | "
-        f"WD `${rw['vault']:.0f}` → **${rw['wealth']:.2f} (`{rw['growth']:+.1f}%`)** | "
+        f"**`${r['avg_usd_mo']:+.2f}/bln`** (`WD ${r['wd_per_yr']:.0f}/thn`) | "
+        f"WD `${r['vault']:.0f}` + {cap_tag} → **${r['wealth']:.2f} (`{r['growth']:+.1f}%`)** | "
+        f"`{r['tot']}` (`{trd_day:.2f}/hr`) | "
         f"**{r['wr']:.1f}%** / PF {r['pf']:.2f} / `-{r['max_dd']:.1f}%` | "
         f"`{r['worst_day_pct']:+.1f}%` | `{r_pos}/12` / `-{r_wdd:.1f}%` | "
         f"`{mc['bt_prob']:.1f}%` / **`{mc['sh_dd50']:.1f}%`** | {verdict} |"
     )
-    return row, mc["sh_dd50"] < 5.0
+    return row, r, is_go
 
 
-def build_report(signals, specs, start_ms, end_ms):
+def build_report(cands_by_sym, bars_1m_by_sym, specs, start_ms, end_ms):
     mid_ms = start_ms + (end_ms - start_ms) // 2
     hdr = (
-        "| Konfigurasi Gas-Pedal (`M5`, P6, $60) | Thn 1 / Thn 2 | Avg Profit/Bln (`WD/Thn`) | "
-        "Compound (`Growth`) | Auto-WD (`WD / Wealth`) | WR / PF / MaxDD | Worst Day | "
+        "| Varian Uji 1-Menit (`M5-G8`, P6, $60, 4S, Alt $25) | Thn 1 / Thn 2 | Avg Profit/Bln (`WD/Thn`) | "
+        "WD + Modal Kerja → Total Wealth | Trd (`Trd/Hr`) | WR / PF / MaxDD | Worst Day | "
         "Roll 12x90H (`Pos / WorstDD`) | MC 2000x (`Prob / DD>=50%`) | Verdict |"
     )
     sep = "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |"
 
+    # Cache sinyal 1m per profil (sess_end_utc, max_hold_min, soft_be_min)
+    sig_cache = {}
+    for _, sess_end, hold_m, be_m, _ in BOOST_CONFIGS:
+        key = (sess_end, hold_m, be_m)
+        if key not in sig_cache:
+            sig_cache[key] = build_signals_for_profile(cands_by_sym, bars_1m_by_sym, sess_end, hold_m, be_m)
+
     lines = [
-        f"## ⚡ UJI GAS-PEDAL 1-MENIT {SCAN_DAYS} HARI — `M5` (P6, MODAL $60, ALT LOT $10–$25)",
-        f"- **Rentang Data:** `{fmt_date(start_ms)}` s/d `{fmt_date(end_ms)}` | **Syarat Aman:** `MC DD>=50% < 5.0%` & `MaxDD <= 40%`",
+        f"## 🚀 UJI 3 TUAS PENINGKATAN 1-MENIT {SCAN_DAYS} HARI — `M5-G8` (P6, $60, 4 SLOT, ALT $25)",
+        f"- **Rentang Data:** `{fmt_date(start_ms)}` s/d `{fmt_date(end_ms)}` | **Syarat Aman:** `PF >= 1.15`, `MaxDD <= 40%`, `MC DD>=50% < 5.0%`",
         "",
-        "### 💎 BAGIAN 1: S1 Realistis (Fund `0.01%/8j`, Slip `0.02%`) — 3 Slot & 4 Slot × Alt Lot `$10–$25`",
+        "### 💎 BAGIAN 1: S1 Realistis (Fund `0.01%/8j`, Slip `0.02%`) — 12 Varian Kombinasi",
         hdr, sep,
     ]
 
-    safe_list = []
-    for lbl, slots, alt_usd in GAS_CONFIGS:
-        row, is_safe = eval_gas_row(lbl, signals, specs, start_ms, mid_ms, end_ms, slots, alt_usd, 0.0001, 0.0002)
+    s1_results = []
+    exit_dist_targets = {}
+    for idx, (lbl, sess_end, hold_m, be_m, cap_mode) in enumerate(BOOST_CONFIGS):
+        sigs = sig_cache[(sess_end, hold_m, be_m)]
+        row, res, is_go = eval_boost_row(lbl, sigs, specs, start_ms, mid_ms, end_ms, cap_mode, 0.0001, 0.0002)
         lines.append(row)
-        if is_safe:
-            safe_list.append((lbl, slots, alt_usd))
+        s1_results.append((idx, lbl, sess_end, hold_m, be_m, cap_mode, res, is_go))
+        if idx in (0, 2, 3, 4, 8):
+            exit_dist_targets[lbl] = res
+
+    # Pilih B0 + Top-5 varian terbaik (prioritas GO lalu Wealth tertinggi) untuk S2 Stress-Test
+    ranked = sorted(s1_results[1:], key=lambda x: (1 if x[7] else 0, x[6]["wealth"]), reverse=True)
+    s2_picks = [s1_results[0]] + ranked[:5]
 
     lines.extend([
         "",
-        "### 🔥 BAGIAN 2: Stress-Test S2 3x (Fund `0.03%/8j`, Slip `0.05%`) — Khusus Konfigurasi Aman (`MC DD>=50% < 5%`)",
+        "### 🔥 BAGIAN 2: Stress-Test S2 3x (Fund `0.03%/8j`, Slip `0.05%`) — Baseline `B0` vs Top-5",
         hdr, sep,
     ])
-    for lbl, slots, alt_usd in safe_list:
-        row_s2, _ = eval_gas_row(f"[S2 3x] {lbl}", signals, specs, start_ms, mid_ms, end_ms, slots, alt_usd, 0.0003, 0.0005)
+    for _, lbl, sess_end, hold_m, be_m, cap_mode, _, _ in s2_picks:
+        sigs = sig_cache[(sess_end, hold_m, be_m)]
+        row_s2, _, _ = eval_boost_row(f"[S2 3x] {lbl}", sigs, specs, start_ms, mid_ms, end_ms, cap_mode, 0.0003, 0.0005)
         lines.append(row_s2)
+
+    lines.extend([
+        "",
+        "### 📊 BAGIAN 3: Distribusi Hasil Exit 1-Menit (Efek `12J` & `Soft BE-6J`)",
+        "| Varian | Total Trd | TP L1 | TP L2 | TP L3 | Soft BE-6J | Hard SL | Time-Exit |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+    ])
+    for lbl, res in exit_dist_targets.items():
+        ec = res["exit_counts"]
+        tot = max(1, res["tot"])
+        lines.append(
+            f"| **{lbl}** | `{res['tot']}` | "
+            f"`{ec['TP_L1']}` ({ec['TP_L1']/tot*100:.1f}%) | "
+            f"`{ec['TP_L2']}` ({ec['TP_L2']/tot*100:.1f}%) | "
+            f"`{ec['TP_L3']}` ({ec['TP_L3']/tot*100:.1f}%) | "
+            f"`{ec['SOFT_BE']}` ({ec['SOFT_BE']/tot*100:.1f}%) | "
+            f"`{ec['SL']}` ({ec['SL']/tot*100:.1f}%) | "
+            f"`{ec['TIME_EXIT']}` ({ec['TIME_EXIT']/tot*100:.1f}%) |"
+        )
 
     return "\n".join(lines)
 
@@ -683,7 +800,7 @@ def main():
     start_ms = end_ms - SCAN_DAYS * 86_400_000
     warmup_start_ms = start_ms - 14 * 86_400_000
 
-    print(f"⚡ UJI GAS-PEDAL 1-MENIT {SCAN_DAYS} HARI — M5 P6 ($60)...")
+    print(f"🚀 UJI 3 TUAS PENINGKATAN 1-MENIT {SCAN_DAYS} HARI — M5-G8 P6 ($60, 4S, Alt $25)...")
     specs = fetch_specs(P6_SYMBOLS)
     features_by_sym = {}
     for idx, sym in enumerate(P6_SYMBOLS, 1):
@@ -692,10 +809,8 @@ def main():
         if len(kl["t"]) >= 1000:
             features_by_sym[sym] = prepare_symbol_features(kl)
 
-    signals = extract_m5_1m_signals(features_by_sym, start_ms, end_ms)
-    print(f"  🎯 Total trade 1m M5 P6 ditemukan: {len(signals)}")
-
-    report = build_report(signals, specs, start_ms, end_ms)
+    cands_by_sym, bars_1m_by_sym = fetch_superset_1m_and_cands(features_by_sym, start_ms, end_ms)
+    report = build_report(cands_by_sym, bars_1m_by_sym, specs, start_ms, end_ms)
     print("\n" + report)
     summary_path = os.getenv("GITHUB_STEP_SUMMARY", "").strip()
     if summary_path:
