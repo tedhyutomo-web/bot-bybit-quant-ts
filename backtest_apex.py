@@ -9,27 +9,20 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 
 # ==============================================================================
-# BACKTEST AUDIT RESOLUSI 1-MENIT (HYBRID 15m SIGNAL + 1m TRADE REPLAY) — 730 HARI
+# OPTIMASI PARAMETER 1-MENIT (730 HARI) KHUSUS F3 DREAM TEAM P6 (6 KOIN)
 # ==============================================================================
-# Memvalidasi finalis F3 COMBO (P8 8 Koin & P6 6 Koin Dream Team) pada eksekusi
-# KRONOLOGIS 1-MENIT untuk menghilangkan bias intrabar candle 15 menit:
-#   - Deteksi Sinyal : 15m (RSI14, ATR14) + 1H (EMA20/50) + 4H (ADX14 <= 30)
-#                      Zero Look-Ahead, Sesi Senin–Jumat 07:00–16:00 UTC.
-#   - Eksekusi 1m    : Tarik candle 1-menit khusus pada blok jendela transaksi
-#                      (digabung per blok <= 980 menit agar hemat ~60% API call).
-#   - Aturan Ketat 1m:
-#       1. L1 Post-Only kedaluwarsa setelah 30 menit (30 bar 1m).
-#       2. Jika SL tersentuh di menit m, SL MENANG (worst-case: L2/L3 dianggap
-#          terisi dulu sebelum menyentuh SL).
-#       3. Jika L2 atau L3 terisi di menit m, TP harga rata-rata baru (+0.65%)
-#          TIDAK boleh dipicu di menit m yang sama (anti-phantom TP, baru aktif
-#          mulai menit m+1).
-#       4. Time-Exit tepat setelah 480 menit (8 jam).
-#   - Output Laporan :
-#       * Bagian 1: Head-to-Head 15m vs 1m (S1 Realistis: Fund 0.01%/8j, Slip 0.02%)
-#                   untuk E3 ($60, 2S), E3+ ($60, 3S), dan E6 ($90, 3S) pada P8 & P6.
-#       * Bagian 2: Stress-Test S2 3x (Fund 0.03%/8j, Slip 0.05%) pada resolusi 1m.
-#       * Bagian 3: Distribusi Lapisan & Jejak Kronologis Menit-per-Menit (6 contoh nyata).
+# Modal: $60 | 3 Slot Bebas Arah | Alt Lot: $10 | Auto-WD Step: $10
+# Pool P6: ETHUSDT, SOLUSDT, XRPUSDT, DOGEUSDT, BNBUSDT, AVAXUSDT
+#
+# Menguji 12 kombinasi terstruktur (M0–M11) di atas DATA 1-MENIT KRONOLOGIS KETAT
+# (sekali tarik blok 1m, lalu seluruh 12 varian dihitung di memori < 5 detik):
+#   - Jarak Layer : (0.8% / 1.6%) vs (1.0% / 2.0%)
+#   - TP Avg L2/3 : 0.65% vs 0.80%
+#   - Filter RSI  : 38/62 vs 35/65
+#   - Veto ADX 4H : <= 30 vs <= 25
+#
+# Target: Mendorong PF asli resolusi 1-menit dari 1.11 naik >= 1.20 secara
+# konsisten di Tahun 1 & Tahun 2, serta tetap tahan pada Stress S2 3x.
 # ==============================================================================
 
 BYBIT_BASE = os.getenv("BYBIT_API_BASE", "https://api.bybit.com").rstrip("/")
@@ -38,37 +31,38 @@ SCAN_DAYS = int(os.getenv("SCAN_DAYS", "730"))
 MC_RUNS = int(os.getenv("MC_RUNS", "2000"))
 MAX_WORKERS = int(os.getenv("MAX_WORKERS", "6"))
 
-P8_SYMBOLS = [
-    "ETHUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT",
-    "SUIUSDT", "BNBUSDT", "ADAUSDT", "AVAXUSDT",
-]
 P6_SYMBOLS = ["ETHUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT", "BNBUSDT", "AVAXUSDT"]
 BLUECHIPS = {"ETHUSDT", "BTCUSDT"}
 
+INIT_CAP = 60.0
+WD_STEP = 10.0
+MAX_SLOTS = 3
+ALT_BASE_USD = 10.0
 FEE_MAKER_SIDE = 0.0002
 FEE_TAKER_SIDE = 0.00055
 LEVERAGE_F3 = 100
 DAILY_LOSS_KILL = 0.04
 MIN_ORDER_USD = 5.0
-ALT_BASE_USD = 10.0
+
+# Grid 12 Varian: (Kode, Step2, Step3, TP_Avg, RSI_Long, RSI_Short, ADX4H_Max)
+GRID_CONFIGS = [
+    ("M0. Baseline (0.8/1.6 | TP 0.65 | RSI 38 | ADX<=30)", 0.008, 0.016, 0.0065, 38.0, 62.0, 30.0),
+    ("M1. Step Lebar (1.0/2.0 | TP 0.65 | RSI 38 | ADX<=30)", 0.010, 0.020, 0.0065, 38.0, 62.0, 30.0),
+    ("M2. Step Lebar+TP80 (1.0/2.0 | TP 0.80 | RSI 38 | ADX<=30)", 0.010, 0.020, 0.0080, 38.0, 62.0, 30.0),
+    ("M3. TP80 Saja (0.8/1.6 | TP 0.80 | RSI 38 | ADX<=30)", 0.008, 0.016, 0.0080, 38.0, 62.0, 30.0),
+    ("M4. RSI Ketat (0.8/1.6 | TP 0.65 | RSI 35 | ADX<=30)", 0.008, 0.016, 0.0065, 35.0, 65.0, 30.0),
+    ("M5. ADX Ketat (0.8/1.6 | TP 0.65 | RSI 38 | ADX<=25)", 0.008, 0.016, 0.0065, 38.0, 62.0, 25.0),
+    ("M6. Filter Ketat (0.8/1.6 | TP 0.65 | RSI 35 | ADX<=25)", 0.008, 0.016, 0.0065, 35.0, 65.0, 25.0),
+    ("M7. Lebar+TP80+RSI35 (1.0/2.0 | TP 0.80 | RSI 35 | ADX<=30)", 0.010, 0.020, 0.0080, 35.0, 65.0, 30.0),
+    ("M8. Lebar+TP80+ADX25 (1.0/2.0 | TP 0.80 | RSI 38 | ADX<=25)", 0.010, 0.020, 0.0080, 38.0, 62.0, 25.0),
+    ("M9. Full Ketat+Lebar (1.0/2.0 | TP 0.80 | RSI 35 | ADX<=25)", 0.010, 0.020, 0.0080, 35.0, 65.0, 25.0),
+    ("M10. Base+TP80+FullKetat (0.8/1.6 | TP 0.80 | RSI 35 | ADX<=25)", 0.008, 0.016, 0.0080, 35.0, 65.0, 25.0),
+    ("M11. Lebar+TP65+FullKetat (1.0/2.0 | TP 0.65 | RSI 35 | ADX<=25)", 0.010, 0.020, 0.0065, 35.0, 65.0, 25.0),
+]
 
 
 def fmt_date(ts_ms):
     return datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
-
-
-def fmt_dt(ts_ms):
-    return datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
-
-
-def percentile(sorted_vals, p):
-    if not sorted_vals:
-        return 0.0
-    k = (len(sorted_vals) - 1) * (p / 100.0)
-    f, c = math.floor(k), math.ceil(k)
-    if f == c:
-        return sorted_vals[int(k)]
-    return sorted_vals[f] * (c - k) + sorted_vals[c] * (k - f)
 
 
 def round_step_floor(val, step):
@@ -90,7 +84,7 @@ def count_funding_settlements(entry_ts_ms, exit_ts_ms):
 
 
 def _headers():
-    h = {"Accept": "application/json", "User-Agent": "ApexF3Replay1m/1.0"}
+    h = {"Accept": "application/json", "User-Agent": "ApexF3Opt1mP6/1.0"}
     if RELAY_SECRET:
         h["x-relay-secret"] = RELAY_SECRET
     return h
@@ -135,7 +129,7 @@ def fetch_15m_klines(symbol, start_ms, end_ms):
     all_rows = {}
     cur_end = end_ms
     max_pages = int((end_ms - start_ms) / (1000 * 900_000)) + 8
-    for page in range(max_pages):
+    for _ in range(max_pages):
         res = api_get("/v5/market/kline", {
             "category": "linear", "symbol": symbol,
             "interval": "15", "limit": 1000, "end": cur_end,
@@ -162,7 +156,6 @@ def fetch_15m_klines(symbol, start_ms, end_ms):
 
 
 def fetch_1m_block(symbol, block_start_ms, block_end_ms):
-    """Tarik 1 blok candle 1-menit (maks 1000 bar = 16.6 jam per request)."""
     res = api_get("/v5/market/kline", {
         "category": "linear", "symbol": symbol,
         "interval": "1", "limit": 1000,
@@ -327,84 +320,7 @@ def is_liquid_session(ts_ms):
     return (dt.weekday() < 5) and (7 <= dt.hour < 16)
 
 
-# ==============================================================================
-# SIMULATOR 15-MENIT (REFERENSI PEMBANDING)
-# ==============================================================================
-def simulate_m4_safe_15m(feat, idx, direction):
-    t, o, h, l, c, atr14 = feat["t"], feat["o"], feat["h"], feat["l"], feat["c"], feat["atr14"]
-    n = len(t)
-    if idx + 2 >= n or atr14[idx] is None or atr14[idx] <= 1e-12:
-        return None
-    atr = atr14[idx]
-    is_long = (direction == "LONG")
-
-    entry_bar, p1 = None, None
-    limit_px = (c[idx] - 0.12 * atr) if is_long else (c[idx] + 0.12 * atr)
-    for k in range(idx + 1, min(n, idx + 3)):
-        if is_long and l[k] < limit_px and o[k] >= limit_px:
-            entry_bar, p1 = k, limit_px
-            break
-        if (not is_long) and h[k] > limit_px and o[k] <= limit_px:
-            entry_bar, p1 = k, limit_px
-            break
-    if entry_bar is None:
-        return None
-
-    layer_mults = [1.0, 2.0, 3.0]
-    step_pcts = [0.008, 0.016]
-    layer_pxs = [p1] + [p1 * (1.0 - st) if is_long else p1 * (1.0 + st) for st in step_pcts]
-    sl_px = layer_pxs[-1] * (1.0 - 0.015) if is_long else layer_pxs[-1] * (1.0 + 0.015)
-
-    filled_layers = 1
-    tot_units = layer_mults[0]
-    tot_cost = layer_mults[0] * p1
-    max_hold_bars = 32
-    exit_bar = min(n - 1, entry_bar + max_hold_bars)
-    exit_px = c[exit_bar]
-    exit_fee, exit_is_taker, is_sl_hit, outcome = FEE_TAKER_SIDE, 1.0, False, "TIME_8H"
-
-    for k in range(entry_bar + 1, min(n, entry_bar + max_hold_bars + 1)):
-        while filled_layers < len(layer_mults):
-            nxt_px = layer_pxs[filled_layers]
-            if (l[k] <= nxt_px) if is_long else (h[k] >= nxt_px):
-                u = layer_mults[filled_layers]
-                tot_units += u
-                tot_cost += u * nxt_px
-                filled_layers += 1
-            else:
-                break
-        avg_entry = tot_cost / tot_units
-        cur_tp_pct = 0.012 if filled_layers == 1 else 0.0065
-        tp_px = avg_entry * (1.0 + cur_tp_pct) if is_long else avg_entry * (1.0 - cur_tp_pct)
-
-        hit_sl = (l[k] <= sl_px) if is_long else (h[k] >= sl_px)
-        hit_tp = (not hit_sl) and ((h[k] >= tp_px) if is_long else (l[k] <= tp_px))
-        if hit_sl:
-            exit_bar, exit_px = k, sl_px
-            exit_fee, exit_is_taker, is_sl_hit, outcome = FEE_TAKER_SIDE, 1.0, True, "SL"
-            break
-        if hit_tp:
-            exit_bar, exit_px = k, tp_px
-            exit_fee, exit_is_taker, outcome = FEE_MAKER_SIDE, 0.0, f"TP_L{filled_layers}"
-            break
-
-    avg_entry = tot_cost / tot_units
-    gross_pct = ((exit_px - avg_entry) / avg_entry) if is_long else ((avg_entry - exit_px) / avg_entry)
-    return {
-        "entry_ts": t[entry_bar], "exit_ts": t[exit_bar],
-        "entry_px": avg_entry, "gross_pct": gross_pct,
-        "base_fee_rt": FEE_MAKER_SIDE + exit_fee,
-        "taker_sides": exit_is_taker, "size_mult": tot_units,
-        "is_sl_hit": is_sl_hit, "filled_layers": filled_layers, "outcome": outcome,
-        "fund_events": count_funding_settlements(t[entry_bar], t[exit_bar]),
-    }
-
-
-# ==============================================================================
-# SIMULATOR 1-MENIT KETAT (KRONOLOGIS MENIT-PER-MENIT, ANTI-PHANTOM TP)
-# ==============================================================================
 def merge_1m_windows(windows, max_span_ms=980 * 60_000):
-    """Gabungkan jendela 1m yang berdekatan ke dalam blok <= 980 menit (1 request/blok)."""
     if not windows:
         return []
     wins = sorted(windows)
@@ -420,12 +336,61 @@ def merge_1m_windows(windows, max_span_ms=980 * 60_000):
     return blocks
 
 
-def simulate_m4_safe_1m(sym, sig_close_ms, c15_val, atr15_val, direction, bars_1m):
-    """Replay transaksi menit-per-menit menggunakan data 1m aktual."""
+def collect_superset_candidates_and_1m(features_by_sym, start_ms, end_ms, custom_1m_map=None):
+    """Kumpulkan superset kandidat (RSI 38/62, ADX<=30) lalu tarik blok 1m SEKALI saja."""
+    cands_by_sym = {}
+    all_blocks = []
+    for sym, f in features_by_sym.items():
+        t, rsi14, atr14, c = f["t"], f["rsi14"], f["atr14"], f["c"]
+        b1h, adx4h = f["bias_1h"], f["adx_4h"]
+        cands, wins = [], []
+        for i in range(120, len(t) - 40):
+            if t[i] < start_ms - 86_400_000 or t[i] > end_ms:
+                continue
+            if not is_liquid_session(t[i]) or rsi14[i] is None or atr14[i] is None:
+                continue
+            adx_val = adx4h[i] if adx4h[i] is not None else 0.0
+            if adx_val > 30.0:
+                continue
+            direction = None
+            if rsi14[i] <= 38.0 and b1h[i] >= 0:
+                direction = "LONG"
+            elif rsi14[i] >= 62.0 and b1h[i] <= 0:
+                direction = "SHORT"
+            if not direction:
+                continue
+            sig_close_ms = t[i] + 900_000
+            cands.append((sig_close_ms, c[i], atr14[i], rsi14[i], adx_val, direction))
+            wins.append((sig_close_ms, sig_close_ms + 515 * 60_000))
+        cands_by_sym[sym] = cands
+        for bs, be in merge_1m_windows(wins):
+            all_blocks.append((sym, bs, be))
+
+    bars_1m_by_sym = {sym: {} for sym in features_by_sym}
+    if custom_1m_map is not None:
+        bars_1m_by_sym = custom_1m_map
+    else:
+        print(f"  ⏱️ Tarik sekali {len(all_blocks)} blok 1-menit untuk 6 koin P6 ({MAX_WORKERS} worker)...")
+        done = 0
+        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
+            futs = {ex.submit(fetch_1m_block, sym, bs, be): sym for sym, bs, be in all_blocks}
+            for fut in as_completed(futs):
+                sym = futs[fut]
+                try:
+                    bars_1m_by_sym[sym].update(fut.result())
+                except Exception as e:
+                    print(f"  ⚠️ Error blok 1m {sym}: {e}")
+                done += 1
+                if done % 250 == 0 or done == len(all_blocks):
+                    print(f"     ... progres 1m: {done}/{len(all_blocks)} blok selesai")
+    return cands_by_sym, bars_1m_by_sym
+
+
+def simulate_m4_safe_1m(sym, sig_close_ms, c15_val, atr15_val, direction, bars_1m,
+                        step2=0.008, step3=0.016, tp_avg_pct=0.0065):
     is_long = (direction == "LONG")
     limit_px = (c15_val - 0.12 * atr15_val) if is_long else (c15_val + 0.12 * atr15_val)
 
-    # 1. Cek fill L1 (Maker Post-Only) dalam 30 menit (30 bar 1m)
     entry_ts, p1 = None, None
     for m in range(30):
         ts = sig_close_ms + m * 60_000
@@ -443,22 +408,22 @@ def simulate_m4_safe_1m(sym, sig_close_ms, c15_val, atr15_val, direction, bars_1
         return None
 
     layer_mults = [1.0, 2.0, 3.0]
-    step_pcts = [0.008, 0.016]
-    layer_pxs = [p1] + [p1 * (1.0 - st) if is_long else p1 * (1.0 + st) for st in step_pcts]
+    layer_pxs = [
+        p1,
+        p1 * (1.0 - step2) if is_long else p1 * (1.0 + step2),
+        p1 * (1.0 - step3) if is_long else p1 * (1.0 + step3),
+    ]
     sl_px = layer_pxs[-1] * (1.0 - 0.015) if is_long else layer_pxs[-1] * (1.0 + 0.015)
 
     filled_layers = 1
     tot_units = layer_mults[0]
     tot_cost = layer_mults[0] * p1
-    timeline = [("L1_FILL", entry_ts, p1, p1, 1.0)]
-
-    max_hold_min = 480  # 8 jam = 480 menit
+    max_hold_min = 480
     exit_ts = entry_ts + max_hold_min * 60_000
     last_close = p1
     exit_px = p1
     exit_fee, exit_is_taker, is_sl_hit, outcome = FEE_TAKER_SIDE, 1.0, False, "TIME_8H"
 
-    # 2. Kawal setiap menit dari m=1 s/d m=480
     for m in range(1, max_hold_min + 1):
         ts = entry_ts + m * 60_000
         bar = bars_1m.get(ts)
@@ -467,23 +432,18 @@ def simulate_m4_safe_1m(sym, sig_close_ms, c15_val, atr15_val, direction, bars_1
         op, hi, lo, cl = bar
         last_close = cl
 
-        # A. Worst-case: cek apakah Hard Global SL tersentuh di menit ini
         hit_sl = (lo <= sl_px) if is_long else (hi >= sl_px)
         if hit_sl:
-            # Jika SL tersentuh, L2 & L3 yang dilewati di jalur turun pasti terisi dulu
             while filled_layers < len(layer_mults):
                 nxt_px = layer_pxs[filled_layers]
                 u = layer_mults[filled_layers]
                 tot_units += u
                 tot_cost += u * nxt_px
                 filled_layers += 1
-                timeline.append((f"L{filled_layers}_FILL", ts, nxt_px, tot_cost / tot_units, tot_units))
             exit_ts, exit_px = ts, sl_px
             exit_fee, exit_is_taker, is_sl_hit, outcome = FEE_TAKER_SIDE, 1.0, True, "SL"
-            timeline.append(("SL_HIT", ts, sl_px, tot_cost / tot_units, tot_units))
             break
 
-        # B. Cek apakah L2 atau L3 terisi di menit ini
         added_this_min = False
         while filled_layers < len(layer_mults):
             nxt_px = layer_pxs[filled_layers]
@@ -493,137 +453,59 @@ def simulate_m4_safe_1m(sym, sig_close_ms, c15_val, atr15_val, direction, bars_1
                 tot_cost += u * nxt_px
                 filled_layers += 1
                 added_this_min = True
-                timeline.append((f"L{filled_layers}_FILL", ts, nxt_px, tot_cost / tot_units, tot_units))
             else:
                 break
 
-        # C. Anti-Phantom TP: jika layer baru terisi di menit m, TP baru aktif mulai menit m+1
         if not added_this_min:
             avg_entry = tot_cost / tot_units
-            cur_tp_pct = 0.012 if filled_layers == 1 else 0.0065
+            cur_tp_pct = 0.012 if filled_layers == 1 else tp_avg_pct
             tp_px = avg_entry * (1.0 + cur_tp_pct) if is_long else avg_entry * (1.0 - cur_tp_pct)
             hit_tp = (hi >= tp_px) if is_long else (lo <= tp_px)
             if hit_tp:
                 exit_ts, exit_px = ts, tp_px
                 exit_fee, exit_is_taker, outcome = FEE_MAKER_SIDE, 0.0, f"TP_L{filled_layers}"
-                timeline.append((outcome, ts, tp_px, avg_entry, tot_units))
                 break
     else:
         exit_px = last_close
-        timeline.append(("TIME_8H", exit_ts, exit_px, tot_cost / tot_units, tot_units))
 
     avg_entry = tot_cost / tot_units
     gross_pct = ((exit_px - avg_entry) / avg_entry) if is_long else ((avg_entry - exit_px) / avg_entry)
     return {
         "sym": sym, "dir": direction,
         "entry_ts": entry_ts, "exit_ts": exit_ts,
-        "entry_px": avg_entry, "exit_px": exit_px,
-        "gross_pct": gross_pct,
+        "entry_px": avg_entry, "gross_pct": gross_pct,
         "base_fee_rt": FEE_MAKER_SIDE + exit_fee,
         "taker_sides": exit_is_taker, "size_mult": tot_units,
-        "is_sl_hit": is_sl_hit, "filled_layers": filled_layers, "outcome": outcome,
-        "dur_min": max(1, int((exit_ts - entry_ts) // 60_000)),
+        "is_sl_hit": is_sl_hit, "outcome": outcome,
         "fund_events": count_funding_settlements(entry_ts, exit_ts),
-        "timeline": timeline,
     }
 
 
-def extract_15m_and_1m_signals(features_by_sym, start_ms, end_ms, custom_1m_map=None):
-    """Deteksi kandidat 15m, tarik blok 1m paralel, lalu jalankan replay 15m & 1m."""
-    sig15_by_sym = {}
-    cand_by_sym = {}
-    all_blocks = []
-
-    for sym, f in features_by_sym.items():
-        t, rsi14, atr14, c = f["t"], f["rsi14"], f["atr14"], f["c"]
-        b1h, adx4h = f["bias_1h"], f["adx_4h"]
-        s15, cands, wins = [], [], []
-        cd15 = 0
-        for i in range(120, len(t) - 40):
-            if t[i] < start_ms - 86_400_000 or t[i] > end_ms:
-                continue
-            if not is_liquid_session(t[i]) or rsi14[i] is None or atr14[i] is None:
-                continue
-            if adx4h[i] is not None and adx4h[i] > 30.0:
-                continue
-            direction = None
-            if rsi14[i] <= 38.0 and b1h[i] >= 0:
-                direction = "LONG"
-            elif rsi14[i] >= 62.0 and b1h[i] <= 0:
-                direction = "SHORT"
-            if not direction:
-                continue
-
-            # Simpan kandidat untuk replay 1m
-            sig_close_ms = t[i] + 900_000
-            cands.append((sig_close_ms, c[i], atr14[i], direction))
-            wins.append((sig_close_ms, sig_close_ms + 515 * 60_000))
-
-            # Simulasi referensi 15m
-            if t[i] >= cd15:
-                out15 = simulate_m4_safe_15m(f, i, direction)
-                if out15:
-                    out15["sym"] = sym
-                    out15["dir"] = direction
-                    s15.append(out15)
-                    cd15 = out15["exit_ts"]
-
-        sig15_by_sym[sym] = sorted(s15, key=lambda x: x["entry_ts"])
-        cand_by_sym[sym] = cands
-        for bs, be in merge_1m_windows(wins):
-            all_blocks.append((sym, bs, be))
-
-    # Tarik blok 1m secara paralel (atau gunakan custom_1m_map saat unit test offline)
-    bars_1m_by_sym = {sym: {} for sym in features_by_sym}
-    if custom_1m_map is not None:
-        bars_1m_by_sym = custom_1m_map
-    else:
-        print(f"  ⏱️ Total blok 1-menit yang ditarik: {len(all_blocks)} blok (paralel {MAX_WORKERS} worker)...")
-        done = 0
-        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
-            futs = {ex.submit(fetch_1m_block, sym, bs, be): sym for sym, bs, be in all_blocks}
-            for fut in as_completed(futs):
-                sym = futs[fut]
-                try:
-                    bars_1m_by_sym[sym].update(fut.result())
-                except Exception as e:
-                    print(f"  ⚠️ Error blok 1m {sym}: {e}")
-                done += 1
-                if done % 250 == 0 or done == len(all_blocks):
-                    print(f"     ... progres 1m: {done}/{len(all_blocks)} blok selesai")
-
-    # Replay 1-menit dengan cooldown kronologis eksak per koin
-    sig1m_by_sym = {}
-    for sym, cands in cand_by_sym.items():
-        b1m = bars_1m_by_sym.get(sym, {})
-        s1m = []
-        cd1m = 0
-        for sig_close_ms, c15_val, atr15_val, direction in cands:
-            if sig_close_ms < cd1m:
-                continue
-            out1m = simulate_m4_safe_1m(sym, sig_close_ms, c15_val, atr15_val, direction, b1m)
-            if out1m:
-                s1m.append(out1m)
-                cd1m = out1m["exit_ts"]
-        sig1m_by_sym[sym] = sorted(s1m, key=lambda x: x["entry_ts"])
-
-    return sig15_by_sym, sig1m_by_sym
-
-
-def merge_pool(by_sym, pool_syms):
+def build_variant_signals(cands_by_sym, bars_1m_by_sym, step2, step3, tp_avg_pct, rsi_l, rsi_s, adx_max):
     merged = []
-    for sym in pool_syms:
-        merged.extend(by_sym.get(sym, []))
+    for sym, cands in cands_by_sym.items():
+        b1m = bars_1m_by_sym.get(sym, {})
+        cd = 0
+        for sig_close_ms, c15_val, atr15_val, rsi_val, adx_val, direction in cands:
+            if sig_close_ms < cd or adx_val > adx_max:
+                continue
+            if direction == "LONG" and rsi_val > rsi_l:
+                continue
+            if direction == "SHORT" and rsi_val < rsi_s:
+                continue
+            out = simulate_m4_safe_1m(sym, sig_close_ms, c15_val, atr15_val, direction, b1m, step2, step3, tp_avg_pct)
+            if out:
+                merged.append(out)
+                cd = out["exit_ts"]
     merged.sort(key=lambda x: x["entry_ts"])
     return merged
 
 
-def run_sim(signals, specs, start_ms, end_ms, init_cap=60.0, wd_step=10.0,
-            max_slots=3, alt_base_usd=ALT_BASE_USD, funding_per_8h=0.0001,
+def run_sim(signals, specs, start_ms, end_ms, funding_per_8h=0.0001,
             slippage_taker=0.0002, use_vault_wd=False):
-    eq, peak, max_dd = init_cap, init_cap, 0.0
+    eq, peak, max_dd = INIT_CAP, INIT_CAP, 0.0
     vault = 0.0
-    trades_log, ret_fracs, exec_trades = [], [], []
+    trades_log, ret_fracs = [], []
     day_pnl, day_sl_count, day_start_eq = {}, {}, {}
     active_exits = []
     outcomes = {"TP_L1": 0, "TP_L2": 0, "TP_L3": 0, "SL": 0, "TIME_8H": 0}
@@ -636,7 +518,7 @@ def run_sim(signals, specs, start_ms, end_ms, init_cap=60.0, wd_step=10.0,
             break
 
         active_exits = [ex for ex in active_exits if ex > ts]
-        if len(active_exits) >= max_slots:
+        if len(active_exits) >= MAX_SLOTS:
             continue
 
         day_key = fmt_date(ts)
@@ -653,7 +535,7 @@ def run_sim(signals, specs, start_ms, end_ms, init_cap=60.0, wd_step=10.0,
         if sym in BLUECHIPS:
             base_qty = max(sp["min_qty"], round_step_ceil(sp["min_notional"] / px, sp["qty_step"]))
         else:
-            target_notional = max(sp["min_notional"], alt_base_usd)
+            target_notional = max(sp["min_notional"], ALT_BASE_USD)
             base_qty = max(sp["min_qty"], round_step_ceil(target_notional / px, sp["qty_step"]))
 
         total_qty = round_step_floor(base_qty * sig["size_mult"], sp["qty_step"])
@@ -677,9 +559,9 @@ def run_sim(signals, specs, start_ms, end_ms, init_cap=60.0, wd_step=10.0,
         active_exits.append(sig["exit_ts"])
 
         if use_vault_wd:
-            while eq >= (init_cap + wd_step):
-                eq -= wd_step
-                vault += wd_step
+            while eq >= (INIT_CAP + WD_STEP):
+                eq -= WD_STEP
+                vault += WD_STEP
                 peak = min(peak, eq)
 
         peak = max(peak, eq)
@@ -688,8 +570,6 @@ def run_sim(signals, specs, start_ms, end_ms, init_cap=60.0, wd_step=10.0,
         oc = sig.get("outcome", "TIME_8H")
         if oc in outcomes:
             outcomes[oc] += 1
-        if "timeline" in sig:
-            exec_trades.append((sig, pnl_usd, notional))
 
     tot = len(trades_log)
     wins = [x for x in trades_log if x > 0]
@@ -698,20 +578,19 @@ def run_sim(signals, specs, start_ms, end_ms, init_cap=60.0, wd_step=10.0,
     gw, gl = sum(wins), abs(sum(losses))
     pf = (gw / gl) if gl > 0 else (99.0 if gw > 0 else 0.0)
     wealth = eq + vault
-    growth = (wealth - init_cap) / init_cap * 100.0
+    growth = (wealth - INIT_CAP) / INIT_CAP * 100.0
     days_span = max(1.0, (end_ms - start_ms) / 86_400_000.0)
-    days_2sl = sum(1 for c in day_sl_count.values() if c >= 2)
     worst_day_pct = min(((dp / day_start_eq[dk]) * 100.0 for dk, dp in day_pnl.items() if day_start_eq[dk] > 0), default=0.0)
 
     return {
         "tot": tot, "trd_day": tot / days_span, "wr": wr, "pf": pf,
         "max_dd": max_dd, "eq": eq, "vault": vault, "wealth": wealth,
-        "growth": growth, "ret_fracs": ret_fracs, "days_2sl": days_2sl,
-        "worst_day_pct": worst_day_pct, "outcomes": outcomes, "exec_trades": exec_trades,
+        "growth": growth, "ret_fracs": ret_fracs, "worst_day_pct": worst_day_pct,
+        "outcomes": outcomes,
     }
 
 
-def run_mc(ret_fracs, init_cap=60.0, n_runs=2000, seed=42):
+def run_mc(ret_fracs, n_runs=2000, seed=42):
     if not ret_fracs:
         return {"bt_prob": 0.0, "sh_dd50": 0.0}
     rng = random.Random(seed)
@@ -719,7 +598,7 @@ def run_mc(ret_fracs, init_cap=60.0, n_runs=2000, seed=42):
     for _ in range(n_runs):
         seq = ret_fracs[:]
         rng.shuffle(seq)
-        eq, pk, mdd = init_cap, init_cap, 0.0
+        eq, pk, mdd = INIT_CAP, INIT_CAP, 0.0
         for r in seq:
             eq = max(0.01, eq * (1.0 + r))
             if eq > pk:
@@ -729,10 +608,10 @@ def run_mc(ret_fracs, init_cap=60.0, n_runs=2000, seed=42):
     k_half = max(1, len(ret_fracs) // 2)
     bt_pos = 0
     for _ in range(n_runs):
-        eq = init_cap
+        eq = INIT_CAP
         for r in rng.choices(ret_fracs, k=k_half):
             eq = max(0.01, eq * (1.0 + r))
-        if eq > init_cap:
+        if eq > INIT_CAP:
             bt_pos += 1
     return {
         "bt_prob": bt_pos / float(n_runs) * 100.0,
@@ -740,38 +619,35 @@ def run_mc(ret_fracs, init_cap=60.0, n_runs=2000, seed=42):
     }
 
 
-def eval_row(label, signals, specs, start_ms, mid_ms, end_ms, init_cap, wd_step,
-             max_slots, f_rate=0.0001, slip=0.0002):
+def eval_variant(label, signals, specs, start_ms, mid_ms, end_ms, f_rate=0.0001, slip=0.0002):
     day_ms = 86_400_000
     n_m = max(1, int((end_ms - start_ms) // (30 * day_ms)))
     roll_win = 90 if SCAN_DAYS >= 365 else 60
     span_roll = max(1, (end_ms - roll_win * day_ms) - start_ms)
 
-    y1 = run_sim(signals, specs, start_ms, mid_ms, init_cap, wd_step, max_slots, ALT_BASE_USD, f_rate, slip, False)
-    y2 = run_sim(signals, specs, mid_ms, end_ms, init_cap, wd_step, max_slots, ALT_BASE_USD, f_rate, slip, False)
-    r = run_sim(signals, specs, start_ms, end_ms, init_cap, wd_step, max_slots, ALT_BASE_USD, f_rate, slip, False)
-    rw = run_sim(signals, specs, start_ms, end_ms, init_cap, wd_step, max_slots, ALT_BASE_USD, f_rate, slip, True)
+    y1 = run_sim(signals, specs, start_ms, mid_ms, f_rate, slip, False)
+    y2 = run_sim(signals, specs, mid_ms, end_ms, f_rate, slip, False)
+    r = run_sim(signals, specs, start_ms, end_ms, f_rate, slip, False)
+    rw = run_sim(signals, specs, start_ms, end_ms, f_rate, slip, True)
 
     wf_pos = sum(
         1 for m in range(n_m)
-        if run_sim(signals, specs, start_ms + m * 30 * day_ms, min(end_ms, start_ms + (m + 1) * 30 * day_ms),
-                   init_cap, wd_step, max_slots, ALT_BASE_USD, f_rate, slip)["growth"] > 0
+        if run_sim(signals, specs, start_ms + m * 30 * day_ms, min(end_ms, start_ms + (m + 1) * 30 * day_ms), f_rate, slip)["growth"] > 0
     )
     r_gs, r_dds = [], []
     for k in range(12):
         rs = start_ms + int(span_roll * k / 11.0)
-        rr = run_sim(signals, specs, rs, min(end_ms, rs + roll_win * day_ms),
-                     init_cap, wd_step, max_slots, ALT_BASE_USD, f_rate, slip)
+        rr = run_sim(signals, specs, rs, min(end_ms, rs + roll_win * day_ms), f_rate, slip)
         r_gs.append(rr["growth"])
         r_dds.append(rr["max_dd"])
     r_pos = sum(1 for g in r_gs if g > 0)
     r_wdd = max(r_dds) if r_dds else 0.0
-    mc = run_mc(r["ret_fracs"], init_cap, MC_RUNS)
+    mc = run_mc(r["ret_fracs"], MC_RUNS)
 
     both_pos = (y1["growth"] > 0 and y2["growth"] > 0)
     if both_pos and r["pf"] >= 1.20 and mc["bt_prob"] >= 85.0 and mc["sh_dd50"] <= 2.0 and r["max_dd"] <= 35.0:
         verdict = "🏆 **GO+**"
-    elif r["growth"] > 0 and r["pf"] >= 1.15 and mc["bt_prob"] >= 80.0 and mc["sh_dd50"] <= 5.0 and r["max_dd"] <= 45.0:
+    elif both_pos and r["pf"] >= 1.15 and mc["bt_prob"] >= 80.0 and mc["sh_dd50"] <= 5.0 and r["max_dd"] <= 40.0:
         verdict = "✅ **GO**"
     elif r["growth"] > 0 and r["pf"] >= 1.05:
         verdict = "⚠️ **RISKY**"
@@ -783,108 +659,69 @@ def eval_row(label, signals, specs, start_ms, mid_ms, end_ms, init_cap, wd_step,
         f"**${r['eq']:.2f} (`{r['growth']:+.1f}%`)** | "
         f"WD `${rw['vault']:.0f}` → **${rw['wealth']:.2f} (`{rw['growth']:+.1f}%`)** | "
         f"{r['tot']} (`{r['trd_day']:.2f}/hr`) | "
-        f"**{r['wr']:.1f}%** / PF {r['pf']:.2f} / `-{r['max_dd']:.1f}%` | "
-        f"`{r['days_2sl']} hr` / `{r['worst_day_pct']:+.1f}%` | "
-        f"`{wf_pos}/{n_m}` | `{r_pos}/12` / `-{r_wdd:.1f}%` | "
+        f"**{r['wr']:.1f}%** / **PF {r['pf']:.2f}** / `-{r['max_dd']:.1f}%` | "
+        f"`{r['worst_day_pct']:+.1f}%` | `{wf_pos}/{n_m}` | `{r_pos}/12` / `-{r_wdd:.1f}%` | "
         f"`{mc['bt_prob']:.1f}%` / `{mc['sh_dd50']:.1f}%` | {verdict} |"
     )
-    return row, r
+    score = (r["pf"] * 100.0) + (15.0 if both_pos else -30.0) - (r["max_dd"] * 0.5) - (mc["sh_dd50"] * 2.0)
+    return row, r, mc, score
 
 
-def format_sample_traces(exec_trades):
-    buckets = {"TP_L2": [], "TP_L3": [], "SL": [], "TIME_8H": [], "TP_L1": []}
-    for item in exec_trades:
-        oc = item[0].get("outcome", "TIME_8H")
-        if oc in buckets and len(buckets[oc]) < 2:
-            buckets[oc].append(item)
-
-    picks = (
-        buckets["TP_L2"][:2]
-        + buckets["TP_L3"][:2]
-        + buckets["SL"][:1]
-        + buckets["TIME_8H"][:1]
+def fmt_dist(name, oc):
+    tot = max(1, sum(oc.values()))
+    return (
+        f"- **{name}** (`{tot}` trd): "
+        f"`TP L1`: **{oc['TP_L1']}** (`{oc['TP_L1']/tot*100:.1f}%`) | "
+        f"`TP L2`: **{oc['TP_L2']}** (`{oc['TP_L2']/tot*100:.1f}%`) | "
+        f"`TP L3`: **{oc['TP_L3']}** (`{oc['TP_L3']/tot*100:.1f}%`) | "
+        f"`Hard SL`: **{oc['SL']}** (`{oc['SL']/tot*100:.1f}%`) | "
+        f"`Time-Exit 8J`: **{oc['TIME_8H']}** (`{oc['TIME_8H']/tot*100:.1f}%`)"
     )
-    if not picks:
-        picks = buckets["TP_L1"][:2]
-
-    out = []
-    for idx, (sig, pnl_usd, notional) in enumerate(picks, 1):
-        steps = " → ".join(
-            f"`{fmt_dt(ts)[11:]}` **{ev}** @{px:.4g} (avg {avg:.4g}, {u:.0f}x)"
-            for ev, ts, px, avg, u in sig["timeline"]
-        )
-        out.append(
-            f"{idx}. **{sig['sym']} {sig['dir']}** (`{fmt_date(sig['entry_ts'])}` | "
-            f"Durasi `{sig['dur_min']} mnt` | Hasil: **{sig['outcome']}** | "
-            f"Notional `${notional:.1f}` | Net PnL **`${pnl_usd:+.2f}`**): {steps}"
-        )
-    return out
 
 
-def build_report(sig15_by_sym, sig1m_by_sym, specs, start_ms, end_ms):
+def build_report(cands_by_sym, bars_1m_by_sym, specs, start_ms, end_ms):
     mid_ms = start_ms + (end_ms - start_ms) // 2
-    p8_15 = merge_pool(sig15_by_sym, P8_SYMBOLS)
-    p6_15 = merge_pool(sig15_by_sym, P6_SYMBOLS)
-    p8_1m = merge_pool(sig1m_by_sym, P8_SYMBOLS)
-    p6_1m = merge_pool(sig1m_by_sym, P6_SYMBOLS)
-
     hdr = (
-        "| Konfigurasi & Resolusi | Thn 1 / Thn 2 | Compound (`Growth`) | Auto-WD (`WD / Wealth`) | "
-        "Trd (`Trd/Hr`) | WR / PF / MaxDD | Hari ≥2x SL / Worst Day | WF 30H | Roll 12x90H (`Pos / WorstDD`) | "
-        "MC 2000x (`Prob / DD>=50%`) | Verdict |"
+        "| Varian Parameter 1-Menit (P6, $60, 3S, Alt $10) | Thn 1 / Thn 2 | Compound (`Growth`) | "
+        "Auto-WD (`WD / Wealth`) | Trd (`Trd/Hr`) | WR / PF / MaxDD | Worst Day | WF 30H | "
+        "Roll 12x90H (`Pos / WorstDD`) | MC 2000x (`Prob / DD>=50%`) | Verdict |"
     )
     sep = "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |"
 
     lines = [
-        f"## ⏱️ AUDIT RESOLUSI 1-MENIT (730 HARI): `15m` vs `1m KRONOLOGIS KETAT`",
-        f"- **Rentang Data:** `{fmt_date(start_ms)}` s/d `{fmt_date(end_ms)}` | **Alt Lot:** `$10` | **Aturan 1m:** Anti-Phantom TP (TP avg baru aktif menit m+1) & SL Menang Jika Bentrok",
+        f"## 🎯 OPTIMASI 1-MENIT {SCAN_DAYS} HARI — F3 DREAM TEAM `P6` (`$60`, 3 SLOT, ALT `$10`)",
+        f"- **Rentang Data:** `{fmt_date(start_ms)}` s/d `{fmt_date(end_ms)}` | **Koin P6:** `{', '.join(P6_SYMBOLS)}`",
+        f"- **Aturan 1m Ketat:** Anti-Phantom TP (TP avg baru aktif menit m+1) & SL Menang Jika Bentrok",
         "",
-        "### 🔬 BAGIAN 1: Head-to-Head `15m` vs `1m` (S1 Realistis: Fund `0.01%/8j`, Slip `0.02%`)",
+        "### 🧪 BAGIAN 1: Grid 12 Varian pada S1 Realistis (Fund `0.01%/8j`, Slip `0.02%`)",
         hdr, sep,
     ]
 
-    cases = [
-        ("E3+ ($60, 3S) P8 (8 Koin)", p8_15, p8_1m, 60.0, 10.0, 3),
-        ("E3+ ($60, 3S) P6 (6 Koin)", p6_15, p6_1m, 60.0, 10.0, 3),
-        ("E3 ($60, 2S) P8 (8 Koin)", p8_15, p8_1m, 60.0, 10.0, 2),
-        ("E6 ($90, 3S) P8 (8 Koin)", p8_15, p8_1m, 90.0, 15.0, 3),
-        ("E6 ($90, 3S) P6 (6 Koin)", p6_15, p6_1m, 90.0, 15.0, 3),
-    ]
-    sample_res_1m = None
-    for lbl, s15, s1m, cap, wd, sl in cases:
-        row15, _ = eval_row(f"[15m] {lbl}", s15, specs, start_ms, mid_ms, end_ms, cap, wd, sl, 0.0001, 0.0002)
-        row1m, r1m = eval_row(f"[1m REAL] {lbl}", s1m, specs, start_ms, mid_ms, end_ms, cap, wd, sl, 0.0001, 0.0002)
-        lines.append(row15)
-        lines.append(row1m)
-        if sample_res_1m is None:
-            sample_res_1m = r1m
+    evaluated = []
+    for cfg in GRID_CONFIGS:
+        lbl, s2, s3, tp_avg, rl, rs, adx_m = cfg
+        sigs = build_variant_signals(cands_by_sym, bars_1m_by_sym, s2, s3, tp_avg, rl, rs, adx_m)
+        row, r, mc, sc = eval_variant(lbl, sigs, specs, start_ms, mid_ms, end_ms, 0.0001, 0.0002)
+        lines.append(row)
+        evaluated.append((sc, lbl, sigs, r))
 
+    # Top-3 (berdasarkan skor kualitas PF + konsistensi 2 tahun + DD rendah) diuji di Stress S2 3x
+    top3 = sorted(evaluated, key=lambda x: x[0], reverse=True)[:3]
     lines.extend([
         "",
-        "### 🔥 BAGIAN 2: Stress-Test S2 3x (Fund `0.03%/8j`, Slip `0.05%`) Khusus Resolusi `1m REAL`",
+        "### 🔥 BAGIAN 2: Stress-Test S2 3x (Fund `0.03%/8j`, Slip `0.05%`) — Top-3 Pemenang 1-Menit",
         hdr, sep,
     ])
-    for lbl, _, s1m, cap, wd, sl in cases:
-        row_s2, _ = eval_row(f"[1m S2] {lbl}", s1m, specs, start_ms, mid_ms, end_ms, cap, wd, sl, 0.0003, 0.0005)
+    for _, lbl, sigs, _ in top3:
+        row_s2, _, _, _ = eval_variant(f"[S2 3x] {lbl}", sigs, specs, start_ms, mid_ms, end_ms, 0.0003, 0.0005)
         lines.append(row_s2)
 
-    # Bagian 3: Distribusi Lapisan & Jejak Kronologis Menit-per-Menit
-    oc = sample_res_1m["outcomes"] if sample_res_1m else {}
-    tot_oc = max(1, sum(oc.values()))
     lines.extend([
         "",
-        "### 📜 BAGIAN 3: Distribusi Lapisan & Contoh Jejak Kronologis 1-Menit (`E3+ $60, 3S, P8`)",
-        f"- **Distribusi Hasil 1m ({tot_oc} trade):** "
-        f"`TP L1`: **{oc.get('TP_L1', 0)}** (`{oc.get('TP_L1', 0)/tot_oc*100:.1f}%`) | "
-        f"`TP L2`: **{oc.get('TP_L2', 0)}** (`{oc.get('TP_L2', 0)/tot_oc*100:.1f}%`) | "
-        f"`TP L3`: **{oc.get('TP_L3', 0)}** (`{oc.get('TP_L3', 0)/tot_oc*100:.1f}%`) | "
-        f"`Hard SL`: **{oc.get('SL', 0)}** (`{oc.get('SL', 0)/tot_oc*100:.1f}%`) | "
-        f"`Time-Exit 8J`: **{oc.get('TIME_8H', 0)}** (`{oc.get('TIME_8H', 0)/tot_oc*100:.1f}%`)",
-        "",
+        "### 📊 BAGIAN 3: Pergeseran Distribusi Lapisan (`Baseline M0` vs `Juara #1`)",
+        fmt_dist(evaluated[0][1], evaluated[0][3]["outcomes"]),
+        fmt_dist(f"JUARA #1 — {top3[0][1]}", top3[0][3]["outcomes"]),
     ])
-    if sample_res_1m:
-        lines.extend(format_sample_traces(sample_res_1m["exec_trades"]))
-
     return "\n".join(lines)
 
 
@@ -893,21 +730,17 @@ def main():
     start_ms = end_ms - SCAN_DAYS * 86_400_000
     warmup_start_ms = start_ms - 14 * 86_400_000
 
-    print(f"⏱️ AUDIT RESOLUSI 1-MENIT ({SCAN_DAYS} HARI) — F3 COMBO P8 & P6...")
-    specs = fetch_specs(P8_SYMBOLS)
+    print(f"🎯 OPTIMASI 1-MENIT {SCAN_DAYS} HARI — F3 P6 (12 VARIAN)...")
+    specs = fetch_specs(P6_SYMBOLS)
     features_by_sym = {}
-    for idx, sym in enumerate(P8_SYMBOLS, 1):
-        print(f"  ⬇️ Fetch 15m Kline {SCAN_DAYS}H [{idx}/{len(P8_SYMBOLS)}]: {sym}...")
+    for idx, sym in enumerate(P6_SYMBOLS, 1):
+        print(f"  ⬇️ Fetch 15m Kline {SCAN_DAYS}H [{idx}/{len(P6_SYMBOLS)}]: {sym}...")
         kl = fetch_15m_klines(sym, warmup_start_ms, end_ms)
         if len(kl["t"]) >= 1000:
             features_by_sym[sym] = prepare_symbol_features(kl)
 
-    sig15_by_sym, sig1m_by_sym = extract_15m_and_1m_signals(features_by_sym, start_ms, end_ms)
-    tot15 = sum(len(v) for v in sig15_by_sym.values())
-    tot1m = sum(len(v) for v in sig1m_by_sym.values())
-    print(f"  🎯 Total trade tereksekusi per koin: 15m = {tot15} | 1m REAL = {tot1m}")
-
-    report = build_report(sig15_by_sym, sig1m_by_sym, specs, start_ms, end_ms)
+    cands_by_sym, bars_1m_by_sym = collect_superset_candidates_and_1m(features_by_sym, start_ms, end_ms)
+    report = build_report(cands_by_sym, bars_1m_by_sym, specs, start_ms, end_ms)
     print("\n" + report)
     summary_path = os.getenv("GITHUB_STEP_SUMMARY", "").strip()
     if summary_path:
