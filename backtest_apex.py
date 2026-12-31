@@ -8,27 +8,24 @@ import urllib.request
 from datetime import datetime, timezone
 
 # ==============================================================================
-# BACKTEST AUTO-SCANNER ALPHA SCALPER (RAW) vs SAFE ATR+TRAIL — TOP 80 BYBIT
+# BACKTEST AUTO-SCANNER SHORT FADE OVEREXTENDED (15m) — TOP 80 KOIN BYBIT
 # ==============================================================================
 # Arsitektur 2-Tahap Ultra-Cepat (Pure Stdlib, Siap GitHub Actions + Relay):
 #   Tahap 1: Ambil Top 80 koin Linear USDT paling likuid (Turnover 24H >= $5M)
-#            + BTCUSDT 1H, lalu scan momen Momentum Pump 1H selama 180 Hari
-#            (Ret 24H +8% s/d +60%, Breakout High 20H, Volume >= 1.8x SMA20).
+#            + BTCUSDT 1H, lalu scan momen Overextended Pump 1H selama 180 Hari:
+#            (Ret 24H >= +15%, Jarak > EMA20 >= +5%, RSI14 >= 68, Vol >= 1.5x)
+#            + KONFIRMASI REVERSAL / EXHAUSTION (Candle merah atau upper wick
+#            >= 45% range) agar tidak "menangkap pisau terbang".
 #   Tahap 2: Hanya fetch jendela candle 15m (120 bar: 20 bar pra-entry untuk
-#            ATR14/EMA9 + 100 bar pasca-entry = 25 jam hold) tepat di sekitar
-#            momen breakout untuk simulasi presisi Zero Look-Ahead.
+#            ATR14 + 100 bar pasca-entry = 25 jam hold) untuk simulasi presisi
+#            Zero Look-Ahead (Entry = Open 15m setelah candle 1H konfirmasi).
 #
-# 5 Varian Strategi yang Diadu (Modal $100 | Max 5 Slot):
-#   A1. Alpha Raw Iso 20x   : Margin 2%, Lev 20x Isolated (simulasi LIKUIDASI
-#                             riil ~ -4.5% sebelum SL -6.5%), TP 2.3/5.8/12.5%.
-#   A2. Alpha Raw Cross 20x : Margin 2%, Lev 20x Cross (SL -6.5% penuh = -130%
-#                             margin), TP 2.3/5.8/12.5% (bobot sama rata Cornix).
-#   B1. Safe ATR+Trail 5x   : Entry sama persis dengan A1/A2 (uji murni exit),
-#                             Risk 2% ekuitas, SL 1.8x ATR, Partial 50%@1.2R +
-#                             BE + Trailing 2.2x ATR + DD Throttle.
-#   B2. Safe + BTC Veto     : B1 + Filter BTC 1H (di atas EMA50 & tidak dump) +
-#                             Anti-FOMO (jarak dari EMA9 <= 2.5%, Ret24H <= 35%).
-#   B3. Safe Pure Runner 5x : B2 tanpa partial TP, murni Trailing Stop 2.5x ATR.
+# 5 Varian Short Fade yang Diadu (Modal $100 | Lev 5x | Risk 2% | Max 5 Slot):
+#   F1. Fade Moderat (Ret>=15%, TP 1.5ATR / SL 1.5ATR)
+#   F2. Fade Ekstrem (Ret>=25%, TP 2.0ATR / SL 1.5ATR)
+#   F3. Fade Mean-Rev EMA20 1H (Ret>=15%, TP=EMA20 1H, SL 1.8ATR)
+#   F4. Fade Ekstrem + Runner (Ret>=20%, BTC Veto, Partial 50%@1.2R + Trail 2xATR)
+#   F5. Fade High-WR Ala F3 (Ret>=20%, TP 1.0ATR Maker / SL 2.0ATR, TimeExit 8h)
 #
 # 4 Metode Validasi Penuh (180 Hari):
 #   1. OOS vs IS      : Paruh 1 OOS (90H) vs Paruh 2 IS (90H) vs Full 180H
@@ -46,25 +43,24 @@ MAX_EVENTS_PER_COIN = int(os.getenv("MAX_EVENTS_PER_COIN", "40"))
 SYNTHETIC_MODE = os.getenv("SYNTHETIC", "0").strip() == "1"
 
 INIT_CAP = 100.00
-RISK_PCT_SAFE = 0.02     # 2% risk ke SL untuk varian Safe
-MARGIN_PCT_RAW = 0.02    # 2% margin per trade (sesuai teks sinyal Alpha Scalper)
-LEV_RAW = 20
-LEV_SAFE = 5
+RISK_PCT = 0.02          # 2% risk ke SL per trade
+LEVERAGE = 5
 MAX_SLOTS_100 = 5
 MIN_ORDER_USD = 5.0
 
-FEE_MAKER_PCT = 0.00020  # 0.020% per sisi (limit TP)
+FEE_MAKER_PCT = 0.00020  # 0.020% per sisi (limit TP Post-Only)
 FEE_TAKER_PCT = 0.00055  # 0.055% per sisi (market entry / SL)
 SLIP_TAKER = 0.00040     # 0.040% slippage per sisi pada altcoin volatil
-FUNDING_8H = 0.00010     # 0.010% per 8 jam untuk posisi Long
-MMR_ISO = 0.005          # 0.5% Maintenance Margin Rate tier awal Bybit
+# Untuk SHORT pada koin overextended, funding rate biasanya positif (short menerima funding),
+# tetapi kita buat konservatif 0.0% agar tidak menggelembungkan hasil backtest.
+FUNDING_SHORT_8H = 0.0
 
 VARIANTS = [
-    {"id": "A1", "label": "A1. Alpha Raw 20x Iso (SL -6.5%, Liq ~-4.5%)", "mode": "alpha_iso",   "veto": False, "antifomo": False},
-    {"id": "A2", "label": "A2. Alpha Raw 20x Cross (SL -6.5% Penuh)",      "mode": "alpha_cross", "veto": False, "antifomo": False},
-    {"id": "B1", "label": "B1. Safe ATR+Trail 5x (Entry Sama / No Veto)",  "mode": "safe_atr",    "veto": False, "antifomo": False},
-    {"id": "B2", "label": "B2. Safe ATR+Trail 5x (+BTC Veto & Anti-FOMO)", "mode": "safe_atr",    "veto": True,  "antifomo": True},
-    {"id": "B3", "label": "B3. Safe Pure Runner 5x (Trail 2.5x + Veto)",   "mode": "safe_runner", "veto": True,  "antifomo": True},
+    {"id": "F1", "label": "F1. Fade Moderat (Ret>=15%, TP 1.5 / SL 1.5 ATR)",    "mode": "f1_mod",     "min_ret": 0.15, "btc_veto": False},
+    {"id": "F2", "label": "F2. Fade Ekstrem (Ret>=25%, TP 2.0 / SL 1.5 ATR)",    "mode": "f2_ext",     "min_ret": 0.25, "btc_veto": False},
+    {"id": "F3", "label": "F3. Fade Mean-Rev EMA20 1H (Ret>=15%, SL 1.8 ATR)",   "mode": "f3_ema20",   "min_ret": 0.15, "btc_veto": False},
+    {"id": "F4", "label": "F4. Fade Ekstrem + Runner (Ret>=20%, BTC Veto)",      "mode": "f4_runner",  "min_ret": 0.20, "btc_veto": True},
+    {"id": "F5", "label": "F5. Fade High-WR Ala F3 (Ret>=20%, TP1/SL2, 8h)",     "mode": "f5_highwr",  "min_ret": 0.20, "btc_veto": True},
 ]
 
 EXCLUDE_SYMS = {
@@ -88,7 +84,7 @@ def percentile(sorted_vals, p):
 
 
 def _headers():
-    h = {"Accept": "application/json", "User-Agent": "AlphaMomentumScanner/1.0"}
+    h = {"Accept": "application/json", "User-Agent": "ShortFadeScanner/1.0"}
     if RELAY_SECRET:
         h["x-relay-secret"] = RELAY_SECRET
     return h
@@ -143,7 +139,6 @@ def fetch_specs(symbols):
 
 
 def fetch_1h_history(symbol, start_ms, end_ms):
-    """Fetch riwayat 1H selama SCAN_DAYS (maks 5–6 panggilan API per koin)."""
     all_rows = {}
     cur_end = end_ms
     for _ in range(8):
@@ -176,9 +171,9 @@ def fetch_1h_history(symbol, start_ms, end_ms):
     }
 
 
-def fetch_15m_window(symbol, sig_ts_ms):
-    """Fetch 120 candle 15m (20 bar sebelum + 100 bar sesudah = 25 jam hold)."""
-    end_ms = sig_ts_ms + 100 * 900_000
+def fetch_15m_window(symbol, entry_ts_ms):
+    """Fetch 120 candle 15m (20 bar pra-entry + 100 bar pasca-entry = 25 jam)."""
+    end_ms = entry_ts_ms + 100 * 900_000
     res = api_get("/v5/market/kline", {
         "category": "linear", "symbol": symbol,
         "interval": "15", "limit": 120, "end": end_ms,
@@ -207,6 +202,28 @@ def calc_ema_series(vals, period):
     return out
 
 
+def calc_rsi14_series(closes):
+    n = len(closes)
+    if n < 15:
+        return [50.0] * n
+    rsi = [50.0] * n
+    gains, losses = [], []
+    for i in range(1, 15):
+        d = closes[i] - closes[i - 1]
+        gains.append(max(0.0, d))
+        losses.append(max(0.0, -d))
+    avg_g = sum(gains) / 14.0
+    avg_l = sum(losses) / 14.0
+    rsi[14] = 100.0 if avg_l == 0 else (100.0 - 100.0 / (1.0 + avg_g / avg_l))
+    for i in range(15, n):
+        d = closes[i] - closes[i - 1]
+        g, l = max(0.0, d), max(0.0, -d)
+        avg_g = (avg_g * 13.0 + g) / 14.0
+        avg_l = (avg_l * 13.0 + l) / 14.0
+        rsi[i] = 100.0 if avg_l == 0 else (100.0 - 100.0 / (1.0 + avg_g / avg_l))
+    return rsi
+
+
 def calc_atr14_at(h, l, c, idx):
     if idx < 14:
         return None
@@ -216,24 +233,31 @@ def calc_atr14_at(h, l, c, idx):
     return sum(trs) / 14.0
 
 
-def build_btc_veto_map(btc_1h):
-    """True jika BTC 1H >= EMA50*0.995 dan tidak sedang dump > -2% dalam 4 jam."""
+def build_btc_short_veto_map(btc_1h):
+    """True jika BTC TIDAK sedang pump parabolik (ret 4H < +1.8% & ret 1H < +1.0%)."""
     if not btc_1h:
         return {}
     t, c = btc_1h["t"], btc_1h["c"]
-    ema50 = calc_ema_series(c, 50)
     veto = {}
     for i in range(len(t)):
         ret_4h = (c[i] / c[i - 4] - 1.0) if i >= 4 and c[i - 4] > 0 else 0.0
-        veto[t[i]] = (c[i] >= ema50[i] * 0.995) and (ret_4h > -0.02)
+        ret_1h = (c[i] / c[i - 1] - 1.0) if i >= 1 and c[i - 1] > 0 else 0.0
+        veto[t[i]] = (ret_4h < 0.018) and (ret_1h < 0.010)
     return veto
 
 
-def detect_momentum_events_1h(sym, kl_1h, btc_veto, start_ms, end_ms):
-    """Deteksi event momentum breakout 1H (Zero Look-Ahead, cooldown 12 jam per koin)."""
-    t, h, c, v = kl_1h["t"], kl_1h["h"], kl_1h["c"], kl_1h["v"]
-    ema9 = calc_ema_series(c, 9)
+def detect_overextended_events_1h(sym, kl_1h, btc_short_ok, start_ms, end_ms):
+    """
+    Deteksi momen Overextended Pump + Exhaustion/Reversal 1H (Zero Look-Ahead):
+      - Ret 24H >= +15%
+      - Jarak harga di atas EMA20 1H >= +5%
+      - RSI(14) 1H di bar ini atau bar sebelumnya >= 68
+      - Volume bar ini/sebelumnya >= 1.5x SMA20
+      - Konfirmasi Exhaustion: Candle 1H merah (c < o) ATAU upper wick >= 45% range
+    """
+    t, o, h, l, c, v = kl_1h["t"], kl_1h["o"], kl_1h["h"], kl_1h["l"], kl_1h["c"], kl_1h["v"]
     ema20 = calc_ema_series(c, 20)
+    rsi14 = calc_rsi14_series(c)
     events = []
     last_ev_ts = 0
 
@@ -245,46 +269,57 @@ def detect_momentum_events_1h(sym, kl_1h, btc_veto, start_ms, end_ms):
             continue
 
         ret_24h = (c[i] / c[i - 24] - 1.0) if c[i - 24] > 0 else 0.0
-        if ret_24h < 0.08 or ret_24h > 0.60:
+        if ret_24h < 0.15:
             continue
 
-        prev_hi20 = max(h[i - 20:i])
+        dist_ema20 = (c[i] - ema20[i]) / ema20[i] if ema20[i] > 0 else 0.0
+        if dist_ema20 < 0.05:
+            continue
+
+        peak_rsi = max(rsi14[i], rsi14[i - 1])
+        if peak_rsi < 68.0:
+            continue
+
         vol_sma20 = sum(v[i - 20:i]) / 20.0
         if vol_sma20 <= 0:
             continue
-        vol_ratio = v[i] / vol_sma20
+        vol_ratio = max(v[i], v[i - 1]) / vol_sma20
+        if vol_ratio < 1.5:
+            continue
 
-        # Trigger breakout momentum (ala sinyal Alpha Scalper)
-        if c[i] > prev_hi20 and vol_ratio >= 1.8:
-            dist_ema9 = (c[i] - ema9[i]) / ema9[i] if ema9[i] > 0 else 0.0
-            pass_antifomo = (ret_24h <= 0.35) and (dist_ema9 <= 0.025) and (ema9[i] > ema20[i])
-            # Entry di jam berikutnya (ts + 1H) = Zero Look-Ahead
-            entry_ts = ts + 3_600_000
-            events.append({
-                "ts": entry_ts,
-                "sym": sym,
-                "ret_24h": ret_24h,
-                "vol_ratio": vol_ratio,
-                "btc_ok": bool(btc_veto.get(ts, True)),
-                "antifomo_ok": pass_antifomo,
-            })
-            last_ev_ts = ts
+        # Konfirmasi Exhaustion / Reversal 1H (hindari short saat candle hijau penuh)
+        rng_bar = h[i] - l[i]
+        upper_wick = h[i] - max(o[i], c[i])
+        is_red = c[i] < o[i]
+        is_wick_rej = (rng_bar > 0) and ((upper_wick / rng_bar) >= 0.45)
+        if not (is_red or is_wick_rej):
+            continue
 
-    # Batasi event per koin agar tidak boros API saat fetch jendela 15m
+        entry_ts = ts + 3_600_000  # Open jam berikutnya (Zero Look-Ahead)
+        events.append({
+            "ts": entry_ts,
+            "sym": sym,
+            "ret_24h": ret_24h,
+            "dist_ema20": dist_ema20,
+            "ema20_1h": ema20[i],
+            "vol_ratio": vol_ratio,
+            "btc_ok": bool(btc_short_ok.get(ts, True)),
+        })
+        last_ev_ts = ts
+
     if len(events) > MAX_EVENTS_PER_COIN:
         step = len(events) / float(MAX_EVENTS_PER_COIN)
         events = [events[int(k * step)] for k in range(MAX_EVENTS_PER_COIN)]
     return events
 
 
-def evaluate_window_all_modes(kl_15m, entry_ts_ms):
+def evaluate_short_fade_window(kl_15m, entry_ts_ms, ema20_1h):
     """
-    Hitung outcome seluruh mode exit pada jendela 15m secara Zero Look-Ahead:
-      - Entry = Open candle 15m tepat di `entry_ts_ms` (setelah candle sinyal 1H tutup).
-      - Mengembalikan outcome untuk: alpha_iso, alpha_cross, safe_atr, safe_runner.
+    Simulasi SHORT (Zero Look-Ahead) pada jendela 15m untuk 5 mode exit:
+      - Entry SHORT = Open candle 15m di `entry_ts_ms` * (1 - SLIP_TAKER).
+      - SL dicek lebih dulu daripada TP pada bar yang sama (konservatif).
     """
     t, o, h, l, c = kl_15m["t"], kl_15m["o"], kl_15m["h"], kl_15m["l"], kl_15m["c"]
-    # Cari indeks bar pertama >= entry_ts_ms
     i_entry = None
     for idx, ts in enumerate(t):
         if ts >= entry_ts_ms:
@@ -297,124 +332,98 @@ def evaluate_window_all_modes(kl_15m, entry_ts_ms):
     if atr is None or atr <= 1e-12:
         return None
 
-    raw_entry = o[i_entry]
-    entry = raw_entry * (1.0 + SLIP_TAKER)
-    max_end = min(len(t), i_entry + 96)  # Maksimal hold 24 jam (96 bar x 15m)
+    entry = o[i_entry] * (1.0 - SLIP_TAKER)
+    max_end_24h = min(len(t), i_entry + 96)  # 24 jam
+    max_end_8h = min(len(t), i_entry + 32)   # 8 jam (ala F3 COMBO)
 
-    # --- 1) ALPHA RAW (ISO 20x & CROSS 20x) ---
-    tp1_p = entry * 1.023
-    tp2_p = entry * 1.058
-    tp3_p = entry * 1.125
-    sl_p = entry * 0.935
-    liq_p = entry * (1.0 - (1.0 / float(LEV_RAW)) + MMR_ISO)
+    def sim_fixed(tp_atr, sl_atr, max_end, tp_override_px=None):
+        sl_dist = max(sl_atr * atr, entry * 0.015)
+        sl_px = entry + sl_dist
+        if tp_override_px is not None:
+            # Clamp target EMA20 1H antara 1.0 ATR s/d 3.5 ATR
+            raw_tp_dist = max(1.0 * atr, min(3.5 * atr, entry - tp_override_px))
+            tp_px = entry - raw_tp_dist
+        else:
+            tp_dist = max(tp_atr * atr, entry * 0.012)
+            tp_px = entry - tp_dist
 
-    def sim_alpha(is_iso):
-        rem = 1.0
-        pnl_notional_pct = -FEE_TAKER_PCT  # biaya entry pada 100% notional
-        tp1 = tp2 = tp3 = False
-        liq = False
+        pnl_not = -FEE_TAKER_PCT
+        exited = False
         for k in range(i_entry, max_end):
             bars = k - i_entry
             if bars > 0 and bars % 32 == 0:
-                pnl_notional_pct -= rem * FUNDING_8H
-
-            # Cek likuidasi Isolated (~ -4.5%) sebelum SL (-6.5%)
-            if is_iso and l[k] <= liq_p:
-                # Seluruh sisa margin hangus = -(1/LEV_RAW) * rem terhadap notional
-                pnl_notional_pct -= rem * (1.0 / float(LEV_RAW))
-                rem = 0.0
-                liq = True
+                pnl_not += FUNDING_SHORT_8H
+            # Konservatif: cek SL (high >= sl_px) sebelum TP (low <= tp_px)
+            if h[k] >= sl_px:
+                ex = sl_px * (1.0 + SLIP_TAKER)
+                pnl_not += (entry - ex) / entry - FEE_TAKER_PCT
+                exited = True
                 break
-
-            if l[k] <= sl_p:
-                ex = sl_p * (1.0 - SLIP_TAKER)
-                pnl_notional_pct += rem * ((ex - entry) / entry - FEE_TAKER_PCT)
-                rem = 0.0
+            if l[k] <= tp_px:
+                pnl_not += (entry - tp_px) / entry - FEE_MAKER_PCT
+                exited = True
                 break
+        if not exited:
+            ex = c[max_end - 1] * (1.0 + SLIP_TAKER)
+            pnl_not += (entry - ex) / entry - FEE_TAKER_PCT
+        return {"pnl_not_pct": pnl_not, "sl_dist_pct": sl_dist / entry}
 
-            if (not tp1) and h[k] >= tp1_p:
-                w = 1.0 / 3.0
-                pnl_notional_pct += w * ((tp1_p - entry) / entry - FEE_MAKER_PCT)
-                rem -= w
-                tp1 = True
-            if (not tp2) and h[k] >= tp2_p:
-                w = 1.0 / 3.0
-                pnl_notional_pct += w * ((tp2_p - entry) / entry - FEE_MAKER_PCT)
-                rem -= w
-                tp2 = True
-            if (not tp3) and h[k] >= tp3_p:
-                pnl_notional_pct += rem * ((tp3_p - entry) / entry - FEE_MAKER_PCT)
-                rem = 0.0
-                tp3 = True
-                break
-
-        if rem > 1e-6:
-            ex = c[max_end - 1] * (1.0 - SLIP_TAKER)
-            pnl_notional_pct += rem * ((ex - entry) / entry - FEE_TAKER_PCT)
-
-        return {"pnl_not_pct": pnl_notional_pct, "liq": liq}
-
-    # --- 2) SAFE ATR + PARTIAL TP1 50%@1.2R + BE + TRAIL 2.2x ATR ---
-    sl_dist_pct = min(0.035, max(0.018, (1.8 * atr) / entry))
-
-    def sim_safe(use_partial):
-        sl_now = entry * (1.0 - sl_dist_pct)
-        tp1_safe = entry * (1.0 + 1.2 * sl_dist_pct)
-        trail_mult = 2.2 if use_partial else 2.5
+    def sim_runner():
+        sl_dist = min(entry * 0.040, max(1.6 * atr, entry * 0.018))
+        sl_now = entry + sl_dist
+        tp1_px = entry - 1.2 * sl_dist
         rem = 1.0
-        pnl_notional_pct = -FEE_TAKER_PCT
+        pnl_not = -FEE_TAKER_PCT
         tp1_done = False
-        hi_seen = entry
+        lo_seen = entry
 
-        for k in range(i_entry, max_end):
+        for k in range(i_entry, max_end_24h):
             bars = k - i_entry
             if bars > 0 and bars % 32 == 0:
-                pnl_notional_pct -= rem * FUNDING_8H
+                pnl_not += rem * FUNDING_SHORT_8H
 
-            if l[k] <= sl_now:
-                ex = sl_now * (1.0 - SLIP_TAKER)
-                pnl_notional_pct += rem * ((ex - entry) / entry - FEE_TAKER_PCT)
+            if h[k] >= sl_now:
+                ex = sl_now * (1.0 + SLIP_TAKER)
+                pnl_not += rem * ((entry - ex) / entry - FEE_TAKER_PCT)
                 rem = 0.0
                 break
 
-            if use_partial and (not tp1_done) and h[k] >= tp1_safe:
+            if (not tp1_done) and l[k] <= tp1_px:
                 w = 0.50
-                pnl_notional_pct += w * ((tp1_safe - entry) / entry - FEE_MAKER_PCT)
+                pnl_not += w * ((entry - tp1_px) / entry - FEE_MAKER_PCT)
                 rem -= w
                 tp1_done = True
-                sl_now = max(sl_now, entry * 1.002)
+                sl_now = min(sl_now, entry * 0.998)  # Breakeven + buffer fee
 
-            if h[k] > hi_seen:
-                hi_seen = h[k]
-
-            bar_atr = calc_atr14_at(h, l, c, k) or atr
-            if (not use_partial) or tp1_done:
-                if hi_seen >= entry * (1.0 + 0.8 * sl_dist_pct):
-                    sl_now = max(sl_now, hi_seen - trail_mult * bar_atr)
+            if l[k] < lo_seen:
+                lo_seen = l[k]
+            if tp1_done:
+                bar_atr = calc_atr14_at(h, l, c, k) or atr
+                sl_now = min(sl_now, lo_seen + 2.0 * bar_atr)
 
         if rem > 1e-6:
-            ex = c[max_end - 1] * (1.0 - SLIP_TAKER)
-            pnl_notional_pct += rem * ((ex - entry) / entry - FEE_TAKER_PCT)
-
-        return {"pnl_not_pct": pnl_notional_pct, "liq": False}
+            ex = c[max_end_24h - 1] * (1.0 + SLIP_TAKER)
+            pnl_not += rem * ((entry - ex) / entry - FEE_TAKER_PCT)
+        return {"pnl_not_pct": pnl_not, "sl_dist_pct": sl_dist / entry}
 
     return {
         "entry": entry,
-        "sl_dist_pct": sl_dist_pct,
-        "alpha_iso": sim_alpha(is_iso=True),
-        "alpha_cross": sim_alpha(is_iso=False),
-        "safe_atr": sim_safe(use_partial=True),
-        "safe_runner": sim_safe(use_partial=False),
+        "f1_mod":    sim_fixed(1.5, 1.5, max_end_24h),
+        "f2_ext":    sim_fixed(2.0, 1.5, max_end_24h),
+        "f3_ema20":  sim_fixed(1.5, 1.8, max_end_24h, tp_override_px=ema20_1h),
+        "f4_runner": sim_runner(),
+        "f5_highwr": sim_fixed(1.0, 2.0, max_end_8h),
     }
 
 
 def run_sim_variant(events_by_ts, specs, start_ms, end_ms, var_cfg):
     eq, peak, max_dd = INIT_CAP, INIT_CAP, 0.0
-    max_sl, cur_sl, liq_cnt = 0, 0, 0
+    max_sl, cur_sl = 0, 0
     trades_log, ret_fracs = [], []
 
     mode = var_cfg["mode"]
-    is_raw = mode in ("alpha_iso", "alpha_cross")
+    min_ret = var_cfg["min_ret"]
+    need_btc = var_cfg["btc_veto"]
 
     for ts in sorted(events_by_ts.keys()):
         if ts < start_ms or ts > end_ms:
@@ -424,29 +433,26 @@ def run_sim_variant(events_by_ts, specs, start_ms, end_ms, var_cfg):
 
         cands = []
         for ev in events_by_ts[ts]:
-            if var_cfg["veto"] and not ev["btc_ok"]:
+            if ev["ret_24h"] < min_ret:
                 continue
-            if var_cfg["antifomo"] and not ev["antifomo_ok"]:
+            if need_btc and not ev["btc_ok"]:
                 continue
             cands.append(ev)
         if not cands:
             continue
 
-        # Urutkan dari volume surge tertinggi
-        cands.sort(key=lambda x: -x["vol_ratio"])
+        # Prioritaskan koin yang paling overextended (Ret 24H tertinggi)
+        cands.sort(key=lambda x: -x["ret_24h"])
 
         base_slots = MAX_SLOTS_100 if eq >= 75.0 else (4 if eq >= 50.0 else (3 if eq >= 30.0 else 2))
         dd_now = (peak - eq) / peak if peak > 0 else 0.0
         risk_mult, allow_slots = 1.0, base_slots
-
-        # DD Throttle hanya aktif di varian Safe (Alpha Raw pakai aturan tetap grup)
-        if not is_raw:
-            if dd_now >= 0.20:
-                risk_mult, allow_slots = 0.35, 1
-            elif dd_now >= 0.15:
-                risk_mult, allow_slots = 0.50, min(base_slots, 2)
-            elif dd_now >= 0.10:
-                risk_mult = 0.70
+        if dd_now >= 0.20:
+            risk_mult, allow_slots = 0.35, 1
+        elif dd_now >= 0.15:
+            risk_mult, allow_slots = 0.50, min(base_slots, 2)
+        elif dd_now >= 0.10:
+            risk_mult = 0.70
 
         eq_snap = eq
         for ev in cands[:allow_slots]:
@@ -454,29 +460,16 @@ def run_sim_variant(events_by_ts, specs, start_ms, end_ms, var_cfg):
             sp = specs.get(sym, {"min_qty": 0.0, "min_notional": MIN_ORDER_USD, "max_lev": 25})
             out = ev["outcomes"][mode]
             entry = ev["outcomes"]["entry"]
+            eff_lev = min(LEVERAGE, sp["max_lev"])
+            max_not = (eq_snap / float(base_slots)) * 0.95 * float(eff_lev)
             coin_min = max(sp["min_notional"], sp["min_qty"] * entry)
+            if max_not < coin_min:
+                continue
 
-            if is_raw:
-                eff_lev = min(LEV_RAW, sp["max_lev"])
-                used_margin = eq_snap * MARGIN_PCT_RAW
-                notional = used_margin * float(eff_lev)
-                if notional < coin_min:
-                    notional = coin_min
-                    used_margin = notional / float(eff_lev)
-                raw_pnl = notional * out["pnl_not_pct"]
-                pnl_usd = max(-used_margin, raw_pnl) if mode == "alpha_iso" else max(-eq, raw_pnl)
-            else:
-                eff_lev = min(LEV_SAFE, sp["max_lev"])
-                max_not = (eq_snap / float(base_slots)) * 0.95 * float(eff_lev)
-                if max_not < coin_min:
-                    continue
-                sl_pct = max(ev["outcomes"]["sl_dist_pct"], 0.015)
-                notional = max(coin_min, min((eq_snap * RISK_PCT_SAFE * risk_mult) / sl_pct, max_not))
-                used_margin = notional / float(eff_lev)
-                pnl_usd = max(-used_margin, notional * out["pnl_not_pct"])
-
-            if out["liq"]:
-                liq_cnt += 1
+            sl_pct = max(out["sl_dist_pct"], 0.015)
+            notional = max(coin_min, min((eq_snap * RISK_PCT * risk_mult) / sl_pct, max_not))
+            used_margin = notional / float(eff_lev)
+            pnl_usd = max(-used_margin, notional * out["pnl_not_pct"])
 
             eq_before = max(0.01, eq)
             eq = max(0.01, eq + pnl_usd)
@@ -506,8 +499,7 @@ def run_sim_variant(events_by_ts, specs, start_ms, end_ms, var_cfg):
         "avg_pnl": (sum(trades_log) / tot) if tot > 0 else 0.0,
         "avg_w": (gw / len(wins)) if wins else 0.0,
         "avg_l": (gl / len(losses)) if losses else 0.0,
-        "max_sl": max_sl, "max_dd": max_dd, "liq": liq_cnt,
-        "eq": eq, "growth": growth, "ret_fracs": ret_fracs,
+        "max_sl": max_sl, "max_dd": max_dd, "eq": eq, "growth": growth, "ret_fracs": ret_fracs,
     }
 
 
@@ -550,8 +542,7 @@ def run_mc_full(ret_fracs, n_runs=2000, seed=42):
     }
 
 
-def build_synthetic_events(start_ms, end_ms, seed=42):
-    """Generator data sintetis offline (SYNTHETIC=1) untuk uji skrip tanpa internet."""
+def build_synthetic_events(start_ms, end_ms, seed=99):
     rng = random.Random(seed)
     syms = ["SYN_BANK", "SYN_ICNT", "SYN_IDOL", "SYN_CLO", "SYN_MAGMA"]
     specs = {s: {"min_qty": 0.0, "min_notional": 5.0, "max_lev": 50} for s in syms}
@@ -559,37 +550,34 @@ def build_synthetic_events(start_ms, end_ms, seed=42):
     cur = start_ms + 24 * 3_600_000
     while cur < end_ms - 30 * 3_600_000:
         sym = rng.choice(syms)
-        btc_ok = rng.random() < 0.65
-        antifomo_ok = rng.random() < 0.60
-        # Buat 120 bar 15m di sekitar cur
-        t, o, h, l, c, v = [], [], [], [], [], []
+        ret_24h = rng.uniform(0.15, 0.45)
+        btc_ok = rng.random() < 0.70
+        t, o, h, l, c = [], [], [], [], []
         px = 1.0
-        # Peluang lanjut pump lebih tinggi jika BTC ok & tidak FOMO
-        p_pump = 0.58 if (btc_ok and antifomo_ok) else (0.42 if btc_ok else 0.25)
-        is_pump = rng.random() < p_pump
+        # Simulasi mean-reversion pasca exhaustion
+        is_dump = rng.random() < (0.60 if btc_ok else 0.40)
         for k in range(120):
             ts_k = cur + (k - 20) * 900_000
             if k < 20:
-                ret = rng.gauss(0.001, 0.006)
-            elif k < 32:
-                ret = rng.gauss(0.006, 0.012) if is_pump else rng.gauss(-0.010, 0.016)
+                ret = rng.gauss(0.002, 0.006)
+            elif k < 35:
+                ret = rng.gauss(-0.004, 0.011) if is_dump else rng.gauss(0.004, 0.012)
             else:
-                ret = rng.gauss(0.0005, 0.008)
+                ret = rng.gauss(-0.0005, 0.007)
             op = px
             cl = max(0.1, op * math.exp(ret))
             w = abs(rng.gauss(0.005, 0.004))
-            hi = max(op, cl) * (1.0 + w)
-            lo = min(op, cl) * (1.0 - w)
-            t.append(ts_k); o.append(op); h.append(hi); l.append(lo); c.append(cl); v.append(1000.0)
+            t.append(ts_k); o.append(op); h.append(max(op, cl) * (1.0 + w))
+            l.append(min(op, cl) * (1.0 - w)); c.append(cl)
             px = cl
-        kl = {"t": t, "o": o, "h": h, "l": l, "c": c, "v": v}
-        out = evaluate_window_all_modes(kl, cur)
+        kl = {"t": t, "o": o, "h": h, "l": l, "c": c}
+        out = evaluate_short_fade_window(kl, cur, ema20_1h=o[20] * 0.93)
         if out:
             events_by_ts.setdefault(cur, []).append({
-                "ts": cur, "sym": sym, "vol_ratio": rng.uniform(1.8, 4.5),
-                "btc_ok": btc_ok, "antifomo_ok": antifomo_ok, "outcomes": out,
+                "ts": cur, "sym": sym, "ret_24h": ret_24h,
+                "btc_ok": btc_ok, "outcomes": out,
             })
-        cur += rng.randint(6, 20) * 3_600_000
+        cur += rng.randint(8, 22) * 3_600_000
     return syms, specs, events_by_ts
 
 
@@ -598,34 +586,32 @@ def main():
     start_ms = end_ms - SCAN_DAYS * 86_400_000
 
     if SYNTHETIC_MODE:
-        print(f"🧪 MODE SINTETIS OFFLINE ({SCAN_DAYS} HARI • MODAL ${INIT_CAP:.2f})...")
+        print(f"🧪 MODE SINTETIS OFFLINE SHORT FADE ({SCAN_DAYS} HARI • MODAL ${INIT_CAP:.2f})...")
         coins, specs, events_by_ts = build_synthetic_events(start_ms, end_ms)
         total_raw = sum(len(v) for v in events_by_ts.values())
     else:
-        print(f"🔎 AUTO-SCANNER ALPHA SCALPER vs SAFE ATR (TOP {SCAN_TOP_N} KOIN BYBIT • {SCAN_DAYS} HARI • MODAL ${INIT_CAP:.2f})...")
+        print(f"🔎 AUTO-SCANNER SHORT FADE OVEREXTENDED (TOP {SCAN_TOP_N} KOIN BYBIT • {SCAN_DAYS} HARI • MODAL ${INIT_CAP:.2f})...")
         coins = fetch_top_liquid_coins(top_n=SCAN_TOP_N, min_turnover=5_000_000.0)
         print(f"  ✅ Ditemukan {len(coins)} koin likuid (Turnover 24H >= $5M).")
         specs = fetch_specs(coins)
 
-        print("  📡 Mengambil BTCUSDT 1H untuk Filter Regime Veto...")
+        print("  📡 Mengambil BTCUSDT 1H untuk Filter Anti-Parabolic Veto...")
         btc_1h = fetch_1h_history("BTCUSDT", start_ms, end_ms)
-        btc_veto = build_btc_veto_map(btc_1h)
+        btc_short_ok = build_btc_short_veto_map(btc_1h)
 
-        # Tahap 1: Scan momen Momentum Pump 1H di seluruh Top N koin
         raw_events = []
         for idx, sym in enumerate(coins, 1):
             if idx % 20 == 0 or idx == len(coins):
-                print(f"  📡 Scan Momentum 1H [{idx}/{len(coins)}]...")
+                print(f"  📡 Scan Overextended 1H [{idx}/{len(coins)}]...")
             kl_1h = fetch_1h_history(sym, start_ms, end_ms)
             if not kl_1h:
                 continue
-            evs = detect_momentum_events_1h(sym, kl_1h, btc_veto, start_ms, end_ms)
+            evs = detect_overextended_events_1h(sym, kl_1h, btc_short_ok, start_ms, end_ms)
             raw_events.extend(evs)
 
         total_raw = len(raw_events)
-        print(f"  🎯 Total momen Momentum Pump terdeteksi: {total_raw} event. Mengambil jendela 15m...")
+        print(f"  🎯 Total momen Overextended + Exhaustion terdeteksi: {total_raw} event. Mengambil jendela 15m...")
 
-        # Tahap 2: Fetch jendela 15m (120 bar) hanya untuk momen yang terdeteksi
         events_by_ts = {}
         for idx, ev in enumerate(raw_events, 1):
             if idx % 50 == 0 or idx == total_raw:
@@ -633,7 +619,7 @@ def main():
             kl_15m = fetch_15m_window(ev["sym"], ev["ts"])
             if not kl_15m:
                 continue
-            out = evaluate_window_all_modes(kl_15m, ev["ts"])
+            out = evaluate_short_fade_window(kl_15m, ev["ts"], ev["ema20_1h"])
             if out:
                 ev["outcomes"] = out
                 events_by_ts.setdefault(ev["ts"], []).append(ev)
@@ -643,11 +629,11 @@ def main():
     mid_ms = start_ms + (end_ms - start_ms) // 2
 
     lines = [
-        f"## 🔎 HASIL BACKTEST ALPHA SCALPER (RAW) vs SAFE ATR+TRAIL (TOP {len(coins)} KOIN BYBIT • {SCAN_DAYS} HARI)",
-        f"- **Rentang Data:** `{fmt_date(start_ms)}` s/d `{fmt_date(end_ms)}` (`{SCAN_DAYS}` Hari) | **Modal Awal:** `${INIT_CAP:.2f}` | **Raw:** `20x / Margin 2%` | **Safe:** `5x / Risk 2%` | **Max Slot:** `{MAX_SLOTS_100}`",
-        f"- **Total Event Terdeteksi:** `{total_raw}` momen momentum altcoin across `{len(coins)}` koin likuid.",
+        f"## 🔎 HASIL BACKTEST SHORT FADE OVEREXTENDED (TOP {len(coins)} KOIN BYBIT • {SCAN_DAYS} HARI)",
+        f"- **Rentang Data:** `{fmt_date(start_ms)}` s/d `{fmt_date(end_ms)}` (`{SCAN_DAYS}` Hari) | **Modal Awal:** `${INIT_CAP:.2f}` | **Lev:** `{LEVERAGE}x` | **Risk:** `2%` | **Max Slot:** `{MAX_SLOTS_100}`",
+        f"- **Total Event Terdeteksi:** `{total_raw}` momen pump overextended + exhaustion across `{len(coins)}` koin likuid.",
         "",
-        "| Varian Strategi (15m) | Paruh 1 OOS | Paruh 2 IS | Full (Saldo / Growth) | Trd (Trd/Mgg) | Avg PnL/Trd (W / L) | WR / PF / MaxSL / DD (Liq) | WF 30H | Roll 12x60H (Pos / Med / WorstDD) | MC 2000x (Prob / P5 / Med / DD95 / DD>=50%) |",
+        "| Varian Short Fade (15m) | Paruh 1 OOS | Paruh 2 IS | Full (Saldo / Growth) | Trd (Trd/Mgg) | Avg PnL/Trd (W / L) | WR / PF / MaxSL / DD | WF 30H | Roll 12x60H (Pos / Med / WorstDD) | MC 2000x (Prob / P5 / Med / DD95 / DD>=50%) |",
         "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
 
@@ -683,7 +669,7 @@ def main():
             f"**${rf['eq']:.2f} ({rf['growth']:+.1f}%)** | "
             f"{rf['tot']} (`{rf['trd_wk']:.2f}/mgg`) | "
             f"**`${rf['avg_pnl']:+.2f}`** (`+${rf['avg_w']:.2f} / -${rf['avg_l']:.2f}`) | "
-            f"**{rf['wr']:.1f}%** / PF {rf['pf']:.2f} / {rf['max_sl']}x / -{rf['max_dd']:.1f}% (`{rf['liq']}` liq) | "
+            f"**{rf['wr']:.1f}%** / PF {rf['pf']:.2f} / {rf['max_sl']}x / -{rf['max_dd']:.1f}% | "
             f"`{wf_pos}/{n_m}` | `{r_pos}/12` / `{r_med:+.1f}%` / `-{r_wdd:.1f}%` | "
             f"`{mc['bt_prob']:.1f}%` / `{mc['bt_p5']:+.1f}%` / `{mc['bt_med']:+.1f}%` / `-{mc['sh_dd95']:.1f}%` / `{mc['sh_dd50']:.1f}%` |"
         )
