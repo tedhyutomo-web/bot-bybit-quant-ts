@@ -10,25 +10,21 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 
 # ==============================================================================
-# UJI 1-MENIT 730 HARI — SIMULASI PERTUMBUHAN MODAL & ARUS KAS (F3 B5+S4+P2)
+# UJI 1-MENIT 730 HARI — SENSITIVITAS SLIPPAGE & BATAS LIKUIDITAS (RP 50JT - 200JT)
 # ==============================================================================
-# Menguji juara final F3 COMBO B5 + S4 + P2 (P6, 4 Slot, Alt $25 @ $60,
-# ADX 4H <= 25, RSI 38/62, Step 0.8%/1.6%, TP L1 1.2%/Avg 0.65%, 07:00-16:00 UTC,
-# Exit 8J, Post-Only Maker, Fund Veto >= 0.05%, OI Veto > +0.8%, L3 Flush FL)
-# pada 2 skema pertumbuhan modal + kombinasi keduanya (kurs live Rp 18.495/USD):
+# Menguji daya tahan juara final F3 COMBO B5 + S4 + P2 saat modal kerja diteruskan
+# ke Tahun ke-3 dan Tahun ke-4 (Rp 50jt / $2.703 s/d Rp 100jt / $5.407 & plafon
+# Rp 200jt / $10.814, kurs live Rp 18.495/USD):
 #
-#   1. Compounding 50/50 (tiap $10 profit -> $5 WD + $5 tambah modal kerja):
-#      - Diuji dengan Cap 3x (default P2) maupun Tanpa Cap (proporsional penuh).
-#   2. 100% Profit Diambil (WD) + Top-Up Rutin Bulanan:
-#      - Rp 500.000/bln (~$27.03 USD) dan Rp 1.000.000/bln (~$54.07 USD)
-#        disetor rutin setiap awal bulan kalender untuk membesarkan modal kerja.
-#   3. Bonus Combo (Compounding 50/50 + Top-Up Rutin Bulanan).
-#
-# Akuntansi Ketat Anti-Bias:
-#   - Net Trading Profit = (Equity Akhir + Total WD) - Total Modal Disetor
-#     (setoran bulanan TIDAK pernah dihitung sebagai profit!).
-#   - True TWRR MaxDD dihitung dari indeks return murni (bebas distorsi top-up)
-#     untuk memverifikasi apakah manajemen risiko tetap 100% utuh saat lot naik.
+#   1. Dynamic Square-Root Market Impact pada menit riil SL/Time-Exit:
+#        impact_pct = 0.25 * range_1m_pct * sqrt(notional / turnover_1m_usd)
+#      menggunakan turnover USD 1-menit riil dari Bybit V5 (/v5/market/kline r[6]).
+#   2. Progressive Taker Slippage Sweep (0.02% s/d 0.50%) untuk mencari titik
+#      patah (breaking point) di mana PF turun < 1.15 atau < 1.00.
+#   3. Simulasi Maker Queue / Partial-Fill Haircut (90%, 85%, 80%) saat order
+#      Post-Only membesar ke $2.2K - $6.8K per layer.
+#   4. Audit Orderbook L2 Live Bybit (/v5/market/orderbook?limit=50) + P10
+#      Turnover 1-menit tiap koin P6 untuk menentukan kapasitas maksimum per koin.
 # ==============================================================================
 
 BYBIT_BASE = os.getenv("BYBIT_API_BASE", "https://api.bybit.com").rstrip("/")
@@ -37,16 +33,16 @@ SCAN_DAYS = int(os.getenv("SCAN_DAYS", "730"))
 MC_RUNS = int(os.getenv("MC_RUNS", "2000"))
 MAX_WORKERS = int(os.getenv("MAX_WORKERS", "6"))
 
-# Kurs live USD/IDR per 1 Jan 2027 (Google Finance: 1 USD = Rp 18.495)
 USD_IDR = float(os.getenv("USD_IDR", "18495"))
-TOPUP_500K_USD = 500_000.0 / USD_IDR      # ~$27.03
-TOPUP_1M_USD = 1_000_000.0 / USD_IDR      # ~$54.07
+CAP_50M_USD = 50_000_000.0 / USD_IDR     # ~$2,703.43
+CAP_75M_USD = 75_000_000.0 / USD_IDR     # ~$4,055.15
+CAP_100M_USD = 100_000_000.0 / USD_IDR   # ~$5,406.87
+CAP_200M_USD = 200_000_000.0 / USD_IDR   # ~$10,813.73
 
 P6_SYMBOLS = ["ETHUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT", "BNBUSDT", "AVAXUSDT"]
 BLUECHIPS = {"ETHUSDT", "BTCUSDT"}
 
-INIT_CAP = 60.0
-WD_STEP = 10.0
+REF_INIT_CAP = 60.0
 MAX_SLOTS = 4
 ALT_BASE_USD = 25.0
 
@@ -68,27 +64,26 @@ FUND_VETO_S4 = 0.0005
 OI_VETO_P2 = 0.008
 OI_FLUSH_THRESH = -0.015
 
-# Matriks 8 Skenario Manajemen Modal:
-# (label, compound_frac, monthly_topup_usd, scale_cap)
-# compound_frac: 0.0 = 100% WD profit | 0.5 = Hybrid 50/50 Compound
-SCENARIOS = [
-    ("C0. Baseline $60 Tetap (100% WD · No Top-Up)", 0.0, 0.0, 1.0),
-    ("C1. Skenario 1A: Hybrid 50/50 (Cap 3x · No Top-Up)", 0.5, 0.0, 3.0),
-    ("C2. Skenario 1B: Hybrid 50/50 (No Cap · No Top-Up)", 0.5, 0.0, None),
-    ("C3. Skenario 2A: 100% WD + Top-Up Rp 500rb/bln", 0.0, TOPUP_500K_USD, None),
-    ("C4. Skenario 2B: 100% WD + Top-Up Rp 1jt/bln", 0.0, TOPUP_1M_USD, None),
-    ("C5. Skenario 2C: 100% WD + Top-Up Rp 1jt (Cap 10x)", 0.0, TOPUP_1M_USD, 10.0),
-    ("C6. Bonus Combo A: Hybrid 50/50 + Top-Up Rp 500rb", 0.5, TOPUP_500K_USD, None),
-    ("C7. Bonus Combo B: Hybrid 50/50 + Top-Up Rp 1jt", 0.5, TOPUP_1M_USD, None),
+# Matriks 10 Skenario Skala & Likuiditas (100% WD bulanan untuk mengukur arus kas bersih):
+# (label, start_cap_usd, base_slip_taker, use_dyn_impact, maker_fill_rate, risk_mult, fund_mult)
+SCALE_SCENARIOS = [
+    ("L0. Rp 50jt ($2.703) · Ideal (Slip 0.02%)", CAP_50M_USD, 0.0002, False, 1.00, 1.00, 1.0),
+    ("L1. Rp 50jt ($2.703) · Realistis Y3 (Slip 0.05% + DynImpact)", CAP_50M_USD, 0.0005, True, 0.95, 1.00, 1.0),
+    ("L2. Rp 50jt ($2.703) · Stress Y3 (Slip 0.10% + Impact + Fill 90%)", CAP_50M_USD, 0.0010, True, 0.90, 1.00, 2.0),
+    ("L3. Rp 75jt ($4.055) · Realistis Y3.5 (Slip 0.05% + DynImpact)", CAP_75M_USD, 0.0005, True, 0.95, 1.00, 1.0),
+    ("L4. Rp 100jt ($5.407) · Realistis Y4 (Slip 0.05% + DynImpact)", CAP_100M_USD, 0.0005, True, 0.92, 1.00, 1.0),
+    ("L5. Rp 100jt ($5.407) · Stress Y4 (Slip 0.10% + Impact + Fill 90%)", CAP_100M_USD, 0.0010, True, 0.90, 1.00, 2.0),
+    ("L6. Rp 100jt ($5.407) · Heavy Stress (Slip 0.15% + Impact + Fill 85%)", CAP_100M_USD, 0.0015, True, 0.85, 1.00, 2.0),
+    ("L7. Rp 100jt ($5.407) · Extreme Stress (Slip 0.25% + Impact + Fill 80%)", CAP_100M_USD, 0.0025, True, 0.80, 1.00, 2.0),
+    ("L8. Rp 200jt ($10.814) · Plafon Uji (Slip 0.10% + Impact + Fill 85%)", CAP_200M_USD, 0.0010, True, 0.85, 1.00, 2.0),
+    ("L9. Rp 100jt ($5.407) · Safe De-Risk 0.75x Lot (Slip 0.10% + Impact)", CAP_100M_USD, 0.0010, True, 0.92, 0.75, 2.0),
 ]
+
+SLIP_SWEEP = [0.0002, 0.0005, 0.0010, 0.0015, 0.0020, 0.0030, 0.0040, 0.0050]
 
 
 def fmt_date(ts_ms):
     return datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
-
-
-def fmt_ym(ts_ms):
-    return datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m")
 
 
 def fmt_rp(usd_val):
@@ -109,7 +104,7 @@ def round_step_ceil(val, step):
 
 
 def _headers():
-    h = {"Accept": "application/json", "User-Agent": "ApexF3P2CapGrowth1m/1.0"}
+    h = {"Accept": "application/json", "User-Agent": "ApexF3P2LiqScale1m/1.0"}
     if RELAY_SECRET:
         h["x-relay-secret"] = RELAY_SECRET
     return h
@@ -148,6 +143,30 @@ def fetch_specs(symbols):
                 "max_lev": int(float(lev.get("maxLeverage", 50) or 50)),
             }
     return specs
+
+
+def fetch_live_orderbook_depth(symbol):
+    """Audit kedalaman orderbook L2 live Bybit V5 (limit 50) dalam ±0.05% dan ±0.10% dari mid."""
+    res = api_get("/v5/market/orderbook", {"category": "linear", "symbol": symbol, "limit": 50})
+    bids = [(float(p), float(q)) for p, q in res.get("b", [])]
+    asks = [(float(p), float(q)) for p, q in res.get("a", [])]
+    if not bids or not asks:
+        return {"mid": 0.0, "d05": 0.0, "d10": 0.0, "spread_bp": 0.0}
+    best_b, best_a = bids[0][0], asks[0][0]
+    mid = (best_b + best_a) / 2.0
+    spread_bp = ((best_a - best_b) / mid * 10_000.0) if mid > 0 else 0.0
+
+    def side_depth(levels, pct, is_bid):
+        tot = 0.0
+        for p, q in levels:
+            dist = ((mid - p) / mid) if is_bid else ((p - mid) / mid)
+            if dist <= pct:
+                tot += p * q
+        return tot
+
+    d05 = min(side_depth(bids, 0.0005, True), side_depth(asks, 0.0005, False))
+    d10 = min(side_depth(bids, 0.0010, True), side_depth(asks, 0.0010, False))
+    return {"mid": mid, "d05": d05, "d10": d10, "spread_bp": spread_bp}
 
 
 def fetch_funding_history(symbol, start_ms, end_ms):
@@ -265,6 +284,7 @@ def fetch_15m_klines(symbol, start_ms, end_ms):
 
 
 def fetch_1m_block(symbol, block_start_ms, block_end_ms):
+    """Tarik bar 1-menit termasuk turnover USD (r[6]) untuk model market impact riil."""
     res = api_get("/v5/market/kline", {
         "category": "linear", "symbol": symbol,
         "interval": "1", "limit": 1000,
@@ -275,7 +295,8 @@ def fetch_1m_block(symbol, block_start_ms, block_end_ms):
     for r in raw:
         ts = int(r[0])
         if block_start_ms <= ts <= block_end_ms:
-            bars[ts] = (float(r[1]), float(r[2]), float(r[3]), float(r[4]))
+            turn_usd = float(r[6]) if len(r) > 6 else 0.0
+            bars[ts] = (float(r[1]), float(r[2]), float(r[3]), float(r[4]), turn_usd)
     time.sleep(0.03)
     return bars
 
@@ -494,7 +515,8 @@ def merge_1m_windows(windows, max_span_ms=980 * 60_000):
     return blocks
 
 
-def simulate_m5_1m_fixed(entry_ts, p1, direction, bars_1m, fund_series, layer_mults):
+def simulate_m5_1m_with_liq(entry_ts, p1, direction, bars_1m, fund_series, layer_mults):
+    """Simulasi 1-menit kronologis sekaligus merekam turnover USD & range 1m saat exit."""
     is_long = (direction == "LONG")
     layer_pxs = [
         p1,
@@ -511,14 +533,20 @@ def simulate_m5_1m_fixed(entry_ts, p1, direction, bars_1m, fund_series, layer_mu
     last_close = p1
     exit_px = p1
     exit_fee, exit_is_taker = FEE_TAKER_SIDE, 1.0
+    exit_turn_usd = 100_000.0
+    exit_range_pct = 0.002
 
     for m in range(1, max_hold_min + 1):
         ts = entry_ts + m * 60_000
         bar = bars_1m.get(ts)
         if not bar:
             continue
-        op, hi, lo, cl = bar
+        op, hi, lo, cl, turn_usd = bar
         last_close = cl
+        b_range = (hi - lo) / max(cl, 1e-9)
+        if turn_usd > 0:
+            exit_turn_usd = turn_usd
+            exit_range_pct = max(0.0005, b_range)
 
         if (lo <= sl_px) if is_long else (hi >= sl_px):
             while filled_layers < len(layer_mults):
@@ -564,10 +592,12 @@ def simulate_m5_1m_fixed(entry_ts, p1, direction, bars_1m, fund_series, layer_mu
         "taker_sides": exit_is_taker,
         "size_mult": tot_units,
         "real_fund_cost_pct": calc_real_funding_cost_pct(fund_series, entry_ts, exit_ts, direction),
+        "exit_turn_usd": max(1_000.0, exit_turn_usd),
+        "exit_range_pct": exit_range_pct,
     }
 
 
-def extract_p2_signals(features_by_sym, funding_by_sym, oi_by_sym, ls_by_sym, start_ms, end_ms):
+def extract_p2_signals_and_vol(features_by_sym, funding_by_sym, oi_by_sym, ls_by_sym, start_ms, end_ms):
     cands_by_sym = {}
     all_blocks = []
     for sym, f in features_by_sym.items():
@@ -596,7 +626,7 @@ def extract_p2_signals(features_by_sym, funding_by_sym, oi_by_sym, ls_by_sym, st
             all_blocks.append((sym, bs, be))
 
     bars_1m_by_sym = {sym: {} for sym in features_by_sym}
-    print(f"  ⏱️ Tarik cepat {len(all_blocks)} blok 1-menit khusus B5+S4+P2 ({MAX_WORKERS} worker)...")
+    print(f"  ⏱️ Tarik cepat {len(all_blocks)} blok 1-menit + turnover USD ({MAX_WORKERS} worker)...")
     done = 0
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
         futs = {ex.submit(fetch_1m_block, sym, bs, be): sym for sym, bs, be in all_blocks}
@@ -609,6 +639,18 @@ def extract_p2_signals(features_by_sym, funding_by_sym, oi_by_sym, ls_by_sym, st
             done += 1
             if done % 250 == 0 or done == len(all_blocks):
                 print(f"     ... progres 1m: {done}/{len(all_blocks)} blok selesai")
+
+    # Statistik turnover 1-menit per koin
+    vol_stats = {}
+    for sym, bmap in bars_1m_by_sym.items():
+        turns = sorted(v[4] for v in bmap.values() if v[4] > 0)
+        if turns:
+            vol_stats[sym] = {
+                "p10": turns[int(len(turns) * 0.10)],
+                "med": turns[len(turns) // 2],
+            }
+        else:
+            vol_stats[sym] = {"p10": 0.0, "med": 0.0}
 
     merged = []
     for sym, cands in cands_by_sym.items():
@@ -626,7 +668,7 @@ def extract_p2_signals(features_by_sym, funding_by_sym, oi_by_sym, ls_by_sym, st
                 bar = b1m.get(ts)
                 if not bar:
                     continue
-                op, hi, lo, cl = bar
+                op, hi, lo, cl, _ = bar
                 if is_long and op >= limit_px and lo < limit_px:
                     entry_ts, p1 = ts, limit_px
                     break
@@ -640,7 +682,6 @@ def extract_p2_signals(features_by_sym, funding_by_sym, oi_by_sym, ls_by_sym, st
             ls_chg = get_ls_chg_1h(lsser, sig_close_ms)
             last_fr = get_last_settled_funding(fser, entry_ts)
 
-            # Terapkan filter final S4 + P2 langsung pada kandidat
             paying_rate = last_fr if is_long else -last_fr
             if paying_rate >= FUND_VETO_S4:
                 continue
@@ -654,66 +695,47 @@ def extract_p2_signals(features_by_sym, funding_by_sym, oi_by_sym, ls_by_sym, st
                     is_oi_flush = True
 
             mults = [1.25, 2.0, 2.75] if is_oi_flush else [1.0, 2.0, 3.0]
-            out = simulate_m5_1m_fixed(entry_ts, p1, direction, b1m, fser, mults)
-            merged.append({
-                "sym": sym, "dir": direction,
-                "entry_ts": entry_ts, "out": out,
-            })
+            out = simulate_m5_1m_with_liq(entry_ts, p1, direction, b1m, fser, mults)
+            merged.append({"sym": sym, "dir": direction, "entry_ts": entry_ts, "out": out})
 
     merged.sort(key=lambda x: (x["entry_ts"], x["sym"]))
-    return merged
+    return merged, vol_stats
 
 
-def run_capital_sim(signals, specs, start_ms, end_ms,
-                    compound_frac=0.5, monthly_topup_usd=0.0, scale_cap=3.0,
-                    fund_mult=1.0, slippage_taker=0.0002):
+def calc_dynamic_impact_pct(notional_usd, turn_1m_usd, range_1m_pct):
+    """Square-root market impact model: k * sigma_1m * sqrt(Q / V_1m), cap 1.5%."""
+    part = max(0.0, notional_usd / max(1_000.0, turn_1m_usd))
+    return min(0.015, 0.25 * range_1m_pct * math.sqrt(part))
+
+
+def run_liq_sim(signals, specs, start_ms, end_ms,
+                start_cap_usd=CAP_100M_USD, base_slip_taker=0.0005,
+                use_dyn_impact=True, maker_fill_rate=1.0,
+                risk_mult=1.0, fund_mult=1.0):
     """
-    Simulasi pertumbuhan modal dengan akuntansi anti-bias:
-      - Setiap pergantian bulan kalender (setelah bulan pertama), jika monthly_topup_usd > 0,
-        setoran ditambahkan ke eq, base_cap, dan total_deposited (dan peak ikut digeser +topup
-        agar setoran tidak menutupi drawdown yang sedang berjalan).
-      - True TWRR NAV & MaxDD dihitung dari return fraksional murni tiap trade.
+    Simulasi modal kerja tetap (100% WD bulanan) pada skala besar (Rp 50jt - Rp 200jt)
+    untuk mengukur dampak slippage, market impact riil, dan maker queue partial-fill.
     """
-    eq = INIT_CAP
-    base_cap = INIT_CAP
-    peak_eq = INIT_CAP
-    eq_max_dd = 0.0
-
-    # Indeks Time-Weighted Return (bebas distorsi top-up & WD)
-    nav, nav_peak, twrr_max_dd = 1.0, 1.0, 0.0
-
+    eq = start_cap_usd
+    base_cap = start_cap_usd
+    wd_step = max(10.0, start_cap_usd * 0.05)  # Sweep profit per 5% dari modal kerja
     vault = 0.0
-    total_deposited = INIT_CAP
-    topup_count = 0
-    seen_months = set()
 
+    nav, nav_peak, twrr_max_dd = 1.0, 1.0, 0.0
     trades_log, ret_fracs = [], []
     day_pnl, day_start_eq = {}, {}
-    month_pnl, month_wd = {}, {}
     active_pos = []
     sym_busy_until = {}
-    worst_day_usd = 0.0
+    impact_bps_list = []
 
-    start_ym = fmt_ym(start_ms)
-    seen_months.add(start_ym)
+    rng_fill = random.Random(101)
 
     for sig in signals:
         ts = sig["entry_ts"]
         if ts < start_ms or ts > end_ms:
             continue
-        if eq < 1.5:
+        if eq < start_cap_usd * 0.05:
             break
-
-        # Cek pergantian bulan kalender untuk setoran top-up rutin bulanan
-        ym = fmt_ym(ts)
-        if ym not in seen_months:
-            seen_months.add(ym)
-            if monthly_topup_usd > 0.0:
-                eq += monthly_topup_usd
-                base_cap += monthly_topup_usd
-                peak_eq += monthly_topup_usd  # geser peak agar drawdown tidak tertutup top-up
-                total_deposited += monthly_topup_usd
-                topup_count += 1
 
         sym = sig["sym"]
         if sym_busy_until.get(sym, 0) > ts:
@@ -723,6 +745,10 @@ def run_capital_sim(signals, specs, start_ms, end_ms,
         if len(active_pos) >= MAX_SLOTS:
             continue
 
+        # Simulasi Maker Queue Miss (hanya terjadi saat order Post-Only sangat besar)
+        if maker_fill_rate < 1.0 and rng_fill.random() > maker_fill_rate:
+            continue
+
         day_key = fmt_date(ts)
         if day_key not in day_start_eq:
             day_start_eq[day_key] = eq
@@ -730,9 +756,7 @@ def run_capital_sim(signals, specs, start_ms, end_ms,
         if day_pnl[day_key] <= -(day_start_eq[day_key] * DAILY_LOSS_KILL):
             continue
 
-        raw_scale = max(1.0, base_cap / INIT_CAP)
-        scale = min(scale_cap, raw_scale) if scale_cap is not None else raw_scale
-
+        scale = max(1.0, (base_cap / REF_INIT_CAP) * risk_mult)
         out = sig["out"]
         sp = specs.get(sym, {"min_qty": 0.001, "qty_step": 0.001, "min_notional": MIN_ORDER_USD, "max_lev": 50})
         px = out["entry_px"]
@@ -750,9 +774,16 @@ def run_capital_sim(signals, specs, start_ms, end_ms,
         if notional / float(eff_lev) > eq * 0.85:
             continue
 
-        fee_cost_pct = out["base_fee_rt"] + (out["taker_sides"] * slippage_taker)
+        dyn_imp = 0.0
+        if use_dyn_impact and out["taker_sides"] > 0:
+            dyn_imp = calc_dynamic_impact_pct(notional, out["exit_turn_usd"], out["exit_range_pct"])
+            impact_bps_list.append(dyn_imp * 10_000.0)
+
+        eff_slip = base_slip_taker + dyn_imp
+        fee_cost_pct = out["base_fee_rt"] + (out["taker_sides"] * eff_slip)
         raw_fc = out["real_fund_cost_pct"]
         eff_fc = (raw_fc * fund_mult) if raw_fc > 0 else raw_fc
+
         raw_pnl = (notional * out["gross_pct"]) - (notional * fee_cost_pct) - (notional * eff_fc)
         pnl_usd = max(-eq * 0.95, raw_pnl)
 
@@ -760,29 +791,19 @@ def run_capital_sim(signals, specs, start_ms, end_ms,
         ret_f = max(-0.95, pnl_usd / eq_before)
         eq = max(0.01, eq + pnl_usd)
 
-        # Update TWRR NAV murni (bebas efek top-up/WD)
         nav = max(1e-6, nav * (1.0 + ret_f))
         nav_peak = max(nav_peak, nav)
         twrr_max_dd = max(twrr_max_dd, (nav_peak - nav) / nav_peak * 100.0)
 
         ret_fracs.append(ret_f)
         day_pnl[day_key] += pnl_usd
-        month_pnl[ym] = month_pnl.get(ym, 0.0) + pnl_usd
         active_pos.append(out["exit_ts"])
         sym_busy_until[sym] = out["exit_ts"]
 
-        # Sweep Profit: 100% WD (compound_frac=0.0) atau 50/50 Hybrid (compound_frac=0.5)
-        while eq >= (base_cap + WD_STEP):
-            comp_part = WD_STEP * compound_frac
-            wd_part = WD_STEP - comp_part
-            eq -= wd_part
-            vault += wd_part
-            base_cap += comp_part
-            month_wd[ym] = month_wd.get(ym, 0.0) + wd_part
-            peak_eq = max(eq, peak_eq - wd_part)
+        while eq >= (base_cap + wd_step):
+            eq -= wd_step
+            vault += wd_step
 
-        peak_eq = max(peak_eq, eq)
-        eq_max_dd = max(eq_max_dd, (peak_eq - eq) / peak_eq * 100.0)
         trades_log.append(pnl_usd)
 
     tot = len(trades_log)
@@ -792,37 +813,19 @@ def run_capital_sim(signals, specs, start_ms, end_ms,
     gw, gl = sum(wins), abs(sum(losses))
     pf = (gw / gl) if gl > 0 else (99.0 if gw > 0 else 0.0)
 
-    total_wealth = eq + vault
-    net_profit_usd = total_wealth - total_deposited
-    roi_on_dep = (net_profit_usd / total_deposited * 100.0) if total_deposited > 0 else 0.0
-    twrr_growth = (nav - 1.0) * 100.0
+    net_profit = (eq + vault) - start_cap_usd
     months = max(1.0, (end_ms - start_ms) / (30.4375 * 86_400_000.0))
-
+    avg_mo = net_profit / months
     worst_day_pct = min(((dp / day_start_eq[dk]) * 100.0 for dk, dp in day_pnl.items() if day_start_eq[dk] > 0), default=0.0)
     worst_day_usd = min(day_pnl.values(), default=0.0)
-
-    # Hitung rata-rata profit & WD per bulan di 6 bulan terakhir (run-rate akhir tahun ke-2)
-    sorted_yms = sorted(month_pnl.keys())
-    last6 = sorted_yms[-6:] if len(sorted_yms) >= 6 else sorted_yms
-    y1_yms = sorted_yms[:12]
-    y2_yms = sorted_yms[12:] if len(sorted_yms) > 12 else []
-    runrate_pnl_6m = (sum(month_pnl.get(m, 0.0) for m in last6) / max(1, len(last6)))
-    runrate_wd_6m = (sum(month_wd.get(m, 0.0) for m in last6) / max(1, len(last6)))
-    avg_wd_y1 = (sum(month_wd.get(m, 0.0) for m in y1_yms) / max(1, len(y1_yms)))
-    avg_wd_y2 = (sum(month_wd.get(m, 0.0) for m in y2_yms) / max(1, len(y2_yms))) if y2_yms else 0.0
+    avg_imp_bp = (sum(impact_bps_list) / len(impact_bps_list)) if impact_bps_list else 0.0
 
     return {
-        "tot": tot, "wr": wr, "pf": pf,
-        "twrr_dd": twrr_max_dd, "eq_dd": eq_max_dd,
-        "twrr_growth": twrr_growth,
-        "eq": eq, "base_cap": base_cap, "vault": vault,
-        "total_deposited": total_deposited, "topup_count": topup_count,
-        "wealth": total_wealth, "net_profit_usd": net_profit_usd, "roi_on_dep": roi_on_dep,
-        "avg_profit_mo": net_profit_usd / months,
-        "avg_wd_mo": vault / months,
-        "runrate_pnl_6m": runrate_pnl_6m, "runrate_wd_6m": runrate_wd_6m,
-        "avg_wd_y1": avg_wd_y1, "avg_wd_y2": avg_wd_y2,
-        "ret_fracs": ret_fracs, "worst_day_pct": worst_day_pct, "worst_day_usd": worst_day_usd,
+        "tot": tot, "wr": wr, "pf": pf, "twrr_dd": twrr_max_dd,
+        "net_profit": net_profit, "avg_mo": avg_mo,
+        "roi_yr": (net_profit / start_cap_usd * 100.0) / max(0.5, months / 12.0),
+        "worst_day_pct": worst_day_pct, "worst_day_usd": worst_day_usd,
+        "avg_imp_bp": avg_imp_bp, "ret_fracs": ret_fracs,
     }
 
 
@@ -855,41 +858,25 @@ def run_mc(ret_fracs, n_runs=2000, seed=42):
     }
 
 
-def eval_scenario(label, signals, specs, start_ms, mid_ms, end_ms,
-                  comp_frac, topup_usd, sc_cap, fund_mult=1.0, slip=0.0002):
-    day_ms = 86_400_000
-    roll_win = 90 if SCAN_DAYS >= 365 else 60
-    span_roll = max(1, (end_ms - roll_win * day_ms) - start_ms)
-
-    y1 = run_capital_sim(signals, specs, start_ms, mid_ms, comp_frac, topup_usd, sc_cap, fund_mult, slip)
-    y2 = run_capital_sim(signals, specs, mid_ms, end_ms, comp_frac, topup_usd, sc_cap, fund_mult, slip)
-    r = run_capital_sim(signals, specs, start_ms, end_ms, comp_frac, topup_usd, sc_cap, fund_mult, slip)
-
-    r_gs, r_dds = [], []
-    for k in range(12):
-        rs = start_ms + int(span_roll * k / 11.0)
-        rr = run_capital_sim(signals, specs, rs, min(end_ms, rs + roll_win * day_ms),
-                             comp_frac, topup_usd, sc_cap, fund_mult, slip)
-        r_gs.append(rr["net_profit_usd"])
-        r_dds.append(rr["twrr_dd"])
-    r_pos = sum(1 for g in r_gs if g > 0)
-    r_wdd = max(r_dds) if r_dds else 0.0
+def eval_scale_row(label, signals, specs, start_ms, mid_ms, end_ms,
+                   cap_usd, slip, dyn_imp, fill_r, r_mult, f_mult):
+    y1 = run_liq_sim(signals, specs, start_ms, mid_ms, cap_usd, slip, dyn_imp, fill_r, r_mult, f_mult)
+    y2 = run_liq_sim(signals, specs, mid_ms, end_ms, cap_usd, slip, dyn_imp, fill_r, r_mult, f_mult)
+    r = run_liq_sim(signals, specs, start_ms, end_ms, cap_usd, slip, dyn_imp, fill_r, r_mult, f_mult)
     mc = run_mc(r["ret_fracs"], MC_RUNS)
 
-    both_pos = (y1["net_profit_usd"] > 0 and y2["net_profit_usd"] > 0)
+    both_pos = (y1["net_profit"] > 0 and y2["net_profit"] > 0)
     is_go = both_pos and r["pf"] >= 1.15 and mc["bt_prob"] >= 85.0 and mc["sh_dd50"] < 5.0 and r["twrr_dd"] <= 35.0
-    verdict = "✅ **GO**" if is_go else ("⚠️ **BATAS**" if (both_pos and r["pf"] >= 1.10) else "❌ **NO-GO**")
+    verdict = "✅ **GO**" if is_go else ("⚠️ **BATAS**" if (both_pos and r["pf"] >= 1.08) else "❌ **NO-GO**")
 
-    row = (
-        f"| **{label}** | `${r['total_deposited']:.0f}` (`{r['topup_count']}x`) → Cap `${r['base_cap']:.0f}` | "
-        f"**`${r['net_profit_usd']:+.2f}`** (`{fmt_rp(r['net_profit_usd'])}`) | "
-        f"WD `${r['vault']:.0f}` (`{fmt_rp(r['vault'])}`) | "
-        f"**`${r['runrate_pnl_6m']:+.2f}/bln`** (`{fmt_rp(r['runrate_pnl_6m'])}`) | "
+    return (
+        f"| **{label}** | **`${r['avg_mo']:+.2f}/bln`** (`{fmt_rp(r['avg_mo'])}`) | "
+        f"`${r['net_profit']:+.0f}` (`{fmt_rp(r['net_profit'])}`) | `{r['roi_yr']:+.1f}%/thn` | "
+        f"`{r['tot']}` (`+{r['avg_imp_bp']:.1f}bp`) | "
         f"**{r['wr']:.1f}%** / PF {r['pf']:.2f} / `-{r['twrr_dd']:.1f}%` | "
-        f"`{r['worst_day_pct']:+.1f}%` (`${r['worst_day_usd']:+.1f}`) | "
-        f"`{r_pos}/12` / `-{r_wdd:.1f}%` | `{mc['bt_prob']:.1f}%` / **`{mc['sh_dd50']:.1f}%`** | {verdict} |"
+        f"`{r['worst_day_pct']:+.1f}%` (`{fmt_rp(r['worst_day_usd'])}`) | "
+        f"`{mc['bt_prob']:.1f}%` / **`{mc['sh_dd50']:.1f}%`** | {verdict} |"
     )
-    return row, r
 
 
 def main():
@@ -898,66 +885,85 @@ def main():
     warmup_start_ms = start_ms - 14 * 86_400_000
     mid_ms = start_ms + (end_ms - start_ms) // 2
 
-    print(f"💰 UJI 1-MENIT {SCAN_DAYS} HARI — PERTUMBUHAN MODAL & ARUS KAS (F3 B5+S4+P2 | Kurs Rp {USD_IDR:,.0f}/USD)...")
+    print(f"🏦 UJI LIKUIDITAS & SLIPPAGE SKALA RP 50JT - RP 200JT (F3 B5+S4+P2 | Kurs Rp {USD_IDR:,.0f}/USD)...")
     specs = fetch_specs(P6_SYMBOLS)
 
-    features_by_sym, funding_by_sym, oi_by_sym, ls_by_sym = {}, {}, {}, {}
+    features_by_sym, funding_by_sym, oi_by_sym, ls_by_sym, ob_live = {}, {}, {}, {}, {}
     for idx, sym in enumerate(P6_SYMBOLS, 1):
-        print(f"  ⬇️ Fetch 15m Kline, Funding, OI 1H & LS Ratio [{idx}/{len(P6_SYMBOLS)}]: {sym}...")
+        print(f"  ⬇️ Fetch 15m, Funding, OI 1H, LS Ratio & Live L2 Book [{idx}/{len(P6_SYMBOLS)}]: {sym}...")
         kl = fetch_15m_klines(sym, warmup_start_ms, end_ms)
         if len(kl["t"]) >= 1000:
             features_by_sym[sym] = prepare_symbol_features(kl)
         funding_by_sym[sym] = fetch_funding_history(sym, start_ms, end_ms)
         oi_by_sym[sym] = fetch_open_interest_1h(sym, warmup_start_ms, end_ms)
         ls_by_sym[sym] = fetch_account_ratio_1h(sym, warmup_start_ms, end_ms)
+        ob_live[sym] = fetch_live_orderbook_depth(sym)
 
-    signals = extract_p2_signals(features_by_sym, funding_by_sym, oi_by_sym, ls_by_sym, start_ms, end_ms)
-    print(f"  🎯 Total kandidat valid B5+S4+P2 ditemukan: {len(signals)}")
+    signals, vol_stats = extract_p2_signals_and_vol(features_by_sym, funding_by_sym, oi_by_sym, ls_by_sym, start_ms, end_ms)
+    print(f"  🎯 Total kandidat valid B5+S4+P2: {len(signals)}")
 
     hdr = (
-        "| Skenario Manajemen Modal (`B5+S4+P2`, Modal Awal `$60`) | Setor Total → Cap Kerja Akhir | "
-        "Net Profit Trading Murni (2 Thn) | Total Profit Diambil (WD 2 Thn) | Run-Rate 6 Bln Terakhir | "
-        "WR / PF / TWRR MaxDD | Worst Day (`% / $`) | Roll 12x90H (`Pos / WorstDD`) | "
-        "MC 2000x (`Prob / DD>=50%`) | Verdict |"
+        "| Skenario Skala Modal & Friksi Eksekusi (`B5+S4+P2`) | Avg Profit/Bln (`USD / Rp`) | "
+        "Net Profit 2 Thn | ROI/Thn | Trd (`Avg DynImp`) | WR / PF / TWRR MaxDD | "
+        "Worst Day (`% / Rp`) | MC 2000x (`Prob / DD>=50%`) | Verdict |"
     )
-    sep = "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |"
+    sep = "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |"
 
     lines = [
-        f"## 💰 UJI 1-MENIT {SCAN_DAYS} HARI — PERTUMBUHAN MODAL & ARUS KAS (`F3 COMBO B5+S4+P2`)",
-        f"- **Rentang Data:** `{fmt_date(start_ms)}` s/d `{fmt_date(end_ms)}` | **Kurs Live USD/IDR:** `Rp {USD_IDR:,.0f}` (`Rp 500rb = ${TOPUP_500K_USD:.2f}` · `Rp 1jt = ${TOPUP_1M_USD:.2f}`)",
-        "- **Akuntansi Murni:** `Net Profit` = `(Equity Akhir + Total WD) - Total Setor` (top-up bulanan BUKAN profit). `TWRR MaxDD` bebas distorsi top-up/WD.",
+        f"## 🏦 UJI SENSITIVITAS SLIPPAGE & BATAS LIKUIDITAS SKALA RP 50JT – RP 200JT (`B5+S4+P2`)",
+        f"- **Rentang Data:** `{fmt_date(start_ms)}` s/d `{fmt_date(end_ms)}` | **Kurs:** `Rp {USD_IDR:,.0f}/USD` (`Rp50jt = ${CAP_50M_USD:,.0f}` · `Rp100jt = ${CAP_100M_USD:,.0f}` · `Rp200jt = ${CAP_200M_USD:,.0f}`)",
+        "- **Model Impact:** `DynImp` menghitung *square-root market impact* pada menit riil SL/Time-Exit memakai *turnover USD 1-menit* asli Bybit V5.",
         "",
-        "### 💎 BAGIAN 1: S1 Realistis (Funding Riil Bybit + Slip `0.02%`) — 8 Skenario Modal",
+        "### 💎 BAGIAN 1: Matriks Ketahanan Skala Modal Tahun ke-3 & ke-4 (10 Skenario)",
         hdr, sep,
     ]
 
-    s1_res = []
-    for lbl, cf, tu, sc in SCENARIOS:
-        row, r = eval_scenario(lbl, signals, specs, start_ms, mid_ms, end_ms, cf, tu, sc, 1.0, 0.0002)
-        lines.append(row)
-        s1_res.append((lbl, r))
+    for lbl, cap_u, slp, dimp, fr, rm, fm in SCALE_SCENARIOS:
+        lines.append(eval_scale_row(lbl, signals, specs, start_ms, mid_ms, end_ms, cap_u, slp, dimp, fr, rm, fm))
 
     lines.extend([
         "",
-        "### 🔥 BAGIAN 2: Stress-Test S2 (Funding Bayar 2× + Slip `0.05%`) — Seluruh 8 Skenario",
-        hdr, sep,
+        "### 📉 BAGIAN 2: Titik Patah (*Breaking Point*) Slippage Taker pada Modal Rp 100jt (`$5.407`, +DynImpact +Fill 92%)",
+        "| Slippage Taker Dasar | Avg Profit/Bln (`Rp`) | Net Profit 2 Thn (`Rp`) | PF | TWRR MaxDD | MC `DD>=50%` | Status |",
+        "| :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ])
-    for lbl, cf, tu, sc in SCENARIOS:
-        row2, _ = eval_scenario(f"[S2] {lbl}", signals, specs, start_ms, mid_ms, end_ms, cf, tu, sc, 2.0, 0.0005)
-        lines.append(row2)
-
-    lines.extend([
-        "",
-        "### 💵 BAGIAN 3: Evolusi Penghasilan Sampingan Bulanan (S1 Realistis — Dalam USD & Rupiah)",
-        "| Skenario | Avg WD Tahun 1 (`/bln`) | Avg WD Tahun 2 (`/bln`) | Run-Rate WD 6 Bln Terakhir (`/bln`) | Total Kekayaan Akhir (`Cap + WD`) | ROI Murni atas Modal Setor |",
-        "| :--- | :---: | :---: | :---: | :---: | :---: |",
-    ])
-    for lbl, r in s1_res:
+    for slp in SLIP_SWEEP:
+        r = run_liq_sim(signals, specs, start_ms, end_ms, CAP_100M_USD, slp, True, 0.92, 1.0, 1.0)
+        mc = run_mc(r["ret_fracs"], MC_RUNS)
+        st = "✅ **GO**" if (r["pf"] >= 1.15 and mc["sh_dd50"] < 5.0) else ("⚠️ **BATAS**" if r["pf"] >= 1.05 else "❌ **PATAH**")
         lines.append(
-            f"| **{lbl}** | `${r['avg_wd_y1']:.2f}` (`{fmt_rp(r['avg_wd_y1'])}`) | "
-            f"`${r['avg_wd_y2']:.2f}` (`{fmt_rp(r['avg_wd_y2'])}`) | "
-            f"**`${r['runrate_wd_6m']:.2f}` (`{fmt_rp(r['runrate_wd_6m'])}`)** | "
-            f"`${r['wealth']:.2f}` (`{fmt_rp(r['wealth'])}`) | **`{r['roi_on_dep']:+.1f}%`** |"
+            f"| **`{slp*100:.2f}%`** | `${r['avg_mo']:+.2f}` (`{fmt_rp(r['avg_mo'])}`) | "
+            f"`${r['net_profit']:+.0f}` (`{fmt_rp(r['net_profit'])}`) | **{r['pf']:.2f}** | "
+            f"`-{r['twrr_dd']:.1f}%` | `{mc['sh_dd50']:.1f}%` | {st} |"
+        )
+
+    # BAGIAN 3: Audit Orderbook L2 Live & Volume 1m Riil per Koin pada Skala Rp 100jt
+    max_alt_l3_100m = (CAP_100M_USD / REF_INIT_CAP) * ALT_BASE_USD * 6.0  # ~$13,517 max L1+L2+L3
+    lines.extend([
+        "",
+        f"### 📊 BAGIAN 3: Audit Kapasitas Likuiditas `P6` pada Modal Rp 100jt (Max Posisi L3 Alt ≈ `${max_alt_l3_100m:,.0f}`/slot)",
+        "| Koin | Spread Live | Depth L2 `±0.05%` | Depth L2 `±0.10%` | P10 Turnover 1m | Median Turnover 1m | Rasio Max L3 vs P10 1m | Status Kapasitas Rp 100jt |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+    ])
+    for sym in P6_SYMBOLS:
+        ob = ob_live.get(sym, {"d05": 0.0, "d10": 0.0, "spread_bp": 0.0})
+        vs = vol_stats.get(sym, {"p10": 0.0, "med": 0.0})
+        sp = specs.get(sym, {"min_qty": 0.01})
+        # Estimasi posisi L3 riil pada Rp 100jt
+        if sym in BLUECHIPS:
+            max_pos = max(1000.0, (CAP_100M_USD / REF_INIT_CAP) * sp["min_qty"] * max(1.0, ob["mid"]) * 6.0)
+        else:
+            max_pos = max_alt_l3_100m
+        ratio_p10 = (max_pos / vs["p10"] * 100.0) if vs["p10"] > 0 else 999.0
+        if ratio_p10 <= 15.0 and ob["d10"] >= max_pos * 2.0:
+            cap_st = "✅ **SANGAT AMAN**"
+        elif ratio_p10 <= 35.0 and ob["d10"] >= max_pos:
+            cap_st = "⚠️ **AMAN (PANTAU)**"
+        else:
+            cap_st = "🚨 **TIPIS (POTONG LOT)**"
+        lines.append(
+            f"| **{sym}** | `{ob['spread_bp']:.2f}bp` | `${ob['d05']:,.0f}` | `${ob['d10']:,.0f}` | "
+            f"`${vs['p10']:,.0f}/m` | `${vs['med']:,.0f}/m` | `{ratio_p10:.1f}%` | {cap_st} |"
         )
 
     report = "\n".join(lines)
