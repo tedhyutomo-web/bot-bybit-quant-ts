@@ -6,28 +6,21 @@ import bisect
 import random
 import urllib.parse
 import urllib.request
-from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 
 # ==============================================================================
-# UJI 1-MENIT 730 HARI — SISTEM MEMORI & PEMBELAJARAN ADAPTIF (F3 COMBO B5+S4+P2)
+# UJI 1-MENIT 730 HARI — PERBAIKAN F3 COMBO B5+S4+P2 (STRICT CHRONOLOGICAL)
 # ==============================================================================
-# Menguji apakah sistem memori (belajar dari histori transaksi tertutup secara
-# kronologis / online learning, STRICT ZERO LOOK-AHEAD) benar-benar meningkatkan
-# profitabilitas dan manajemen risiko dibanding Champion Statis B5+S4+P2:
-#   - M0: Baseline Statis B5+S4+P2 (OI Veto > +0.8% + L3 Flush FL, tanpa memori)
-#   - M1: Cooldown Per-Koin 24 Jam pasca-SL / rugi berat
-#   - M2: Per-Coin Loss-Streak Dampener (lot 0.5x setelah rugi beruntun di koin sama)
-#   - M3: Rolling Coin-Dir PF Gate (jendela 15 trade per koin-arah, probe 0.4x jika dingin)
-#   - M4: Bayesian EWMA Regime Memory (Koin×Arah + ADX + Jam Sesi, lot 0.5x–1.25x)
-#   - M5: Bayesian EWMA Defensive Only (sama seperti M4, tapi hanya memangkas 0.5x–1.0x)
-#   - M6: Online Logistic Regression (SGD + L2 murni stdlib, belajar fitur entry)
-#   - M7: Portfolio Equity-Curve Memory (throttle 0.6x saat portofolio dingin)
-#   - M8: Combo Defensive (Cooldown 12H pasca-SL + Bayesian EWMA Defensive M5)
+# Mesin settlement 100% KRONOLOGIS MURNI (pnl & Daily Kill-Switch HANYA dicatat
+# saat posisi benar-benar ditutup pada exit_ts <= ts — ZERO LOOK-AHEAD).
 #
-# Arsitektur Memori: 100% Pure Python 3.11 stdlib, serializable ke JSON (<5 KB)
-# untuk integrasi langsung dengan GitHub Actions / Google Sheets / Bybit V5.
+# Menguji seluruh temuan audit memori secara terpisah (ablation) & gabungan:
+#   1. Pemangkasan Sesi AS (12:00-15:59 UTC → fokus Sesi EU 07:00-11:59 UTC)
+#   2. Pemangkasan Zona ADX Tinggi (ADX 4H <= 20 vs <= 25)
+#   3. Proteksi Crash Serempak (Same-Direction Cap <= 2 / Max 2-3 Slot)
+#   4. Memori M2 Loss-Streak Dampener (0.7x setelah 1 loss, 0.5x setelah >=2 loss)
+#   5. Uji Plateau Anti-Overfitting Jam Sesi (07-11 s/d 07-14 UTC) & ADX (18-25)
 # ==============================================================================
 
 BYBIT_BASE = os.getenv("BYBIT_API_BASE", "https://api.bybit.com").rstrip("/")
@@ -39,10 +32,8 @@ MAX_WORKERS = int(os.getenv("MAX_WORKERS", "6"))
 P6_SYMBOLS = ["ETHUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT", "BNBUSDT", "AVAXUSDT"]
 BLUECHIPS = {"ETHUSDT", "BTCUSDT"}
 
-# Parameter Champion Terkunci: F3 COMBO B5 + S4 + P2
 INIT_CAP = 60.0
 WD_STEP = 10.0
-MAX_SLOTS = 4
 ALT_BASE_USD = 25.0
 HYBRID_SCALE_CAP = 3.0
 
@@ -52,7 +43,8 @@ LEVERAGE_F3 = 100
 DAILY_LOSS_KILL = 0.04
 MIN_ORDER_USD = 5.0
 
-ADX_4H_MAX = 25.0
+# Parameter Dasar Sinyal (superset untuk ekstraksi 1x: 07-16 UTC, ADX <= 25)
+ADX_4H_EXTRACT_MAX = 25.0
 RSI_LONG = 38.0
 RSI_SHORT = 62.0
 STEP2 = 0.008
@@ -63,276 +55,35 @@ FUND_VETO_S4 = 0.0005
 OI_VETO_P2 = 0.008
 OI_FLUSH_THRESH = -0.015
 
+# Matriks 12 Skenario Utama:
+# (label, end_hour_utc, adx_max, max_slots, same_dir_cap, use_m2)
+MAIN_CONFIGS = [
+    ("F0. Baseline Kronologis (07-16, ADX<=25, 4S)", 16, 25.0, 4, None, False),
+    ("F1. Ablation: Sesi EU Only (07-12 UTC)", 12, 25.0, 4, None, False),
+    ("F2. Ablation: ADX 4H <= 20 Only", 16, 20.0, 4, None, False),
+    ("F3. Ablation: Same-Dir Cap <= 2 Only", 16, 25.0, 4, 2, False),
+    ("F4. Ablation: Max 2 Slot Only", 16, 25.0, 2, None, False),
+    ("F5. Ablation: M2 Dampener Only (0.7x/0.5x)", 16, 25.0, 4, None, True),
+    ("F6. Combo: EU 07-12 + ADX<=20 (4 Slot)", 12, 20.0, 4, None, False),
+    ("F7. Combo: EU 07-12 + ADX<=20 + SD<=2", 12, 20.0, 4, 2, False),
+    ("F8. Combo: EU 07-12 + ADX<=20 + SD<=2 + M2", 12, 20.0, 4, 2, True),
+    ("F9. Combo: EU 07-12 + ADX<=20 + Max2S + M2", 12, 20.0, 2, None, True),
+    ("F10. Combo: EU 07-12 + ADX<=25 + SD<=2 + M2", 12, 25.0, 4, 2, True),
+    ("F11. Combo: EU 07-12 + ADX<=20 + 3S(SD<=2) + M2", 12, 20.0, 3, 2, True),
+]
 
-# ==============================================================================
-# MODUL MEMORI ADAPTIF F3 COMBO (SIAP PAKAI UNTUK BACKTEST & PRODUKSI LIVE)
-# ==============================================================================
-class F3TradeMemory:
-    """
-    Sistem penyimpanan memori online (Zero Look-Ahead) untuk F3 COMBO.
-    Semua pembaruan (record_close) HANYA dipanggil setelah posisi benar-benar
-    ditutup (exit_ts <= current_ts). State ringan (<5 KB) dan bisa disimpan/muat
-    dalam format JSON (to_dict / from_dict).
-    """
-
-    def __init__(self, mode="M0"):
-        self.mode = mode
-        # Memori per (sym, dir)
-        self.cd_win_hist = {}        # (sym, dir) -> deque of (pnl_pct, is_win)
-        self.coin_last_sl_ts = {}    # sym -> last heavy loss / SL exit_ts
-        self.coin_loss_streak = {}   # sym -> int consecutive losses
-
-        # Bayesian EWMA Regime Memory (shrunk toward neutral prior)
-        self.ewma_cd = {}            # (sym, dir) -> {"n": int, "val": float}
-        self.ewma_adx = {}           # adx_bucket -> {"n": int, "val": float}
-        self.ewma_hour = {}          # hour_bucket -> {"n": int, "val": float}
-
-        # Portfolio-level recent memory
-        self.port_recent = deque(maxlen=10)  # deque of pnl_pct
-
-        # Online Logistic Regression (SGD + L2) murni stdlib (8 fitur)
-        self.sgd_w = [0.0] * 8
-        self.sgd_n = 0
-        self.sgd_lr = 0.05
-        self.sgd_l2 = 0.02
-
-        # Statistik audit pembelajaran
-        self.stat_cooldown = 0
-        self.stat_scaled_dn = 0
-        self.stat_scaled_up = 0
-        self.stat_skipped = 0
-
-    @staticmethod
-    def _adx_bucket(adx_val):
-        if adx_val is None or adx_val < 15.0:
-            return "ADX_LOW"
-        if adx_val < 20.0:
-            return "ADX_MID"
-        return "ADX_HIGH"
-
-    @staticmethod
-    def _hour_bucket(ts_ms):
-        hr = datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc).hour
-        return "EU_07_11" if hr < 12 else "US_12_15"
-
-    @staticmethod
-    def _sigmoid(z):
-        z = max(-20.0, min(20.0, z))
-        return 1.0 / (1.0 + math.exp(-z))
-
-    def _build_features(self, sig):
-        sym, direction = sig["sym"], sig["dir"]
-        rsi = sig["rsi_15m"]
-        rsi_dist = ((RSI_LONG - rsi) / 15.0) if direction == "LONG" else ((rsi - RSI_SHORT) / 15.0)
-        rsi_dist = max(-1.0, min(2.0, rsi_dist))
-        adx_norm = ((sig["adx_4h"] or 18.0) - 18.0) / 10.0
-        oi_c = max(-0.05, min(0.05, sig["oi_chg_1h"] or 0.0)) * 20.0
-        ret_signed = (sig["ret_1h"] if direction == "LONG" else -sig["ret_1h"]) * 25.0
-        ret_signed = max(-2.0, min(2.0, ret_signed))
-        flush_f = 1.0 if sig["is_oi_flush"] else 0.0
-        hr = datetime.fromtimestamp(sig["entry_ts"] / 1000.0, tz=timezone.utc).hour
-        hr_norm = (hr - 11.5) / 4.5
-        cd_rec = self.ewma_cd.get((sym, direction), {"n": 0, "val": 0.0015})
-        cd_score = max(-1.0, min(1.0, cd_rec["val"] * 100.0))
-        return [1.0, rsi_dist, adx_norm, oi_c, ret_signed, flush_f, hr_norm, cd_score]
-
-    def _bayesian_score(self, store, key, prior=0.0015, prior_w=6.0):
-        rec = store.get(key)
-        if not rec or rec["n"] == 0:
-            return prior
-        n = rec["n"]
-        return (rec["val"] * n + prior * prior_w) / (n + prior_w)
-
-    def _update_ewma(self, store, key, val, alpha=0.18, prior=0.0015):
-        rec = store.get(key)
-        if not rec:
-            store[key] = {"n": 1, "val": prior * (1.0 - alpha) + val * alpha}
-        else:
-            rec["n"] += 1
-            rec["val"] = rec["val"] * (1.0 - alpha) + val * alpha
-
-    def evaluate(self, sig, current_ts):
-        """
-        Mengembalikan (allow: bool, lot_mult: float) murni dari memori trade
-        yang sudah tertutup sebelum current_ts.
-        """
-        if self.mode == "M0":
-            return True, 1.0
-
-        sym = sig["sym"]
-        direction = sig["dir"]
-        cd_key = (sym, direction)
-
-        # M1: Cooldown per-koin 24 jam pasca-SL
-        if self.mode == "M1":
-            last_sl = self.coin_last_sl_ts.get(sym, 0)
-            if last_sl > 0 and (current_ts - last_sl) < 24 * 3_600_000:
-                self.stat_cooldown += 1
-                return False, 0.0
-            return True, 1.0
-
-        # M2: Per-Coin Loss-Streak Dampener (0.5x lot setelah >=1 loss beruntun)
-        if self.mode == "M2":
-            streak = self.coin_loss_streak.get(sym, 0)
-            if streak >= 2:
-                self.stat_scaled_dn += 1
-                return True, 0.50
-            if streak == 1:
-                self.stat_scaled_dn += 1
-                return True, 0.70
-            return True, 1.0
-
-        # M3: Rolling Coin-Dir Profit Factor Gate (W=15, warmup 8 trade)
-        if self.mode == "M3":
-            hist = self.cd_win_hist.get(cd_key)
-            if hist and len(hist) >= 8:
-                gw = sum(x for x in hist if x > 0)
-                gl = abs(sum(x for x in hist if x <= 0))
-                pf = (gw / gl) if gl > 1e-9 else 5.0
-                if pf < 0.70:
-                    self.stat_scaled_dn += 1
-                    return True, 0.40  # Probe lot agar memori tetap belajar saat pulih
-                if pf < 1.00:
-                    self.stat_scaled_dn += 1
-                    return True, 0.65
-            return True, 1.0
-
-        # M4 & M5: Bayesian EWMA Contextual Regime Memory
-        if self.mode in ("M4", "M5", "M8"):
-            if self.mode == "M8":
-                last_sl = self.coin_last_sl_ts.get(sym, 0)
-                if last_sl > 0 and (current_ts - last_sl) < 12 * 3_600_000:
-                    self.stat_cooldown += 1
-                    return False, 0.0
-
-            s_cd = self._bayesian_score(self.ewma_cd, cd_key, prior=0.0015, prior_w=8.0)
-            s_adx = self._bayesian_score(self.ewma_adx, self._adx_bucket(sig["adx_4h"]), prior=0.0015, prior_w=10.0)
-            s_hr = self._bayesian_score(self.ewma_hour, self._hour_bucket(current_ts), prior=0.0015, prior_w=10.0)
-            # Bobot kombinasi: 50% Coin-Dir, 25% ADX Regime, 25% Session Hour
-            comp = 0.50 * s_cd + 0.25 * s_adx + 0.25 * s_hr
-            # Baseline prior = +0.0015 (+0.15% net/notional); skala rasio secara halus
-            ratio = comp / 0.0015
-            if self.mode == "M4":
-                mult = max(0.50, min(1.25, 0.50 + 0.50 * ratio))
-            else:
-                # M5 & M8: Defensive Only (hanya pangkas saat dingin, tidak pernah > 1.0x)
-                mult = max(0.50, min(1.00, 0.50 + 0.50 * ratio))
-            if mult < 0.96:
-                self.stat_scaled_dn += 1
-            elif mult > 1.04:
-                self.stat_scaled_up += 1
-            return True, mult
-
-        # M6: Online Logistic Regression (SGD + L2)
-        if self.mode == "M6":
-            if self.sgd_n < 40:
-                return True, 1.0
-            x = self._build_features(sig)
-            p_win = self._sigmoid(sum(w * xi for w, xi in zip(self.sgd_w, x)))
-            if p_win < 0.72:
-                self.stat_skipped += 1
-                return False, 0.0
-            if p_win < 0.78:
-                self.stat_scaled_dn += 1
-                return True, 0.60
-            if p_win >= 0.87:
-                self.stat_scaled_up += 1
-                return True, 1.15
-            return True, 1.0
-
-        # M7: Portfolio Equity-Curve Memory (Throttle saat portofolio dingin)
-        if self.mode == "M7":
-            if len(self.port_recent) >= 6:
-                gw = sum(x for x in self.port_recent if x > 0)
-                gl = abs(sum(x for x in self.port_recent if x <= 0))
-                pf = (gw / gl) if gl > 1e-9 else 5.0
-                recent5 = list(self.port_recent)[-5:]
-                losses5 = sum(1 for x in recent5 if x <= 0)
-                if pf < 0.90 or losses5 >= 2:
-                    self.stat_scaled_dn += 1
-                    return True, 0.60
-            return True, 1.0
-
-        return True, 1.0
-
-    def record_close(self, trade_rec):
-        """Catat hasil transaksi yang SUDAH TUTUP ke dalam memori."""
-        sym = trade_rec["sym"]
-        direction = trade_rec["dir"]
-        cd_key = (sym, direction)
-        net_pct = trade_rec["net_pct_notional"]
-        is_win = trade_rec["pnl_usd"] > 0.0
-        exit_ts = trade_rec["exit_ts"]
-
-        # 1. SL / Heavy-Loss Cooldown tracker
-        if trade_rec["hit_sl"] or trade_rec["eq_ret"] <= -0.015:
-            self.coin_last_sl_ts[sym] = max(self.coin_last_sl_ts.get(sym, 0), exit_ts)
-
-        # 2. Loss streak per coin
-        if is_win:
-            self.coin_loss_streak[sym] = 0
-        else:
-            self.coin_loss_streak[sym] = self.coin_loss_streak.get(sym, 0) + 1
-
-        # 3. Rolling Coin-Dir history (W=15)
-        if cd_key not in self.cd_win_hist:
-            self.cd_win_hist[cd_key] = deque(maxlen=15)
-        self.cd_win_hist[cd_key].append(net_pct)
-
-        # 4. Bayesian EWMA updates (klip outlier agar satu flash crash tidak merusak memori)
-        clipped = max(-0.025, min(0.015, net_pct))
-        self._update_ewma(self.ewma_cd, cd_key, clipped, alpha=0.18)
-        self._update_ewma(self.ewma_adx, self._adx_bucket(trade_rec["adx_4h"]), clipped, alpha=0.12)
-        self._update_ewma(self.ewma_hour, self._hour_bucket(trade_rec["entry_ts"]), clipped, alpha=0.12)
-
-        # 5. Portfolio recent memory
-        self.port_recent.append(trade_rec["eq_ret"])
-
-        # 6. Online Logistic Regression SGD step (strictly on closed trade)
-        x = trade_rec["features"]
-        y = 1.0 if is_win else 0.0
-        p = self._sigmoid(sum(w * xi for w, xi in zip(self.sgd_w, x)))
-        err = p - y
-        lr = self.sgd_lr / (1.0 + 0.002 * self.sgd_n)
-        for j in range(len(self.sgd_w)):
-            reg = (self.sgd_l2 * self.sgd_w[j]) if j > 0 else 0.0
-            self.sgd_w[j] -= lr * (err * x[j] + reg)
-        self.sgd_n += 1
-
-    def to_dict(self):
-        """Ekspor state memori ke JSON ringan (<5 KB) untuk penyimpanan produksi."""
-        return {
-            "mode": self.mode,
-            "coin_last_sl_ts": self.coin_last_sl_ts,
-            "coin_loss_streak": self.coin_loss_streak,
-            "ewma_cd": {f"{k[0]}|{k[1]}": v for k, v in self.ewma_cd.items()},
-            "ewma_adx": self.ewma_adx,
-            "ewma_hour": self.ewma_hour,
-            "port_recent": list(self.port_recent),
-            "sgd_w": [round(w, 6) for w in self.sgd_w],
-            "sgd_n": self.sgd_n,
-        }
-
-
-# ==============================================================================
-# KONFIGURASI SKENARIO PENGUJIAN (M0 s/d M8)
-# ==============================================================================
-MEMORY_CONFIGS = [
-    ("M0. Baseline B5+S4+P2 (No Memory)", "M0"),
-    ("M1. Cooldown Per-Koin 24H Pasca-SL", "M1"),
-    ("M2. Loss-Streak Dampener (0.7x/0.5x)", "M2"),
-    ("M3. Rolling Coin-Dir PF Gate (W=15)", "M3"),
-    ("M4. Bayesian EWMA Regime (0.5x–1.25x)", "M4"),
-    ("M5. Bayesian EWMA Defensive (0.5x–1.0x)", "M5"),
-    ("M6. Online Logistic SGD (Pwin Filter)", "M6"),
-    ("M7. Portfolio Equity-Curve Throttle", "M7"),
-    ("M8. Combo Def (CD 12H + Bayesian M5)", "M8"),
+# Matriks Plateau Anti-Overfitting (di atas SD<=2 + M2)
+PLATEAU_CONFIGS = [
+    ("PL1. Jam 07-11 UTC | ADX<=20", 11, 20.0, 3, 2, True),
+    ("PL2. Jam 07-12 UTC | ADX<=20", 12, 20.0, 3, 2, True),
+    ("PL3. Jam 07-13 UTC | ADX<=20", 13, 20.0, 3, 2, True),
+    ("PL4. Jam 07-14 UTC | ADX<=20", 14, 20.0, 3, 2, True),
+    ("PL5. Jam 07-12 UTC | ADX<=18", 12, 18.0, 3, 2, True),
+    ("PL6. Jam 07-12 UTC | ADX<=22", 12, 22.0, 3, 2, True),
+    ("PL7. Jam 07-12 UTC | ADX<=25", 12, 25.0, 3, 2, True),
 ]
 
 
-# ==============================================================================
-# UTILITAS API BYBIT V5 & INDIKATOR (IDENTIK DENGAN MESIN B5+S4+P2)
-# ==============================================================================
 def fmt_date(ts_ms):
     return datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
 
@@ -346,7 +97,7 @@ def round_step_ceil(val, step):
 
 
 def _headers():
-    h = {"Accept": "application/json", "User-Agent": "ApexF3AdaptiveMemory1m/1.0"}
+    h = {"Accept": "application/json", "User-Agent": "ApexF3StrictChrono1m/1.0"}
     if RELAY_SECRET:
         h["x-relay-secret"] = RELAY_SECRET
     return h
@@ -748,7 +499,6 @@ def simulate_m5_1m_fixed(entry_ts, p1, direction, bars_1m, fund_series, layer_mu
     last_close = p1
     exit_px = p1
     exit_fee, exit_is_taker = FEE_TAKER_SIDE, 1.0
-    hit_sl = False
 
     for m in range(1, max_hold_min + 1):
         ts = entry_ts + m * 60_000
@@ -767,7 +517,6 @@ def simulate_m5_1m_fixed(entry_ts, p1, direction, bars_1m, fund_series, layer_mu
                 filled_layers += 1
             exit_ts, exit_px = ts, sl_px
             exit_fee, exit_is_taker = FEE_TAKER_SIDE, 1.0
-            hit_sl = True
             break
 
         added_this_min = False
@@ -802,7 +551,6 @@ def simulate_m5_1m_fixed(entry_ts, p1, direction, bars_1m, fund_series, layer_mu
         "base_fee_rt": FEE_MAKER_SIDE + exit_fee,
         "taker_sides": exit_is_taker,
         "size_mult": tot_units,
-        "hit_sl": hit_sl,
         "real_fund_cost_pct": calc_real_funding_cost_pct(fund_series, entry_ts, exit_ts, direction),
     }
 
@@ -819,7 +567,7 @@ def extract_signals(features_by_sym, funding_by_sym, oi_by_sym, ls_by_sym, start
                 continue
             if not is_liquid_session(t[i]) or rsi14[i] is None or atr14[i] is None:
                 continue
-            if adx4h[i] is not None and adx4h[i] > ADX_4H_MAX:
+            if adx4h[i] is not None and adx4h[i] > ADX_4H_EXTRACT_MAX:
                 continue
             direction = None
             if rsi14[i] <= RSI_LONG and b1h[i] >= 0:
@@ -829,14 +577,15 @@ def extract_signals(features_by_sym, funding_by_sym, oi_by_sym, ls_by_sym, start
             if not direction:
                 continue
             sig_close_ms = t[i] + 900_000
-            cands.append((sig_close_ms, c[i], atr14[i], direction, ret1h[i], rsi14[i], adx4h[i]))
+            sig_hr_utc = datetime.fromtimestamp(t[i] / 1000.0, tz=timezone.utc).hour
+            cands.append((sig_close_ms, c[i], atr14[i], direction, ret1h[i], adx4h[i], sig_hr_utc))
             wins.append((sig_close_ms, sig_close_ms + 515 * 60_000))
         cands_by_sym[sym] = cands
         for bs, be in merge_1m_windows(wins):
             all_blocks.append((sym, bs, be))
 
     bars_1m_by_sym = {sym: {} for sym in features_by_sym}
-    print(f"  ⏱️ Tarik cepat {len(all_blocks)} blok 1-menit khusus B5+S4+P2 ({MAX_WORKERS} worker)...")
+    print(f"  ⏱️ Tarik cepat {len(all_blocks)} blok 1-menit ({MAX_WORKERS} worker)...")
     done = 0
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
         futs = {ex.submit(fetch_1m_block, sym, bs, be): sym for sym, bs, be in all_blocks}
@@ -857,7 +606,7 @@ def extract_signals(features_by_sym, funding_by_sym, oi_by_sym, ls_by_sym, start
         oiser = oi_by_sym.get(sym, {"ts": [], "oi": []})
         lsser = ls_by_sym.get(sym, {"ts": [], "buy": []})
 
-        for sig_close_ms, c15_val, atr15_val, direction, ret_1h, rsi_val, adx_val in cands:
+        for sig_close_ms, c15_val, atr15_val, direction, ret_1h, adx_val, sig_hr in cands:
             is_long = (direction == "LONG")
             limit_px = (c15_val - 0.12 * atr15_val) if is_long else (c15_val + 0.12 * atr15_val)
             entry_ts, p1 = None, None
@@ -890,10 +639,10 @@ def extract_signals(features_by_sym, funding_by_sym, oi_by_sym, ls_by_sym, start
 
             merged.append({
                 "sym": sym, "dir": direction,
-                "entry_ts": entry_ts, "last_fund_rate": last_fr,
+                "entry_ts": entry_ts, "sig_hr": sig_hr,
+                "last_fund_rate": last_fr,
                 "oi_chg_1h": oi_chg, "ret_1h": ret_1h,
-                "rsi_15m": rsi_val, "adx_4h": adx_val,
-                "is_oi_flush": is_oi_flush,
+                "adx_4h": adx_val, "is_oi_flush": is_oi_flush,
                 "out": out,
             })
 
@@ -902,36 +651,35 @@ def extract_signals(features_by_sym, funding_by_sym, oi_by_sym, ls_by_sym, start
 
 
 # ==============================================================================
-# SIMULASI PORTOFOLIO DENGAN KOMITMEN MEMORI KRONOLOGIS (STRICT ZERO LOOK-AHEAD)
+# MESIN SIMULASI KRONOLOGIS MURNI (SETTLEMENT HANYA SAAT exit_ts <= ts)
 # ==============================================================================
-def run_sim_memory(signals, specs, start_ms, end_ms, mem_mode="M0",
-                   fund_mult=1.0, slippage_taker=0.0002):
+def run_sim_strict(signals, specs, start_ms, end_ms,
+                   end_hour_utc=16, adx_max=25.0, max_slots=4, same_dir_cap=None,
+                   use_m2=False, fund_mult=1.0, slippage_taker=0.0002):
     eq, peak, max_dd = INIT_CAP, INIT_CAP, 0.0
     base_cap = INIT_CAP
     vault = 0.0
     trades_log, ret_fracs = [], []
     day_pnl, day_start_eq = {}, {}
-    active_pos = []      # list of dict: pending open trades to settle at exit_ts
+    active_pos = []
     sym_busy_until = {}
-    memory = F3TradeMemory(mode=mem_mode)
+    coin_loss_streak = {}
+    m2_dampened = 0
 
     def flush_closed_until(cur_ts):
         nonlocal eq, peak, max_dd, base_cap, vault
-        still_open = []
-        closing_now = []
+        still_open, closing_now = [], []
         for pos in active_pos:
             if pos["exit_ts"] <= cur_ts:
                 closing_now.append(pos)
             else:
                 still_open.append(pos)
-        # Urutkan penutupan secara kronologis persis sesuai exit_ts
         closing_now.sort(key=lambda p: p["exit_ts"])
         for pos in closing_now:
             pnl_usd = max(-eq * 0.95, pos["raw_pnl"])
             eq_before = max(0.01, eq)
             eq = max(0.01, eq + pnl_usd)
-            eq_ret = max(-0.95, pnl_usd / eq_before)
-            ret_fracs.append(eq_ret)
+            ret_fracs.append(max(-0.95, pnl_usd / eq_before))
 
             dk = fmt_date(pos["exit_ts"])
             if dk not in day_start_eq:
@@ -939,10 +687,12 @@ def run_sim_memory(signals, specs, start_ms, end_ms, mem_mode="M0",
                 day_pnl[dk] = 0.0
             day_pnl[dk] += pnl_usd
 
-            # Commit ke Memori HANYA saat trade sudah benar-benar ditutup!
-            pos["pnl_usd"] = pnl_usd
-            pos["eq_ret"] = eq_ret
-            memory.record_close(pos)
+            # Update memori M2 HANYA saat trade ditutup (Zero Look-Ahead)
+            s = pos["sym"]
+            if pnl_usd > 0.0:
+                coin_loss_streak[s] = 0
+            else:
+                coin_loss_streak[s] = coin_loss_streak.get(s, 0) + 1
 
             while eq >= (base_cap + WD_STEP):
                 half = WD_STEP * 0.5
@@ -961,19 +711,30 @@ def run_sim_memory(signals, specs, start_ms, end_ms, mem_mode="M0",
         if ts < start_ms or ts > end_ms:
             continue
 
-        # 1. Selesaikan & masukkan ke memori semua trade yang sudah tutup <= ts
+        # 1. Settlement kronologis murni sebelum evaluasi sinyal baru
         flush_closed_until(ts)
         if eq < 1.5:
             break
 
+        # 2. Filter Jam Sesi & ADX 4H
+        if sig["sig_hr"] >= end_hour_utc:
+            continue
+        if sig["adx_4h"] is not None and sig["adx_4h"] > adx_max:
+            continue
+
         sym = sig["sym"]
         if sym_busy_until.get(sym, 0) > ts:
             continue
-        if len(active_pos) >= MAX_SLOTS:
+        if len(active_pos) >= max_slots:
             continue
 
-        # 2. Filter Inti S4 (Funding Veto) & P2 (OI Falling-Knife Veto > +0.8%)
         direction = sig["dir"]
+        if same_dir_cap is not None:
+            same_cnt = sum(1 for p in active_pos if p["dir"] == direction)
+            if same_cnt >= same_dir_cap:
+                continue
+
+        # 3. Filter S4 (Funding Veto) & P2 (OI Falling-Knife > +0.8%)
         last_fr = sig["last_fund_rate"]
         paying_rate = last_fr if direction == "LONG" else -last_fr
         if paying_rate >= FUND_VETO_S4:
@@ -987,7 +748,7 @@ def run_sim_memory(signals, specs, start_ms, end_ms, mem_mode="M0",
             if is_knife:
                 continue
 
-        # 3. Daily Loss Kill-Switch -4%
+        # 4. Daily Loss Kill-Switch -4% (murni dari kerugian terealisasi)
         day_key = fmt_date(ts)
         if day_key not in day_start_eq:
             day_start_eq[day_key] = eq
@@ -995,13 +756,19 @@ def run_sim_memory(signals, specs, start_ms, end_ms, mem_mode="M0",
         if day_pnl[day_key] <= -(day_start_eq[day_key] * DAILY_LOSS_KILL):
             continue
 
-        # 4. Konsultasi Sistem Memori Adaptif (Zero Look-Ahead)
-        allow, mem_mult = memory.evaluate(sig, ts)
-        if not allow or mem_mult <= 0.0:
-            continue
+        # 5. Memori M2 Loss-Streak Dampener (0.7x / 0.5x)
+        m2_mult = 1.0
+        if use_m2:
+            streak = coin_loss_streak.get(sym, 0)
+            if streak >= 2:
+                m2_mult = 0.50
+                m2_dampened += 1
+            elif streak == 1:
+                m2_mult = 0.70
+                m2_dampened += 1
 
         out = sig["out"]
-        scale = min(HYBRID_SCALE_CAP, max(1.0, base_cap / INIT_CAP)) * mem_mult
+        scale = min(HYBRID_SCALE_CAP, max(1.0, base_cap / INIT_CAP)) * m2_mult
         sp = specs.get(sym, {"min_qty": 0.001, "qty_step": 0.001, "min_notional": MIN_ORDER_USD, "max_lev": 50})
         px = out["entry_px"]
 
@@ -1022,23 +789,14 @@ def run_sim_memory(signals, specs, start_ms, end_ms, mem_mode="M0",
         fee_cost_pct = out["base_fee_rt"] + (out["taker_sides"] * slippage_taker)
         raw_fc = out["real_fund_cost_pct"]
         eff_fc = (raw_fc * fund_mult) if raw_fc > 0 else raw_fc
-        net_pct_notional = out["gross_pct"] - fee_cost_pct - eff_fc
-        raw_pnl = notional * net_pct_notional
+        raw_pnl = notional * (out["gross_pct"] - fee_cost_pct - eff_fc)
 
         active_pos.append({
-            "sym": sym,
-            "dir": direction,
-            "entry_ts": ts,
-            "exit_ts": out["exit_ts"],
-            "raw_pnl": raw_pnl,
-            "net_pct_notional": net_pct_notional,
-            "hit_sl": out["hit_sl"],
-            "adx_4h": sig["adx_4h"],
-            "features": memory._build_features(sig),
+            "sym": sym, "dir": direction,
+            "exit_ts": out["exit_ts"], "raw_pnl": raw_pnl,
         })
         sym_busy_until[sym] = out["exit_ts"]
 
-    # Tutup sisa posisi terbuka di akhir rentang pengujian
     flush_closed_until(end_ms + 30 * 86_400_000)
 
     tot = len(trades_log)
@@ -1061,8 +819,7 @@ def run_sim_memory(signals, specs, start_ms, end_ms, mem_mode="M0",
         "avg_usd_mo": (wealth - INIT_CAP) / months,
         "wd_per_yr": vault / max(0.5, months / 12.0),
         "ret_fracs": ret_fracs, "worst_day_pct": worst_day_pct,
-        "mem_stats": (memory.stat_cooldown, memory.stat_scaled_dn, memory.stat_scaled_up, memory.stat_skipped),
-        "memory_snapshot": memory.to_dict(),
+        "m2_dampened": m2_dampened,
     }
 
 
@@ -1095,19 +852,22 @@ def run_mc(ret_fracs, n_runs=2000, seed=42):
     }
 
 
-def eval_row(label, mode, signals, specs, start_ms, mid_ms, end_ms, fund_mult=1.0, slip=0.0002):
+def eval_row(cfg, signals, specs, start_ms, mid_ms, end_ms, fund_mult=1.0, slip=0.0002, prefix=""):
+    lbl, end_hr, adx_m, m_slots, sd_cap, use_m2 = cfg
     day_ms = 86_400_000
     roll_win = 90 if SCAN_DAYS >= 365 else 60
     span_roll = max(1, (end_ms - roll_win * day_ms) - start_ms)
 
-    y1 = run_sim_memory(signals, specs, start_ms, mid_ms, mode, fund_mult, slip)
-    y2 = run_sim_memory(signals, specs, mid_ms, end_ms, mode, fund_mult, slip)
-    r = run_sim_memory(signals, specs, start_ms, end_ms, mode, fund_mult, slip)
+    kw = dict(end_hour_utc=end_hr, adx_max=adx_m, max_slots=m_slots, same_dir_cap=sd_cap,
+              use_m2=use_m2, fund_mult=fund_mult, slippage_taker=slip)
+    y1 = run_sim_strict(signals, specs, start_ms, mid_ms, **kw)
+    y2 = run_sim_strict(signals, specs, mid_ms, end_ms, **kw)
+    r = run_sim_strict(signals, specs, start_ms, end_ms, **kw)
 
     r_gs, r_dds = [], []
     for k in range(12):
         rs = start_ms + int(span_roll * k / 11.0)
-        rr = run_sim_memory(signals, specs, rs, min(end_ms, rs + roll_win * day_ms), mode, fund_mult, slip)
+        rr = run_sim_strict(signals, specs, rs, min(end_ms, rs + roll_win * day_ms), **kw)
         r_gs.append(rr["growth"])
         r_dds.append(rr["max_dd"])
     r_pos = sum(1 for g in r_gs if g > 0)
@@ -1118,112 +878,83 @@ def eval_row(label, mode, signals, specs, start_ms, mid_ms, end_ms, fund_mult=1.
     is_go = both_pos and r["pf"] >= 1.15 and mc["bt_prob"] >= 85.0 and mc["sh_dd50"] < 5.0 and r["max_dd"] <= 40.0
     verdict = "✅ **GO**" if is_go else ("⚠️ **BATAS**" if (both_pos and r["pf"] >= 1.10) else "❌ **NO-GO**")
 
-    cd_c, dn_c, up_c, sk_c = r["mem_stats"]
-    act_str = f"CD:{cd_c} DN:{dn_c} UP:{up_c} SK:{sk_c}"
     row = (
-        f"| **{label}** | `{y1['growth']:+.1f}%` / `{y2['growth']:+.1f}%` | "
+        f"| **{prefix}{lbl}** | `{y1['growth']:+.1f}%` / `{y2['growth']:+.1f}%` | "
         f"**`${r['avg_usd_mo']:+.2f}/bln`** (`WD ${r['wd_per_yr']:.0f}/thn`) | "
         f"WD `${r['vault']:.0f}` + Cap `${r['base_cap']:.0f}` → **${r['wealth']:.2f} (`{r['growth']:+.1f}%`)** | "
-        f"`{r['tot']}` (`{act_str}`) | "
+        f"`{r['tot']}` (`M2:{r['m2_dampened']}`) | "
         f"**{r['wr']:.1f}%** / PF {r['pf']:.2f} / `-{r['max_dd']:.1f}%` | "
         f"`{r['worst_day_pct']:+.1f}%` | `{r_pos}/12` / `-{r_wdd:.1f}%` | "
         f"`{mc['bt_prob']:.1f}%` / **`{mc['sh_dd50']:.1f}%`** | {verdict} |"
     )
-    return row, r, r_pos, mc
+    return row, r, r_pos, mc, is_go
 
 
 def build_report(signals, specs, start_ms, end_ms):
     mid_ms = start_ms + (end_ms - start_ms) // 2
     hdr = (
-        "| Mode Sistem Memori (`B5+S4+P2`, P6, $60) | Thn 1 / Thn 2 | Avg Profit/Bln (`WD/Thn`) | "
-        "WD + Modal Kerja → Total Wealth | Trd (`Aksi Memori`) | WR / PF / MaxDD | Worst Day | "
+        "| Skenario Kronologis Murni (`B5+S4+P2`, P6, $60) | Thn 1 / Thn 2 | Avg Profit/Bln (`WD/Thn`) | "
+        "WD + Modal Kerja → Total Wealth | Trd (`M2`) | WR / PF / MaxDD | Worst Day | "
         "Roll 12x90H (`Pos / WorstDD`) | MC 2000x (`Prob / DD>=50%`) | Verdict |"
     )
     sep = "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |"
 
     lines = [
-        f"## 🧠 UJI 1-MENIT {SCAN_DAYS} HARI — SISTEM MEMORI & PEMBELAJARAN ADAPTIF (`F3 COMBO B5+S4+P2`)",
-        f"- **Rentang Data:** `{fmt_date(start_ms)}` s/d `{fmt_date(end_ms)}` | **Zero Look-Ahead:** Memori HANYA diperbarui saat posisi tutup (`exit_ts <= current_ts`).",
+        f"## 🛡️ UJI KRONOLOGIS MURNI {SCAN_DAYS} HARI — PERBAIKAN SESI EU + ADX<=20 + PROTEKSI CRASH + M2",
+        f"- **Rentang Data:** `{fmt_date(start_ms)}` s/d `{fmt_date(end_ms)}` | **Settlement:** 100% `exit_ts <= ts` (Zero Kill-Switch Look-Ahead).",
         "",
-        "### 💎 BAGIAN 1: S1 Realistis (Funding Riil Bybit + Slip `0.02%`) — 9 Varian Memori",
+        "### 💎 BAGIAN 1: S1 Realistis (Funding Riil Bybit + Slip `0.02%`) — 12 Skenario Ablation & Combo",
         hdr, sep,
     ]
 
-    s1_res = {}
-    for lbl, mode in MEMORY_CONFIGS:
-        row, res, r_pos, mc = eval_row(lbl, mode, signals, specs, start_ms, mid_ms, end_ms, 1.0, 0.0002)
+    s1_go = {}
+    for cfg in MAIN_CONFIGS:
+        row, r, rp, mc, ok = eval_row(cfg, signals, specs, start_ms, mid_ms, end_ms, 1.0, 0.0002)
         lines.append(row)
-        s1_res[mode] = (lbl, res, r_pos, mc)
+        s1_go[cfg[0]] = (r, rp, mc, ok)
 
     lines.extend([
         "",
-        "### 🔥 BAGIAN 2: Stress-Test S2 (Funding Bayar 2× + Slip `0.05%`) — Seluruh 9 Varian",
+        "### 🔥 BAGIAN 2: Stress-Test S2 (Funding Bayar 2× + Slip `0.05%`) — Seluruh 12 Skenario",
         hdr, sep,
     ])
 
-    s2_res = {}
-    for lbl, mode in MEMORY_CONFIGS:
-        row2, res2, r_pos2, mc2 = eval_row(f"[S2] {lbl}", mode, signals, specs, start_ms, mid_ms, end_ms, 2.0, 0.0005)
+    s2_go = {}
+    for cfg in MAIN_CONFIGS:
+        row2, r2, rp2, mc2, ok2 = eval_row(cfg, signals, specs, start_ms, mid_ms, end_ms, 2.0, 0.0005, prefix="[S2] ")
         lines.append(row2)
-        s2_res[mode] = (lbl, res2, r_pos2, mc2)
-
-    # BAGIAN 3: Audit Anti-Overfitting — Apakah Memori Mengalahkan Champion Statis M0?
-    b1 = s1_res["M0"][1]
-    b2 = s2_res["M0"][1]
-    winners = []
-    defensive_winners = []
-    for lbl, mode in MEMORY_CONFIGS[1:]:
-        r1 = s1_res[mode][1]
-        r2 = s2_res[mode][1]
-        beats_wealth = (r1["wealth"] > b1["wealth"] and r2["wealth"] > b2["wealth"])
-        beats_dd = (r1["max_dd"] <= b1["max_dd"] + 1.0 and r2["max_dd"] <= b2["max_dd"] + 1.0)
-        if beats_wealth and beats_dd:
-            winners.append((mode, lbl, r1, r2))
-        elif r1["pf"] > b1["pf"] and r2["pf"] > b2["pf"] and r1["max_dd"] < b1["max_dd"] and r2["max_dd"] < b2["max_dd"]:
-            defensive_winners.append((mode, lbl, r1, r2))
+        s2_go[cfg[0]] = (r2, rp2, mc2, ok2)
 
     lines.extend([
         "",
-        "### 🧭 BAGIAN 3: Audit Objektif — Apakah Memori Adaptif Layak Masuk Produksi?",
-        f"- **Baseline Statis `M0`:** S1 `${b1['avg_usd_mo']:+.2f}/bln` (`PF {b1['pf']:.2f}`, `MaxDD -{b1['max_dd']:.1f}%`) | "
-        f"S2 `${b2['avg_usd_mo']:+.2f}/bln` (`PF {b2['pf']:.2f}`, `MaxDD -{b2['max_dd']:.1f}%`)",
+        "### 🧭 BAGIAN 3: Uji Plateau Anti-Overfitting Jam Sesi (`07-11` s/d `07-14 UTC`) & ADX (`18` s/d `25`) — S1 & S2",
+        hdr, sep,
     ])
-    if winners:
-        for mode, lbl, r1, r2 in winners:
+    for cfg in PLATEAU_CONFIGS:
+        row_p1, _, _, _, _ = eval_row(cfg, signals, specs, start_ms, mid_ms, end_ms, 1.0, 0.0002, prefix="[S1] ")
+        row_p2, _, _, _, _ = eval_row(cfg, signals, specs, start_ms, mid_ms, end_ms, 2.0, 0.0005, prefix="[S2] ")
+        lines.append(row_p1)
+        lines.append(row_p2)
+
+    # Ringkasan Pemenang GO di S1 & S2 sekaligus
+    both_go = []
+    for cfg in MAIN_CONFIGS:
+        lbl = cfg[0]
+        if s1_go[lbl][3] and s2_go[lbl][3]:
+            r1, _, mc1, _ = s1_go[lbl]
+            r2, _, mc2, _ = s2_go[lbl]
+            both_go.append((r2["avg_usd_mo"], lbl, r1, r2, mc1, mc2))
+    both_go.sort(reverse=True)
+
+    lines.extend(["", "### 🏆 BAGIAN 4: Rekap Kandidat yang Lulus `✅ GO` di S1 & S2 (Kronologis Murni)"])
+    if both_go:
+        for _, lbl, r1, r2, mc1, mc2 in both_go:
             lines.append(
-                f"- ✅ **PEMENANG PROFIT + RISIKO (`{mode}`):** S1 `${r1['avg_usd_mo']:+.2f}/bln` (`MaxDD -{r1['max_dd']:.1f}%`) | "
-                f"S2 `${r2['avg_usd_mo']:+.2f}/bln` (`MaxDD -{r2['max_dd']:.1f}%`) — **Mengalahkan M0 di kedua skenario.**"
-            )
-    elif defensive_winners:
-        for mode, lbl, r1, r2 in defensive_winners:
-            lines.append(
-                f"- 🛡️ **UNGGUL DEFENSIF (`{mode}`):** PF & MaxDD lebih baik dari M0 di S1 & S2 (trade-off profit nominal sedikit lebih rendah)."
+                f"- ✅ **`{lbl}`** → S1 `${r1['avg_usd_mo']:+.2f}/bln` (`PF {r1['pf']:.2f}`, `MaxDD -{r1['max_dd']:.1f}%`, `WD {r1['worst_day_pct']:+.1f}%`, `MC {mc1['sh_dd50']:.1f}%`) | "
+                f"S2 `${r2['avg_usd_mo']:+.2f}/bln` (`PF {r2['pf']:.2f}`, `MaxDD -{r2['max_dd']:.1f}%`, `MC {mc2['sh_dd50']:.1f}%`)"
             )
     else:
-        lines.append(
-            "- ⚠️ **TIDAK ADA VARIAN MEMORI YANG MENGALAHKAN `M0` SECARA KONSISTEN DI S1 & S2** — "
-            "Pertahankan `M0` statis untuk eksekusi, gunakan sistem memori cukup sebagai *shadow-analytics*."
-        )
-
-    # BAGIAN 4: Snapshot Memori yang Dipelajari (M5 Bayesian EWMA di akhir 730 hari)
-    snap = s1_res["M5"][1]["memory_snapshot"]
-    snap_json = json.dumps(snap)
-    lines.extend([
-        "",
-        f"### 💾 BAGIAN 4: Snapshot Memori Terpelajar (`M5` di Akhir {SCAN_DAYS} Hari · Ukuran JSON: `{len(snap_json)} bytes`)",
-        "| Kategori Memori | Skor EWMA Net/Notional | Jumlah Observasi (`n`) | Implikasi Lot Adaptif |",
-        "| :--- | :---: | :---: | :--- |",
-    ])
-    for k, v in sorted(snap["ewma_cd"].items(), key=lambda kv: kv[1]["val"], reverse=True):
-        val_bp = v["val"] * 10000.0
-        tag = "🟢 Kuat (1.0x)" if val_bp >= 12.0 else ("🟡 Netral (0.8–0.95x)" if val_bp >= 5.0 else "🔴 Dingin (0.5–0.75x)")
-        lines.append(f"| `{k}` | `{val_bp:+.1f} bp` | `{v['n']}` | {tag} |")
-    for k, v in sorted(snap["ewma_adx"].items()):
-        val_bp = v["val"] * 10000.0
-        lines.append(f"| `Regime {k}` | `{val_bp:+.1f} bp` | `{v['n']}` | Filter ADX 4H |")
-    for k, v in sorted(snap["ewma_hour"].items()):
-        val_bp = v["val"] * 10000.0
-        lines.append(f"| `Sesi {k}` | `{val_bp:+.1f} bp` | `{v['n']}` | Filter Jam UTC |")
+        lines.append("- ⚠️ Belum ada kandidat yang lulus seluruh kriteria ketat `✅ GO` di S1 & S2 sekaligus — cek kandidat terbaik dengan `MaxDD` & `MC DD>=50%` terendah pada tabel di atas.")
 
     return "\n".join(lines)
 
@@ -1233,7 +964,7 @@ def main():
     start_ms = end_ms - SCAN_DAYS * 86_400_000
     warmup_start_ms = start_ms - 14 * 86_400_000
 
-    print(f"🧠 UJI 1-MENIT {SCAN_DAYS} HARI — SISTEM MEMORI ADAPTIF F3 COMBO B5+S4+P2...")
+    print(f"🛡️ UJI KRONOLOGIS MURNI {SCAN_DAYS} HARI — PERBAIKAN F3 COMBO B5+S4+P2...")
     specs = fetch_specs(P6_SYMBOLS)
 
     features_by_sym, funding_by_sym, oi_by_sym, ls_by_sym = {}, {}, {}, {}
