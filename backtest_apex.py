@@ -78,6 +78,10 @@ def fmt_date(ts_ms):
     return datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
 
 
+def fmt_ym(ts_ms):
+    return datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m")
+
+
 def fmt_rp(usd_val):
     rp = usd_val * FX_IDR
     sign = "+" if rp > 0 else ("-" if rp < 0 else "")
@@ -697,18 +701,31 @@ def run_sim_btc_veto(signals, specs, start_ms, end_ms,
                      alt_base_usd=35.0, veto_5m=None, veto_15m=None, shock_15m=None,
                      adx_boost=1.0, maker_time_exit=False,
                      fund_mult=1.0, slippage_taker=0.0002):
-    eq, peak, max_dd = INIT_CAP, INIT_CAP, 0.0
+    eq, peak, max_dd, max_dd_usd, max_dd_peak = INIT_CAP, INIT_CAP, 0.0, 0.0, INIT_CAP
     base_cap = INIT_CAP
     vault = 0.0
     trades_log, ret_fracs = [], []
     day_pnl, day_start_eq = {}, {}
+    month_stats = {}
     active_pos = []
     sym_busy_until = {}
     coin_loss_streak = {}
     vetoed_count = 0
 
+    cur_loss_streak, max_loss_streak = 0, 0
+    cur_loss_usd, max_loss_usd = 0.0, 0.0
+    cur_loss_start_eq, max_loss_pct = INIT_CAP, 0.0
+    cur_loss_start_dt, max_loss_period = "", "-"
+    cur_sl_streak, max_sl_streak = 0, 0
+    cur_sl_usd, max_sl_usd = 0.0, 0.0
+    cur_sl_start_eq, max_sl_pct = INIT_CAP, 0.0
+
     def flush_closed_until(cur_ts):
-        nonlocal eq, peak, max_dd, base_cap, vault
+        nonlocal eq, peak, max_dd, max_dd_usd, max_dd_peak, base_cap, vault
+        nonlocal cur_loss_streak, max_loss_streak, cur_loss_usd, max_loss_usd
+        nonlocal cur_loss_start_eq, max_loss_pct, cur_loss_start_dt, max_loss_period
+        nonlocal cur_sl_streak, max_sl_streak, cur_sl_usd, max_sl_usd
+        nonlocal cur_sl_start_eq, max_sl_pct
         still_open, closing_now = [], []
         for pos in active_pos:
             if pos["exit_ts"] <= cur_ts:
@@ -728,20 +745,61 @@ def run_sim_btc_veto(signals, specs, start_ms, end_ms,
                 day_pnl[dk] = 0.0
             day_pnl[dk] += pnl_usd
 
+            ym = fmt_ym(pos["exit_ts"])
+            if ym not in month_stats:
+                month_stats[ym] = {"pnl": 0.0, "trd": 0, "win": 0, "wd": 0.0, "start_eq": eq_before, "end_eq": eq}
+            ms = month_stats[ym]
+            ms["pnl"] += pnl_usd
+            ms["trd"] += 1
+            if pnl_usd > 0.0:
+                ms["win"] += 1
+
             if pnl_usd > 0.0:
                 coin_loss_streak[pos["sym"]] = 0
+                cur_loss_streak, cur_loss_usd, cur_loss_start_dt = 0, 0.0, ""
+                cur_sl_streak, cur_sl_usd = 0, 0.0
             else:
                 coin_loss_streak[pos["sym"]] = coin_loss_streak.get(pos["sym"], 0) + 1
+                if cur_loss_streak == 0:
+                    cur_loss_start_eq = eq_before
+                    cur_loss_start_dt = dk
+                cur_loss_streak += 1
+                cur_loss_usd += pnl_usd
+                cur_pct = (abs(cur_loss_usd) / cur_loss_start_eq * 100.0) if cur_loss_start_eq > 0 else 0.0
+                if (cur_loss_streak > max_loss_streak) or (cur_loss_streak == max_loss_streak and abs(cur_loss_usd) > abs(max_loss_usd)):
+                    max_loss_streak = cur_loss_streak
+                    max_loss_usd = cur_loss_usd
+                    max_loss_pct = cur_pct
+                    max_loss_period = f"{cur_loss_start_dt} s/d {dk}"
+
+                if pos.get("is_sl", False):
+                    if cur_sl_streak == 0:
+                        cur_sl_start_eq = eq_before
+                    cur_sl_streak += 1
+                    cur_sl_usd += pnl_usd
+                    cur_sl_p = (abs(cur_sl_usd) / cur_sl_start_eq * 100.0) if cur_sl_start_eq > 0 else 0.0
+                    if (cur_sl_streak > max_sl_streak) or (cur_sl_streak == max_sl_streak and abs(cur_sl_usd) > abs(max_sl_usd)):
+                        max_sl_streak = cur_sl_streak
+                        max_sl_usd = cur_sl_usd
+                        max_sl_pct = cur_sl_p
+                else:
+                    cur_sl_streak, cur_sl_usd = 0, 0.0
 
             while eq >= (base_cap + WD_STEP_K10):
                 half = WD_STEP_K10 * 0.5
                 eq -= half
                 vault += half
                 base_cap += half
+                ms["wd"] += half
                 peak = min(peak, eq)
 
+            ms["end_eq"] = eq
             peak = max(peak, eq)
-            max_dd = max(max_dd, (peak - eq) / peak * 100.0)
+            dd_pct = (peak - eq) / peak * 100.0
+            if dd_pct > max_dd:
+                max_dd = dd_pct
+                max_dd_usd = peak - eq
+                max_dd_peak = peak
             trades_log.append(pnl_usd)
         active_pos[:] = still_open
 
@@ -825,6 +883,7 @@ def run_sim_btc_veto(signals, specs, start_ms, end_ms,
 
         active_pos.append({
             "sym": sym, "dir": direction, "exit_ts": out["exit_ts"], "raw_pnl": raw_pnl,
+            "is_sl": (not out["is_time_exit"]) and (out["gross_pct"] < 0.0),
         })
         sym_busy_until[sym] = out["exit_ts"]
 
@@ -844,11 +903,17 @@ def run_sim_btc_veto(signals, specs, start_ms, end_ms,
         default=0.0,
     )
 
+    worst_day_usd = min(day_pnl.values(), default=0.0)
     return {
-        "tot": tot, "vetoed": vetoed_count, "wr": wr, "pf": pf, "max_dd": max_dd,
+        "tot": tot, "vetoed": vetoed_count, "wr": wr, "pf": pf,
+        "max_dd": max_dd, "max_dd_usd": max_dd_usd, "max_dd_peak": max_dd_peak,
         "eq": eq, "base_cap": base_cap, "vault": vault, "wealth": wealth, "growth": growth,
         "avg_usd_mo": (wealth - INIT_CAP) / months,
-        "ret_fracs": ret_fracs, "worst_day_pct": worst_day_pct,
+        "ret_fracs": ret_fracs, "worst_day_pct": worst_day_pct, "worst_day_usd": worst_day_usd,
+        "max_loss_streak": max_loss_streak, "max_loss_usd": max_loss_usd,
+        "max_loss_pct": max_loss_pct, "max_loss_period": max_loss_period,
+        "max_sl_streak": max_sl_streak, "max_sl_usd": max_sl_usd, "max_sl_pct": max_sl_pct,
+        "month_stats": month_stats,
     }
 
 
@@ -1019,9 +1084,115 @@ def build_report(signals, specs, start_ms, end_ms):
     lines.extend(["", "### 🏆 BAGIAN 4: Rekap Kandidat Lulus `✅ GO` di S1 & S2 (Diurutkan Profit Stress S2)"])
     for _, lbl, r1, r2, mc1, mc2 in winners:
         lines.append(
-            f"- ✅ **`{lbl}`** → S1 `${r1['avg_usd_mo']:+.2f}/bln` ({fmt_rp(r1['avg_usd_mo'])}, `PF {r1['pf']:.2f}`, `MaxDD -{r1['max_dd']:.1f}%`, `MC {mc1['sh_dd50']:.1f}%`) | "
-            f"S2 `${r2['avg_usd_mo']:+.2f}/bln` ({fmt_rp(r2['avg_usd_mo'])}, `PF {r2['pf']:.2f}`, `MaxDD -{r2['max_dd']:.1f}%`, `MC {mc2['sh_dd50']:.1f}%`)"
+            f"- ✅ **`{lbl}`** → S1 `${r1['avg_usd_mo']:+.2f}/bln` ({fmt_rp(r1['avg_usd_mo'])}, `PF {r1['pf']:.2f}`, `MaxDD -{r1['max_dd']:.1f}%`, `MaxLossStreak {r1['max_loss_streak']}x`, `MC {mc1['sh_dd50']:.1f}%`) | "
+            f"S2 `${r2['avg_usd_mo']:+.2f}/bln` ({fmt_rp(r2['avg_usd_mo'])}, `PF {r2['pf']:.2f}`, `MaxDD -{r2['max_dd']:.1f}%`, `MaxLossStreak {r2['max_loss_streak']}x`, `MC {mc2['sh_dd50']:.1f}%`)"
         )
+
+    # BAGIAN 5: Audit Pasti SL Beruntun Terburuk & Kerugian Dolar (B0 vs B6, S1 & S2)
+    def pctile(vals, p):
+        if not vals:
+            return 0.0
+        sv = sorted(vals)
+        idx = max(0, min(len(sv) - 1, int(round((len(sv) - 1) * p))))
+        return sv[idx]
+
+    def list_months(s_ms, e_ms):
+        cur = datetime.fromtimestamp(s_ms / 1000.0, tz=timezone.utc)
+        end_dt = datetime.fromtimestamp(e_ms / 1000.0, tz=timezone.utc)
+        y, m = cur.year, cur.month
+        out_m = []
+        while (y, m) <= (end_dt.year, end_dt.month):
+            out_m.append(f"{y:04d}-{m:02d}")
+            m += 1
+            if m > 12:
+                m = 1
+                y += 1
+        return out_m
+
+    focus_labels = [
+        ("K10 Murni (B0)", BTC_VETO_CONFIGS[0][0]),
+        ("K10 + B6 (BTC 15m 0.75%)", BTC_VETO_CONFIGS[6][0]),
+    ]
+
+    lines.extend([
+        "",
+        "### 📉 BAGIAN 5: Audit Pasti SL/Rugi Beruntun Terburuk (`Max Consecutive Losses` — Kronologis Murni)",
+        "| Skenario & Mode | Rugi Beruntun Terburuk (Semua Loss) | Total Rugi Streak (`$` / `%`) | Periode Streak | SL Penuh Beruntun | MaxDD Puncak (`%` / `$`) | Worst Day (`%` / `$`) |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
+    ])
+    for short_name, full_lbl in focus_labels:
+        for mode_lbl, mp in [("S1 Realistis", s1_map), ("S2 Stress", s2_map)]:
+            rr = mp[full_lbl][0]
+            lines.append(
+                f"| **{short_name} · {mode_lbl}** | **`{rr['max_loss_streak']}x`** | "
+                f"`${rr['max_loss_usd']:+.2f}` ({fmt_rp(rr['max_loss_usd'])}) / `-{rr['max_loss_pct']:.1f}%` | "
+                f"`{rr['max_loss_period']}` | `{rr['max_sl_streak']}x` (`${rr['max_sl_usd']:+.2f}`) | "
+                f"`-{rr['max_dd']:.1f}%` (`-${rr['max_dd_usd']:.2f}` dr `${rr['max_dd_peak']:.0f}`) | "
+                f"`{rr['worst_day_pct']:+.1f}%` (`${rr['worst_day_usd']:+.2f}`) |"
+            )
+
+    # BAGIAN 6: Distribusi Bulanan 3 Bulan Pertama (Historis M1-M3 + Rolling Start Kapan Saja)
+    all_yms = list_months(start_ms, end_ms)
+    first3 = all_yms[:3]
+    lines.extend([
+        "",
+        "### 📅 BAGIAN 6A: Realisasi 3 Bulan Pertama Historis (Modal Awal `$60`, Tanpa Top-Up)",
+        "| Skenario & Mode | Bulan 1 (`" + (first3[0] if len(first3) > 0 else "-") + "`) | Bulan 2 (`" + (first3[1] if len(first3) > 1 else "-") + "`) | Bulan 3 (`" + (first3[2] if len(first3) > 2 else "-") + "`) | Total 3 Bln Pertama | Rata-Rata/Bln (3 Bln) |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: |",
+    ])
+    for short_name, full_lbl in focus_labels:
+        for mode_lbl, mp in [("S1 Realistis", s1_map), ("S2 Stress", s2_map)]:
+            ms_map = mp[full_lbl][0]["month_stats"]
+            cells = []
+            tot3 = 0.0
+            for ym in first3:
+                m = ms_map.get(ym, {"pnl": 0.0, "trd": 0, "win": 0, "wd": 0.0})
+                tot3 += m["pnl"]
+                wr_m = (m["win"] / m["trd"] * 100.0) if m["trd"] > 0 else 0.0
+                cells.append(f"`${m['pnl']:+.2f}` ({fmt_rp(m['pnl'])}, `{m['trd']}t/{wr_m:.0f}%`)")
+            while len(cells) < 3:
+                cells.append("-")
+            avg3 = tot3 / max(1, len(first3))
+            lines.append(
+                f"| **{short_name} · {mode_lbl}** | {cells[0]} | {cells[1]} | {cells[2]} | "
+                f"**`${tot3:+.2f}`** ({fmt_rp(tot3)}) | **`${avg3:+.2f}/bln`** ({fmt_rp(avg3)}) |"
+            )
+
+    lines.extend([
+        "",
+        "### 🎲 BAGIAN 6B: Distribusi 'Mulai di Bulan Mana Saja' — Rata-Rata Profit/Bln Selama 3 Bulan Pertama",
+        "*(Menghitung seluruh blok 3-bulanan bergeser sepanjang 730 hari dengan modal awal `$60` untuk melihat skenario terburuk, normal, hingga terbaik jika Anda mulai hari ini.)*",
+        "| Skenario & Mode | Blok 3-Bln Profit | Terburuk (Min/Bln) | Konservatif (P25/Bln) | Normal (Median/Bln) | Terbaik (Max/Bln) | Avg Trade/Hari Kerja |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
+    ])
+    workdays = max(1.0, SCAN_DAYS * (5.0 / 7.0))
+    for short_name, full_lbl in focus_labels:
+        cfg_obj = BTC_VETO_CONFIGS[0] if short_name.startswith("K10 Murni") else BTC_VETO_CONFIGS[6]
+        _, base_u, v5, v15, s15, adx_b, mte = cfg_obj
+        for mode_lbl, f_mult, slp in [("S1 Realistis", 1.0, 0.0002), ("S2 Stress", 2.0, 0.0005)]:
+            kw = dict(alt_base_usd=base_u, veto_5m=v5, veto_15m=v15, shock_15m=s15,
+                      adx_boost=adx_b, maker_time_exit=mte, fund_mult=f_mult, slippage_taker=slp)
+            day_ms = 86_400_000
+            win_90 = 90 * day_ms
+            step_30 = 30 * day_ms
+            roll3_avg_mo = []
+            cur_s = start_ms
+            while cur_s + win_90 <= end_ms:
+                rr3 = run_sim_btc_veto(signals, specs, cur_s, cur_s + win_90, **kw)
+                roll3_avg_mo.append((rr3["wealth"] - INIT_CAP) / 3.0)
+                cur_s += step_30
+            pos_cnt = sum(1 for x in roll3_avg_mo if x > 0)
+            tot_blk = len(roll3_avg_mo)
+            full_r = (s1_map if mode_lbl.startswith("S1") else s2_map)[full_lbl][0]
+            trd_day = full_r["tot"] / workdays
+            lines.append(
+                f"| **{short_name} · {mode_lbl}** | `{pos_cnt}/{tot_blk}` (`{pos_cnt/max(1,tot_blk)*100:.0f}%`) | "
+                f"`${min(roll3_avg_mo, default=0.0):+.2f}/bln` ({fmt_rp(min(roll3_avg_mo, default=0.0))}) | "
+                f"`${pctile(roll3_avg_mo, 0.25):+.2f}/bln` ({fmt_rp(pctile(roll3_avg_mo, 0.25))}) | "
+                f"**`${pctile(roll3_avg_mo, 0.50):+.2f}/bln`** ({fmt_rp(pctile(roll3_avg_mo, 0.50))}) | "
+                f"`${max(roll3_avg_mo, default=0.0):+.2f}/bln` ({fmt_rp(max(roll3_avg_mo, default=0.0))}) | "
+                f"`{trd_day:.2f} trd/hari` |"
+            )
 
     return "\n".join(lines)
 
