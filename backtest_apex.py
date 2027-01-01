@@ -1,28 +1,37 @@
 #!/usr/bin/env python3
 import os
+import io
+import csv
 import time
 import math
 import json
 import bisect
 import random
+import zipfile
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 
 # ==============================================================================
-# BACKTEST BYBIT V5 — KINETIC PULSE V2 (TP 1.00% vs TP 0.85% WR 88%)
+# BACKTEST UJI SILANG (CROSS-EXCHANGE): BINANCE REAL TAKER-BUY -> BYBIT V5 1M
 # (730 HARI 1-MENIT KRONOLOGIS MURNI · ZERO LOOK-AHEAD · PURE PYTHON 3.11)
 # ==============================================================================
-# Paradigma:
-#   Momentum-Aligned Wholesale Pullback Scaling pada 5 Jendela Likuiditas
-#   Institusional (02, 06, 15, 16, 23 UTC; Minggu libur), 8 Altcoin Likuid +
-#   BTCUSDT konfirmasi searah, Post-Only Maker Pullback 0.35%, 2-Lapis Ringan
-#   [1.0x, 1.5x] (bukan Martingale 6x), Time-Exit 12H, Per-Coin 24H SL Cooldown.
+# Tujuan Uji Silang:
+#   - Sinyal 15m (ret_1h, ret_4h, BTC ret_1h, dan Real TakerBuy CVD 1H) ditarik
+#     dari arsip publik `data.binance.vision` (bebas geo-block di GitHub Actions
+#     US runner, berisi kolom asli `taker_buy_quote_volume`).
+#   - Eksekusi 1-menit (Post-Only Maker Pullback, L2 scaling, SL-First, Anti
+#     Same-Minute TP, Time-Exit 12H), Funding Riil 8H, dan Contract Specs
+#     dijalankan 100% pada DATA ASLI BYBIT V5!
+#   - Disertakan pula Track Kontrol (`K0_PROXY` / `K1_PROXY`) memakai proksi
+#     signed-body Bybit pada rentang tanggal identik agar efek murni dari
+#     Real TakerBuy CVD terlihat langsung head-to-head.
 # ==============================================================================
 
 BYBIT_BASE = os.getenv("BYBIT_API_BASE", "https://api.bybit.com").rstrip("/")
 RELAY_SECRET = os.getenv("RELAY_SECRET", "").strip()
+BINANCE_VISION_BASE = os.getenv("BINANCE_VISION_BASE", "https://data.binance.vision").rstrip("/")
 SCAN_DAYS = int(os.getenv("SCAN_DAYS", "730"))
 MC_RUNS = int(os.getenv("MC_RUNS", "2000"))
 MAX_WORKERS = int(os.getenv("MAX_WORKERS", "8"))
@@ -37,38 +46,40 @@ BTC_SYMBOL = "BTCUSDT"
 INIT_CAP = 60.0
 FEE_MAKER_SIDE = 0.0002
 FEE_TAKER_SIDE = 0.00055
-LEVERAGE_KP = 15
+LEVERAGE_KP = 10          # Rem margin disiplin (identik dengan riset quant lab)
 MIN_ORDER_USD = 5.0
 
 # Parameter Inti Sinyal KINETIC PULSE V2
 ACTIVE_HOURS_UTC = {2, 6, 15, 16, 23}
 NO_SUNDAY = True
-R1H_MIN = 0.006          # >= 0.60% return 1H
-R4H_MIN = 0.012          # >= 1.20% return 4H
-BTC_R1H_MIN = 0.002      # >= 0.20% konfirmasi BTC 1H searah
-CVD_1H_MIN = 0.05        # >= 0.05 signed-volume flow 1H searah
-FUND_VETO = 0.0005       # Veto sisi pembayar >= 0.05%
+R1H_MIN = 0.006           # >= 0.60% return 1H
+R4H_MIN = 0.012           # >= 1.20% return 4H
+BTC_R1H_MIN = 0.002       # >= 0.20% konfirmasi BTC 1H searah
+CVD_1H_MIN = 0.05         # >= 0.05 Real TakerBuy CVD 1H searah
+FUND_VETO = 0.0005        # Veto sisi pembayar >= 0.05% (dari funding riil Bybit)
 ENTRY_TTL_MINS = 30
-STEP2_PCT = 0.009        # Jarak L2 = 0.90% dari L1
-TIME_EXIT_MINS = 720     # 12 Jam murni intraday
-SL_COOLDOWN_MINS = 1440  # 24 Jam cooldown per-koin setelah SL
+STEP2_PCT = 0.009         # Jarak L2 = 0.90% dari L1
+TIME_EXIT_MINS = 720      # 12 Jam murni intraday
+SL_COOLDOWN_MINS = 1440   # 24 Jam cooldown per-koin setelah SL
 MAX_SLOTS = 4
 
-# Matriks 12 Skenario KINETIC PULSE V2 (Flat, Plateau, Pure-1L, Mode A/B/A+/B+):
-# (label, lim_off, tp1, tpa, sl, layers, ratio, mode, scale_cap, cd_mins)
-KP_CONFIGS = [
-    ("K0. Flat $60 · TP 1.00% (Ratio 0.35 · Baseline)",       0.0035, 0.0100, 0.006500, 0.045, (1.0, 1.5), 0.35, "none",     1.0,  1440),
-    ("K1. Flat $60 · TP 0.85% (Ratio 0.35 · WR 88%)",         0.0035, 0.0085, 0.005525, 0.045, (1.0, 1.5), 0.35, "none",     1.0,  1440),
-    ("K2. Plateau · LimOff 0.25% · TP 1.00% (Flat)",          0.0025, 0.0100, 0.006500, 0.045, (1.0, 1.5), 0.35, "none",     1.0,  1440),
-    ("K3. Plateau · LimOff 0.45% · TP 1.00% (Flat)",          0.0045, 0.0100, 0.006500, 0.045, (1.0, 1.5), 0.35, "none",     1.0,  1440),
-    ("K4. Pure 1-Layer (Zero DCA) · TP 0.90% · SL 4.2%",      0.0045, 0.0090, 0.009000, 0.042, (1.5,),     0.35, "none",     1.0,  1440),
-    ("K5. Mode A (Hybrid 50/50 · Ratio 0.45) · TP 1.00%",     0.0035, 0.0100, 0.006500, 0.045, (1.0, 1.5), 0.45, "hybrid50", 10.0, 1440),
-    ("K6. Mode A (Hybrid 50/50 · Ratio 0.45) · TP 0.85%",     0.0035, 0.0085, 0.005525, 0.045, (1.0, 1.5), 0.45, "hybrid50", 10.0, 1440),
-    ("K7. Mode B (Full Compound · Ratio 0.45) · TP 1.00%",    0.0035, 0.0100, 0.006500, 0.045, (1.0, 1.5), 0.45, "full",     25.0, 1440),
-    ("K8. Mode B (Full Compound · Ratio 0.45) · TP 0.85%",    0.0035, 0.0085, 0.005525, 0.045, (1.0, 1.5), 0.45, "full",     25.0, 1440),
-    ("K9. Mode A+ (Hybrid 50/50 · Ratio 0.55) · TP 0.85%",    0.0035, 0.0085, 0.005525, 0.045, (1.0, 1.5), 0.55, "hybrid50", 10.0, 1440),
-    ("K10. Mode B+ (Full Compound · Ratio 0.55) · TP 0.85%",  0.0035, 0.0085, 0.005525, 0.045, (1.0, 1.5), 0.55, "full",     25.0, 1440),
-    ("K11. Mode B+ (Full Compound · Ratio 0.55) · TP 1.00%",  0.0035, 0.0100, 0.006500, 0.045, (1.0, 1.5), 0.55, "full",     25.0, 1440),
+# Matriks 14 Skenario: 2 Kontrol Proxy + 12 Cross-Exchange Real TakerBuy
+# (label, source_mode, lim_off, tp1, tpa, sl, layers, ratio, mode, scale_cap, cd_mins)
+CROSS_CONFIGS = [
+    ("C0. [KONTROL PROXY] Flat $60 · TP 1.00% (Ratio 0.35)",     "proxy", 0.0035, 0.0100, 0.006500, 0.045, (1.0, 1.5), 0.35, "none",     1.0,  1440),
+    ("C1. [KONTROL PROXY] Flat $60 · TP 0.85% (Ratio 0.35)",     "proxy", 0.0035, 0.0085, 0.005525, 0.045, (1.0, 1.5), 0.35, "none",     1.0,  1440),
+    ("X0. [CROSS TAKER] Flat $60 · TP 1.00% (Ratio 0.35)",       "cross", 0.0035, 0.0100, 0.006500, 0.045, (1.0, 1.5), 0.35, "none",     1.0,  1440),
+    ("X1. [CROSS TAKER] Flat $60 · TP 0.85% (Ratio 0.35 · WR88)","cross", 0.0035, 0.0085, 0.005525, 0.045, (1.0, 1.5), 0.35, "none",     1.0,  1440),
+    ("X2. [CROSS TAKER] Plateau · LimOff 0.25% · TP 1.00%",      "cross", 0.0025, 0.0100, 0.006500, 0.045, (1.0, 1.5), 0.35, "none",     1.0,  1440),
+    ("X3. [CROSS TAKER] Plateau · LimOff 0.45% · TP 1.00%",      "cross", 0.0045, 0.0100, 0.006500, 0.045, (1.0, 1.5), 0.35, "none",     1.0,  1440),
+    ("X4. [CROSS TAKER] Pure 1-Layer (Zero DCA) · TP 0.90%",     "cross", 0.0045, 0.0090, 0.009000, 0.042, (1.5,),     0.35, "none",     1.0,  1440),
+    ("X5. [CROSS TAKER] Mode A (Hybrid 50/50 · 0.45) TP 1.00%",  "cross", 0.0035, 0.0100, 0.006500, 0.045, (1.0, 1.5), 0.45, "hybrid50", 10.0, 1440),
+    ("X6. [CROSS TAKER] Mode A (Hybrid 50/50 · 0.45) TP 0.85%",  "cross", 0.0035, 0.0085, 0.005525, 0.045, (1.0, 1.5), 0.45, "hybrid50", 10.0, 1440),
+    ("X7. [CROSS TAKER] Mode B (Full Compound · 0.45) TP 1.00%", "cross", 0.0035, 0.0100, 0.006500, 0.045, (1.0, 1.5), 0.45, "full",     25.0, 1440),
+    ("X8. [CROSS TAKER] Mode B (Full Compound · 0.45) TP 0.85%", "cross", 0.0035, 0.0085, 0.005525, 0.045, (1.0, 1.5), 0.45, "full",     25.0, 1440),
+    ("X9. [CROSS TAKER] Mode A+ (Hybrid 50/50 · 0.55) TP 0.85%", "cross", 0.0035, 0.0085, 0.005525, 0.045, (1.0, 1.5), 0.55, "hybrid50", 10.0, 1440),
+    ("X10. [CROSS TAKER] Mode B+ (Full Comp · 0.55) TP 0.85%",   "cross", 0.0035, 0.0085, 0.005525, 0.045, (1.0, 1.5), 0.55, "full",     25.0, 1440),
+    ("X11. [CROSS TAKER] Mode B+ (Full Comp · 0.55) TP 1.00%",   "cross", 0.0035, 0.0100, 0.006500, 0.045, (1.0, 1.5), 0.55, "full",     25.0, 1440),
 ]
 
 
@@ -97,18 +108,18 @@ def round_step_ceil(val, step):
     return val if step <= 0 else math.ceil((val - 1e-12) / step) * step
 
 
-def _headers():
-    h = {"Accept": "application/json", "User-Agent": "KineticPulseV2Bybit/1.0"}
+def _bybit_headers():
+    h = {"Accept": "application/json", "User-Agent": "KineticPulseV2Cross/1.0"}
     if RELAY_SECRET:
         h["x-relay-secret"] = RELAY_SECRET
     return h
 
 
-def api_get(path, params=None):
+def bybit_get(path, params=None):
     qs = urllib.parse.urlencode(params or {})
     url = f"{BYBIT_BASE}{path}" + (f"?{qs}" if qs else "")
     for attempt in range(4):
-        req = urllib.request.Request(url, headers=_headers(), method="GET")
+        req = urllib.request.Request(url, headers=_bybit_headers(), method="GET")
         try:
             with urllib.request.urlopen(req, timeout=25) as resp:
                 j = json.loads(resp.read().decode())
@@ -116,13 +127,13 @@ def api_get(path, params=None):
                     return j.get("result", {})
         except Exception as e:
             if attempt == 3:
-                print(f"⚠️ Gagal GET {path}: {e}")
+                print(f"⚠️ Gagal GET Bybit {path}: {e}")
             time.sleep(0.5 * (attempt + 1))
     return {}
 
 
-def fetch_specs(symbols):
-    res = api_get("/v5/market/instruments-info", {"category": "linear", "limit": 1000})
+def fetch_bybit_specs(symbols):
+    res = bybit_get("/v5/market/instruments-info", {"category": "linear", "limit": 1000})
     specs = {}
     sym_set = set(symbols)
     for item in res.get("list", []):
@@ -139,12 +150,12 @@ def fetch_specs(symbols):
     return specs
 
 
-def fetch_funding_history(symbol, start_ms, end_ms):
+def fetch_bybit_funding_history(symbol, start_ms, end_ms):
     rows = {}
     cur_end = end_ms
     max_pages = int((end_ms - start_ms) / (200 * 8 * 3_600_000)) + 15
     for _ in range(max_pages):
-        res = api_get("/v5/market/funding/history", {
+        res = bybit_get("/v5/market/funding/history", {
             "category": "linear", "symbol": symbol,
             "limit": 200, "endTime": cur_end,
         })
@@ -167,42 +178,8 @@ def fetch_funding_history(symbol, start_ms, end_ms):
     return {"ts": [x[0] for x in sorted_items], "rate": [x[1] for x in sorted_items]}
 
 
-def fetch_15m_klines(symbol, start_ms, end_ms):
-    """Tarik candle 15m termasuk turnover (r[6]) untuk estimasi order-flow CVD 1H."""
-    all_rows = {}
-    cur_end = end_ms
-    max_pages = int((end_ms - start_ms) / (1000 * 900_000)) + 8
-    for _ in range(max_pages):
-        res = api_get("/v5/market/kline", {
-            "category": "linear", "symbol": symbol,
-            "interval": "15", "limit": 1000, "end": cur_end,
-        })
-        raw = res.get("list", [])
-        if not raw:
-            break
-        oldest = None
-        for r in raw:
-            ts = int(r[0])
-            if ts >= start_ms:
-                # [startTime, open, high, low, close, volume, turnover]
-                qv = float(r[6]) if len(r) > 6 else float(r[5]) * float(r[4])
-                all_rows[ts] = (ts, float(r[1]), float(r[2]), float(r[3]), float(r[4]), qv)
-            if oldest is None or ts < oldest:
-                oldest = ts
-        if oldest is None or oldest <= start_ms:
-            break
-        cur_end = oldest - 1
-        time.sleep(0.02)
-    rows = sorted(all_rows.values(), key=lambda x: x[0])
-    return {
-        "t": [x[0] for x in rows], "o": [x[1] for x in rows],
-        "h": [x[2] for x in rows], "l": [x[3] for x in rows],
-        "c": [x[4] for x in rows], "qv": [x[5] for x in rows],
-    }
-
-
-def fetch_1m_block(symbol, block_start_ms, block_end_ms):
-    res = api_get("/v5/market/kline", {
+def fetch_bybit_1m_block(symbol, block_start_ms, block_end_ms):
+    res = bybit_get("/v5/market/kline", {
         "category": "linear", "symbol": symbol,
         "interval": "1", "limit": 1000,
         "start": block_start_ms, "end": block_end_ms,
@@ -215,6 +192,119 @@ def fetch_1m_block(symbol, block_start_ms, block_end_ms):
             bars[ts] = (float(r[1]), float(r[2]), float(r[3]), float(r[4]))
     time.sleep(0.025)
     return bars
+
+
+def _download_zip_rows(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "KineticPulseV2Cross/1.0"})
+    for att in range(3):
+        try:
+            with urllib.request.urlopen(req, timeout=25) as resp:
+                raw = resp.read()
+            with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+                name = zf.namelist()[0]
+                text = zf.read(name).decode("utf-8", errors="ignore")
+            out = []
+            for row in csv.reader(io.StringIO(text)):
+                if not row or not row[0].isdigit():
+                    continue
+                # Binance UM kline CSV:
+                # 0:open_time, 1:open, 2:high, 3:low, 4:close, 5:vol, 6:close_time,
+                # 7:quote_vol, 8:count, 9:taker_buy_vol, 10:taker_buy_quote_vol
+                out.append((
+                    int(row[0]),
+                    float(row[1]), float(row[2]), float(row[3]), float(row[4]),
+                    float(row[7]), float(row[10]),
+                ))
+            return out
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return None
+            time.sleep(0.4 * (att + 1))
+        except Exception:
+            time.sleep(0.4 * (att + 1))
+    return None
+
+
+def fetch_binance_vision_15m(symbol, start_ms, end_ms):
+    """Tarik 15m kline + Real taker_buy_quote_volume dari data.binance.vision (bebas geo-block US)."""
+    dt_s = datetime.fromtimestamp(start_ms / 1000.0, tz=timezone.utc).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    dt_e = datetime.fromtimestamp(end_ms / 1000.0, tz=timezone.utc)
+
+    months = []
+    cur = dt_s
+    while (cur.year, cur.month) <= (dt_e.year, dt_e.month):
+        months.append((cur.year, cur.month))
+        if cur.month == 12:
+            cur = cur.replace(year=cur.year + 1, month=1)
+        else:
+            cur = cur.replace(month=cur.month + 1)
+
+    all_rows = {}
+    missing_months = []
+    for y, m in months:
+        url = f"{BINANCE_VISION_BASE}/data/futures/um/monthly/klines/{symbol}/15m/{symbol}-15m-{y:04d}-{m:02d}.zip"
+        rows = _download_zip_rows(url)
+        if rows is None:
+            missing_months.append((y, m))
+        else:
+            for r in rows:
+                if start_ms <= r[0] <= end_ms:
+                    all_rows[r[0]] = r
+
+    # Fallback harian untuk bulan berjalan yang zip bulanannya belum terbit
+    for y, m in missing_months:
+        d_cur = datetime(y, m, 1, tzinfo=timezone.utc)
+        d_lim = min(dt_e, (d_cur.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1))
+        while d_cur <= d_lim:
+            ds = d_cur.strftime("%Y-%m-%d")
+            url = f"{BINANCE_VISION_BASE}/data/futures/um/daily/klines/{symbol}/15m/{symbol}-15m-{ds}.zip"
+            rows = _download_zip_rows(url)
+            if rows:
+                for r in rows:
+                    if start_ms <= r[0] <= end_ms:
+                        all_rows[r[0]] = r
+            d_cur += timedelta(days=1)
+
+    sorted_rows = sorted(all_rows.values(), key=lambda x: x[0])
+    return {
+        "t": [x[0] for x in sorted_rows],
+        "o": [x[1] for x in sorted_rows],
+        "h": [x[2] for x in sorted_rows],
+        "l": [x[3] for x in sorted_rows],
+        "c": [x[4] for x in sorted_rows],
+        "qv": [x[5] for x in sorted_rows],
+        "tb_qv": [x[6] for x in sorted_rows],
+    }
+
+
+def prepare_binance_features(kl):
+    """Hitung fitur 15m strictly closed: ret_1h, ret_4h, real_cvd_1h (takerBuy), dan proxy_cvd_1h."""
+    t, o, h, l, c, qv, tb = kl["t"], kl["o"], kl["h"], kl["l"], kl["c"], kl["qv"], kl["tb_qv"]
+    n = len(t)
+    ret1h = [0.0] * n
+    ret4h = [0.0] * n
+    real_d = [2.0 * tb[i] - qv[i] for i in range(n)]
+    prox_d = [
+        (qv[i] * ((c[i] - o[i]) / (h[i] - l[i]))) if (h[i] - l[i]) > 1e-12 else 0.0
+        for i in range(n)
+    ]
+    real_cvd1h = [0.0] * n
+    prox_cvd1h = [0.0] * n
+
+    for i in range(n):
+        if i >= 4 and c[i - 4] > 0:
+            ret1h[i] = (c[i] - c[i - 4]) / c[i - 4]
+            q_sum = qv[i - 3] + qv[i - 2] + qv[i - 1] + qv[i]
+            if q_sum > 1.0:
+                real_cvd1h[i] = (real_d[i - 3] + real_d[i - 2] + real_d[i - 1] + real_d[i]) / q_sum
+                prox_cvd1h[i] = (prox_d[i - 3] + prox_d[i - 2] + prox_d[i - 1] + prox_d[i]) / q_sum
+        if i >= 16 and c[i - 16] > 0:
+            ret4h[i] = (c[i] - c[i - 16]) / c[i - 16]
+    return {
+        "t": t, "c": c,
+        "ret_1h": ret1h, "ret_4h": ret4h,
+        "real_cvd_1h": real_cvd1h, "prox_cvd_1h": prox_cvd1h,
+    }
 
 
 def get_last_settled_funding(fund_series, decision_ts_ms):
@@ -242,28 +332,6 @@ def calc_real_funding_cost_pct(fund_series, entry_ts_ms, exit_ts_ms, direction):
     return total_rate
 
 
-def prepare_symbol_features(kl):
-    """Hitung fitur 15m strictly closed (ret_1h, ret_4h, cvd_1h)."""
-    t, o, h, l, c, qv = kl["t"], kl["o"], kl["h"], kl["l"], kl["c"], kl["qv"]
-    n = len(t)
-    ret1h = [0.0] * n
-    ret4h = [0.0] * n
-    cvd_usd = [0.0] * n
-    cvd1h = [0.0] * n
-    for i in range(n):
-        rng = h[i] - l[i]
-        # Signed-body order-flow proxy pada candle 15m yang sudah tutup
-        cvd_usd[i] = qv[i] * ((c[i] - o[i]) / rng) if rng > 1e-12 else 0.0
-        if i >= 4 and c[i - 4] > 0:
-            ret1h[i] = (c[i] - c[i - 4]) / c[i - 4]
-            q_sum = qv[i - 3] + qv[i - 2] + qv[i - 1] + qv[i]
-            d_sum = cvd_usd[i - 3] + cvd_usd[i - 2] + cvd_usd[i - 1] + cvd_usd[i]
-            cvd1h[i] = (d_sum / q_sum) if q_sum > 1.0 else 0.0
-        if i >= 16 and c[i - 16] > 0:
-            ret4h[i] = (c[i] - c[i - 16]) / c[i - 16]
-    return {"t": t, "c": c, "ret_1h": ret1h, "ret_4h": ret4h, "cvd_1h": cvd1h}
-
-
 def merge_1m_windows(windows, max_span_ms=980 * 60_000):
     if not windows:
         return []
@@ -280,19 +348,22 @@ def merge_1m_windows(windows, max_span_ms=980 * 60_000):
     return blocks
 
 
-def extract_kp_candidates_and_1m(features_by_sym, btc_feat, funding_by_sym, start_ms, end_ms):
-    """Kumpulkan seluruh kandidat sinyal KINETIC PULSE V2 + tarik blok 1-menit paralel."""
+def extract_dual_candidates_and_bybit_1m(features_by_sym, btc_feat, bybit_funding_by_sym, start_ms, end_ms):
+    """Kumpulkan kandidat Cross (Real TakerBuy) & Kontrol (Proxy), lalu tarik 1m asli Bybit sekali saja."""
     btc_t_map = {ts: idx for idx, ts in enumerate(btc_feat["t"])}
-    cands = []
+    cands_cross, cands_proxy = [], []
     all_blocks = []
 
     for sym, f in features_by_sym.items():
-        t, c, r1h, r4h, cvd1h = f["t"], f["c"], f["ret_1h"], f["ret_4h"], f["cvd_1h"]
-        fser = funding_by_sym.get(sym, {"ts": [], "rate": []})
+        t, c = f["t"], f["c"]
+        r1h, r4h = f["ret_1h"], f["ret_4h"]
+        rcvd, pcvd = f["real_cvd_1h"], f["prox_cvd_1h"]
+        fser = bybit_funding_by_sym.get(sym, {"ts": [], "rate": []})
         wins = []
+
         for i in range(20, len(t) - 55):
             ts_bar = t[i]
-            sig_close_ms = ts_bar + 900_000  # Keputusan tepat saat candle 15m tutup
+            sig_close_ms = ts_bar + 900_000
             if sig_close_ms < start_ms - 86_400_000 or sig_close_ms > end_ms:
                 continue
 
@@ -308,52 +379,61 @@ def extract_kp_candidates_and_1m(features_by_sym, btc_feat, funding_by_sym, star
             br1h = btc_feat["ret_1h"][bi]
             last_fr = get_last_settled_funding(fser, sig_close_ms)
 
-            direction = None
-            if r1h[i] >= R1H_MIN and r4h[i] >= R4H_MIN and br1h >= BTC_R1H_MIN and cvd1h[i] >= CVD_1H_MIN and last_fr < FUND_VETO:
-                direction = "LONG"
-            elif r1h[i] <= -R1H_MIN and r4h[i] <= -R4H_MIN and br1h <= -BTC_R1H_MIN and cvd1h[i] <= -CVD_1H_MIN and last_fr > -FUND_VETO:
-                direction = "SHORT"
-            if not direction:
+            base_long = (r1h[i] >= R1H_MIN and r4h[i] >= R4H_MIN and br1h >= BTC_R1H_MIN and last_fr < FUND_VETO)
+            base_short = (r1h[i] <= -R1H_MIN and r4h[i] <= -R4H_MIN and br1h <= -BTC_R1H_MIN and last_fr > -FUND_VETO)
+            if not (base_long or base_short):
                 continue
 
-            cands.append({
-                "sym": sym,
-                "dir": direction,
-                "sig_close_ms": sig_close_ms,
-                "c15": c[i],
-                "last_fr": last_fr,
-            })
-            wins.append((sig_close_ms, sig_close_ms + (ENTRY_TTL_MINS + TIME_EXIT_MINS + 10) * 60_000))
+            added_any = False
+            if base_long and rcvd[i] >= CVD_1H_MIN:
+                cands_cross.append({"sym": sym, "dir": "LONG", "sig_close_ms": sig_close_ms, "c15": c[i]})
+                added_any = True
+            elif base_short and rcvd[i] <= -CVD_1H_MIN:
+                cands_cross.append({"sym": sym, "dir": "SHORT", "sig_close_ms": sig_close_ms, "c15": c[i]})
+                added_any = True
+
+            if base_long and pcvd[i] >= CVD_1H_MIN:
+                cands_proxy.append({"sym": sym, "dir": "LONG", "sig_close_ms": sig_close_ms, "c15": c[i]})
+                added_any = True
+            elif base_short and pcvd[i] <= -CVD_1H_MIN:
+                cands_proxy.append({"sym": sym, "dir": "SHORT", "sig_close_ms": sig_close_ms, "c15": c[i]})
+                added_any = True
+
+            if added_any:
+                wins.append((sig_close_ms, sig_close_ms + (ENTRY_TTL_MINS + TIME_EXIT_MINS + 10) * 60_000))
 
         for bs, be in merge_1m_windows(wins):
             all_blocks.append((sym, bs, be))
 
     bars_1m_by_sym = {sym: {} for sym in features_by_sym.keys()}
-    print(f"  ⏱️ Tarik cepat {len(all_blocks)} blok 1-menit (P8 KINETIC PULSE V2, {MAX_WORKERS} worker)...")
+    print(f"  ⏱️ Tarik cepat {len(all_blocks)} blok 1-menit ASLI BYBIT V5 ({MAX_WORKERS} worker)...")
     done = 0
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
-        futs = {ex.submit(fetch_1m_block, sym, bs, be): sym for sym, bs, be in all_blocks}
+        futs = {ex.submit(fetch_bybit_1m_block, sym, bs, be): sym for sym, bs, be in all_blocks}
         for fut in as_completed(futs):
             sym = futs[fut]
             try:
                 bars_1m_by_sym[sym].update(fut.result())
             except Exception as e:
-                print(f"  ⚠️ Error blok 1m {sym}: {e}")
+                print(f"  ⚠️ Error blok 1m Bybit {sym}: {e}")
             done += 1
             if done % 250 == 0 or done == len(all_blocks):
-                print(f"     ... progres 1m: {done}/{len(all_blocks)} blok selesai")
+                print(f"     ... progres 1m Bybit: {done}/{len(all_blocks)} blok selesai")
 
-    cands.sort(key=lambda x: (x["sig_close_ms"], x["sym"]))
-    return cands, bars_1m_by_sym
+    cands_cross.sort(key=lambda x: (x["sig_close_ms"], x["sym"]))
+    cands_proxy.sort(key=lambda x: (x["sig_close_ms"], x["sym"]))
+    return cands_cross, cands_proxy, bars_1m_by_sym
 
 
-def simulate_kp_trade_1m(cand, bars_1m, fund_series, lim_off, tp1, tpa, sl, layers):
-    """SOP Aturan 2, 4, 5: Limit-Cross Fill, Anti Same-Minute TP, SL-First Konservatif, Real Funding."""
+def simulate_kp_trade_1m_bybit(cand, bars_1m, fund_series, lim_off, tp1, tpa, sl, layers):
+    """SOP Aturan 2, 4, 5: Limit-Cross Fill pada harga 1m Bybit asli, Anti Same-Minute TP, SL-First, Funding Riil Bybit."""
     is_long = (cand["dir"] == "LONG")
     sig_ms = cand["sig_close_ms"]
-    l1_px = cand["c15"] * (1.0 - lim_off) if is_long else cand["c15"] * (1.0 + lim_off)
+    # Jangkar limit memakai open menit pertama Bybit (atau c15 Binance jika bar pertama belum tersedia)
+    b_sig = bars_1m.get(sig_ms)
+    anchor_px = b_sig[0] if b_sig else cand["c15"]
+    l1_px = anchor_px * (1.0 - lim_off) if is_long else anchor_px * (1.0 + lim_off)
 
-    # 1. Tunggu fill Post-Only Maker dalam TTL 30 menit (strict cross!)
     entry_ts = None
     for m in range(ENTRY_TTL_MINS):
         ts = sig_ms + m * 60_000
@@ -380,7 +460,6 @@ def simulate_kp_trade_1m(cand, bars_1m, fund_series, lim_off, tp1, tpa, sl, laye
     exit_fee, taker_sides = FEE_TAKER_SIDE, 1.0
     reason = "TIME"
 
-    # Cek SL konservatif di menit fill (TP DILARANG di menit fill!)
     b0 = bars_1m.get(entry_ts)
     if b0 and ((is_long and b0[2] <= sl_px) or ((not is_long) and b0[1] >= sl_px)):
         exit_ts, exit_px = entry_ts, sl_px
@@ -395,7 +474,6 @@ def simulate_kp_trade_1m(cand, bars_1m, fund_series, lim_off, tp1, tpa, sl, laye
             last_close = cl
             added_this_min = False
 
-            # Cek L2 Maker strict cross
             if filled < n_layers:
                 hit_l2 = (op >= l2_px and lo < l2_px) if is_long else (op <= l2_px and hi > l2_px)
                 if hit_l2:
@@ -405,14 +483,12 @@ def simulate_kp_trade_1m(cand, bars_1m, fund_series, lim_off, tp1, tpa, sl, laye
                     filled = 2
                     added_this_min = True
 
-            # Urutan SL-First Konservatif intra-bar
             if (lo <= sl_px) if is_long else (hi >= sl_px):
                 exit_ts = ts
                 exit_px = min(op, sl_px) if is_long else max(op, sl_px)
                 exit_fee, taker_sides, reason = FEE_TAKER_SIDE, 1.0, "SL"
                 break
 
-            # Anti Same-Minute TP (strict cross untuk Maker TP)
             if not added_this_min:
                 avg_e = tot_cost / tot_units
                 tp_pct = tp1 if filled == 1 else tpa
@@ -440,14 +516,13 @@ def simulate_kp_trade_1m(cand, bars_1m, fund_series, lim_off, tp1, tpa, sl, laye
     }
 
 
-def precompute_outcomes(cands, bars_1m_by_sym, funding_by_sym, unique_exit_keys):
-    """Prekomputasi simulasi 1m per kombinasi (lim_off, tp1, tpa, sl, layers) agar multi-skenario super cepat."""
+def precompute_outcomes(cands_by_src, bars_1m_by_sym, funding_by_sym, unique_keys):
     cache = {}
-    for key in unique_exit_keys:
-        lim_off, tp1, tpa, sl, layers = key
+    for key in unique_keys:
+        src, lim_off, tp1, tpa, sl, layers = key
         out_list = []
-        for c in cands:
-            res = simulate_kp_trade_1m(
+        for c in cands_by_src[src]:
+            res = simulate_kp_trade_1m_bybit(
                 c, bars_1m_by_sym.get(c["sym"], {}),
                 funding_by_sym.get(c["sym"], {"ts": [], "rate": []}),
                 lim_off, tp1, tpa, sl, layers,
@@ -462,7 +537,6 @@ def precompute_outcomes(cands, bars_1m_by_sym, funding_by_sym, unique_exit_keys)
 def run_sim_kp(precomp_trades, specs, start_ms, end_ms,
                ratio=0.35, mode="none", scale_cap=1.0, cd_mins=1440,
                fund_mult=1.0, slippage_taker=0.0002):
-    """SOP Aturan 1 & 6: Settlement Kronologis Murni (exit_ts <= cur_ts) + Dynamic Down-Scale + TWRR MaxDD."""
     eq = INIT_CAP
     base_cap = INIT_CAP
     vault = 0.0
@@ -505,7 +579,6 @@ def run_sim_kp(precomp_trades, specs, start_ms, end_ms,
             fr = max(-0.95, pnl_usd / eq_before)
             ret_fracs.append(fr)
 
-            # TWRR NAV & Drawdown (bebas distorsi WD!)
             twrr_nav *= max(0.0, 1.0 + fr)
             if twrr_nav > twrr_peak:
                 twrr_peak = twrr_nav
@@ -559,7 +632,6 @@ def run_sim_kp(precomp_trades, specs, start_ms, end_ms,
                 else:
                     cur_sl_streak, cur_sl_usd = 0, 0.0
 
-            # Akuntansi Compounding & WD strictly pada exit_ts (Aturan 1)
             if mode == "hybrid50":
                 while eq - base_cap >= 10.0:
                     eq -= 5.0
@@ -590,7 +662,6 @@ def run_sim_kp(precomp_trades, specs, start_ms, end_ms,
         if sym_sl_cd.get(sym, 0) > ts:
             continue
 
-        # Dynamic Down-Scale (Aturan 6)
         eff_cap = min(base_cap, eq)
         target_notional = eff_cap * ratio
         sp = specs.get(sym, {"min_qty": 0.001, "qty_step": 0.001, "min_notional": MIN_ORDER_USD, "max_lev": 50})
@@ -683,8 +754,8 @@ def run_mc(ret_fracs, n_runs=2000, seed=42):
 
 
 def eval_row(cfg, cache, specs, start_ms, mid_ms, end_ms, fund_mult=1.0, slip=0.0002, prefix=""):
-    lbl, lim_off, tp1, tpa, sl, layers, ratio, mode, scap, cd_m = cfg
-    key = (lim_off, tp1, tpa, sl, layers)
+    lbl, src, lim_off, tp1, tpa, sl, layers, ratio, mode, scap, cd_m = cfg
+    key = (src, lim_off, tp1, tpa, sl, layers)
     pre = cache[key]
     day_ms = 86_400_000
     roll_win = 90 if SCAN_DAYS >= 365 else 60
@@ -731,54 +802,55 @@ def eval_row(cfg, cache, specs, start_ms, mid_ms, end_ms, fund_mult=1.0, slip=0.
 def build_report(cache, specs, start_ms, end_ms):
     mid_ms = start_ms + (end_ms - start_ms) // 2
     hdr = (
-        "| Skenario `KINETIC PULSE V2` (`P8 · 02/06/15/16/23 UTC`, Modal `$60`) | Thn 1 / Thn 2 | Avg Profit/Bln (`Rp`) | "
+        "| Skenario `UJI SILANG (Binance Real TakerBuy → Bybit 1m)` | Thn 1 / Thn 2 | Avg Profit/Bln (`Rp`) | "
         "WD + Equity → Total Wealth | Trd | WR / PF / TWRR MaxDD | Worst Day | "
         "Roll 12x90H (`Pos / WorstDD`) | MC 2000x (`Prob / DD>=50%`) | Verdict |"
     )
     sep = "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |"
 
     lines = [
-        f"## ⚡ BACKTEST BYBIT V5 — `KINETIC PULSE V2` ({SCAN_DAYS} HARI 1-MENIT KRONOLOGIS MURNI)",
-        f"- **Rentang Data:** `{fmt_date(start_ms)}` s/d `{fmt_date(end_ms)}` | **Kurs:** `Rp {FX_IDR:,.0f}/USD` | **Settlement:** 100% `exit_ts <= ts`.",
-        f"- **Spesifikasi Inti:** `P8` + `BTCUSDT` searah, `02/06/15/16/23 UTC` (Minggu libur), Post-Only Maker Pullback `0.35%`, 2-Lapis `[1.0x, 1.5x]` (step `0.9%`), `Time-Exit 12H`, `SL Cooldown 24H`.",
+        f"## 🔀 BACKTEST UJI SILANG — `BINANCE REAL TAKER-BUY → BYBIT V5 1M` ({SCAN_DAYS} HARI)",
+        f"- **Rentang Data:** `{fmt_date(start_ms)}` s/d `{fmt_date(end_ms)}` | **Kurs:** `Rp {FX_IDR:,.0f}/USD` | **Leverage Cap:** `{LEVERAGE_KP}x` | **Settlement:** 100% `exit_ts <= ts`.",
+        f"- **Arsitektur Uji Silang:** Sinyal 15m (`ret_1h`, `ret_4h`, `BTC ret_1h`, `Real TakerBuy CVD 1H`) dari `data.binance.vision`; Eksekusi 1-menit, Contract Specs & Funding Riil 8H **100% dari Bybit V5**.",
         "",
-        "### 💎 BAGIAN 1: S1 Realistis (Funding Riil Bybit + Slip `0.02%`) — 12 Skenario",
+        "### 💎 BAGIAN 1: S1 Realistis (Funding Riil Bybit + Slip `0.02%`) — Kontrol Proxy vs Cross TakerBuy",
         hdr, sep,
     ]
 
     s1_map = {}
-    for cfg in KP_CONFIGS:
+    for cfg in CROSS_CONFIGS:
         row, r, mc, ok = eval_row(cfg, cache, specs, start_ms, mid_ms, end_ms, 1.0, 0.0002)
         lines.append(row)
         s1_map[cfg[0]] = (r, mc, ok)
 
     lines.extend([
         "",
-        "### 🔥 BAGIAN 2: Stress-Test S2 (Funding Bayar 2× + Slip `0.05%`) — Seluruh 12 Skenario",
+        "### 🔥 BAGIAN 2: Stress-Test S2 (Funding Bayar 2× + Slip `0.05%`) — Seluruh 14 Skenario",
         hdr, sep,
     ])
     s2_map = {}
-    for cfg in KP_CONFIGS:
+    for cfg in CROSS_CONFIGS:
         row2, r2, mc2, ok2 = eval_row(cfg, cache, specs, start_ms, mid_ms, end_ms, 2.0, 0.0005, prefix="[S2] ")
         lines.append(row2)
         s2_map[cfg[0]] = (r2, mc2, ok2)
 
-    # BAGIAN 3: Walk-Forward 6 Blok Kronologis (K0 TP 1.00% vs K1 TP 0.85%, S2 Stress)
+    # BAGIAN 3: Walk-Forward 6 Blok (Kontrol Proxy C0 vs Cross X0 TP 1.00% vs Cross X1 TP 0.85%, S2)
     lines.extend([
         "",
-        "### 🧭 BAGIAN 3: Walk-Forward 6 Blok Kronologis (`K0 TP 1.00%` vs `K1 TP 0.85%` · S2 Stress)",
-        "| Blok Kronologis | `K0 TP 1.00%` (Trd / WR / PF / Ret) | `K1 TP 0.85%` (Trd / WR / PF / Ret) |",
-        "| :--- | :---: | :---: |",
+        "### 🧭 BAGIAN 3: Walk-Forward 6 Blok Kronologis (`C0 Proxy` vs `X0 Cross TP 1.00%` vs `X1 Cross TP 0.85%` · S2)",
+        "| Blok Kronologis | `C0 Proxy TP 1.00%` (Trd / PF / Ret) | `X0 Cross TP 1.00%` (Trd / WR / PF / Ret) | `X1 Cross TP 0.85%` (Trd / WR / PF / Ret) |",
+        "| :--- | :---: | :---: | :---: |",
     ])
-    r_k0 = s2_map[KP_CONFIGS[0][0]][0]["closed_meta"]
-    r_k1 = s2_map[KP_CONFIGS[1][0]][0]["closed_meta"]
+    m_c0 = s2_map[CROSS_CONFIGS[0][0]][0]["closed_meta"]
+    m_x0 = s2_map[CROSS_CONFIGS[2][0]][0]["closed_meta"]
+    m_x1 = s2_map[CROSS_CONFIGS[3][0]][0]["closed_meta"]
     span6 = max(1, (end_ms - start_ms) // 6)
-    wf0_p, wf1_p = 0, 0
+    wf_pos = [0, 0, 0]
     for b in range(6):
         bs = start_ms + b * span6
         be = start_ms + (b + 1) * span6 if b < 5 else end_ms + 1
         cells = []
-        for idx_r, meta in enumerate([r_k0, r_k1]):
+        for idx_r, meta in enumerate([m_c0, m_x0, m_x1]):
             sub = [x for x in meta if bs <= x["exit_ts"] < be]
             n = len(sub)
             wr = (sum(1 for x in sub if x["pnl"] > 0) / n * 100.0) if n > 0 else 0.0
@@ -790,17 +862,17 @@ def build_report(cache, specs, start_ms, end_ms):
                 nav *= max(0.0, 1.0 + x["fr"])
             ret = (nav - 1.0) * 100.0
             if ret > 0:
-                if idx_r == 0:
-                    wf0_p += 1
-                else:
-                    wf1_p += 1
-            cells.append(f"`{n}`t / `{wr:.1f}%` / PF `{pf:.2f}` / **`{ret:+.1f}%`**")
-        lines.append(f"| Blok {b + 1}/6 (`{fmt_date(bs)}`..`{fmt_date(be - 1)}`) | {cells[0]} | {cells[1]} |")
-    lines.append(f"- **Walk-Forward Positif (S2):** `K0 TP 1.00%` = **`{wf0_p}/6`** | `K1 TP 0.85%` = **`{wf1_p}/6`**")
+                wf_pos[idx_r] += 1
+            if idx_r == 0:
+                cells.append(f"`{n}`t / PF `{pf:.2f}` / **`{ret:+.1f}%`**")
+            else:
+                cells.append(f"`{n}`t / `{wr:.1f}%` / PF `{pf:.2f}` / **`{ret:+.1f}%`**")
+        lines.append(f"| Blok {b + 1}/6 (`{fmt_date(bs)}`..`{fmt_date(be - 1)}`) | {cells[0]} | {cells[1]} | {cells[2]} |")
+    lines.append(f"- **Walk-Forward Positif (S2):** `C0 Proxy` = **`{wf_pos[0]}/6`** | `X0 Cross TP 1.00%` = **`{wf_pos[1]}/6`** | `X1 Cross TP 0.85%` = **`{wf_pos[2]}/6`**")
 
     # BAGIAN 4: Rekap Pemenang GO S1 & S2
     winners = []
-    for cfg in KP_CONFIGS:
+    for cfg in CROSS_CONFIGS:
         lbl = cfg[0]
         if s1_map[lbl][2] and s2_map[lbl][2]:
             r1, mc1, _ = s1_map[lbl]
@@ -809,6 +881,8 @@ def build_report(cache, specs, start_ms, end_ms):
     winners.sort(reverse=True)
 
     lines.extend(["", "### 🏆 BAGIAN 4: Rekap Kandidat Lulus `✅ GO` di S1 & S2 (Diurutkan Profit Stress S2)"])
+    if not winners:
+        lines.append("- *(Belum ada skenario yang lulus `✅ GO` penuh di kedua rezim S1 & S2.)*")
     for _, lbl, r1, r2, mc1, mc2 in winners:
         lines.append(
             f"- ✅ **`{lbl}`** → S1 `${r1['avg_usd_mo']:+.2f}/bln` ({fmt_rp(r1['avg_usd_mo'])}, `WR {r1['wr']:.1f}%`, `PF {r1['pf']:.2f}`, `DD -{r1['max_dd']:.1f}%`, `MC DD50 {mc1['sh_dd50']:.1f}%`) | "
@@ -817,13 +891,13 @@ def build_report(cache, specs, start_ms, end_ms):
 
     # BAGIAN 5: Audit Pasti SL/Rugi Beruntun Terburuk
     focus_cfgs = [
-        ("K5 Mode A · TP 1.00%", KP_CONFIGS[5]),
-        ("K7 Mode B · TP 1.00%", KP_CONFIGS[7]),
-        ("K10 Mode B+ · TP 0.85%", KP_CONFIGS[10]),
+        ("X5 Mode A · TP 1.00%", CROSS_CONFIGS[7]),
+        ("X7 Mode B · TP 1.00%", CROSS_CONFIGS[9]),
+        ("X10 Mode B+ · TP 0.85%", CROSS_CONFIGS[12]),
     ]
     lines.extend([
         "",
-        "### 📉 BAGIAN 5: Audit Pasti SL/Rugi Beruntun Terburuk (`Max Consecutive Losses` — Kronologis Murni)",
+        "### 📉 BAGIAN 5: Audit Pasti SL/Rugi Beruntun Terburuk (`Max Consecutive Losses` — Cross-Exchange)",
         "| Skenario & Mode | Rugi Beruntun Terburuk | Total Rugi Streak (`$` / `%`) | Periode Streak | SL Penuh Beruntun | TWRR MaxDD | Worst Day (`%` / `$`) |",
         "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
     ])
@@ -837,7 +911,7 @@ def build_report(cache, specs, start_ms, end_ms):
                 f"`-{rr['max_dd']:.1f}%` | `{rr['worst_day_pct']:+.1f}%` (`${rr['worst_day_usd']:+.2f}`) |"
             )
 
-    # BAGIAN 6: Distribusi 3 Bulan Pertama & Rolling Start Kapan Saja
+    # BAGIAN 6: Distribusi 3 Bulan Pertama
     def pctile(vals, p):
         if not vals:
             return 0.0
@@ -852,8 +926,8 @@ def build_report(cache, specs, start_ms, end_ms):
     ])
     active_days = max(1.0, SCAN_DAYS * (6.0 / 7.0))
     for short_name, cfg in focus_cfgs:
-        _, lim_off, tp1, tpa, sl, layers, ratio, mode, scap, cd_m = cfg
-        pre = cache[(lim_off, tp1, tpa, sl, layers)]
+        _, src, lim_off, tp1, tpa, sl, layers, ratio, mode, scap, cd_m = cfg
+        pre = cache[(src, lim_off, tp1, tpa, sl, layers)]
         for mode_lbl, f_mult, slp in [("S1 Realistis", 1.0, 0.0002), ("S2 Stress", 2.0, 0.0005)]:
             kw = dict(ratio=ratio, mode=mode, scale_cap=scap, cd_mins=cd_m, fund_mult=f_mult, slippage_taker=slp)
             day_ms = 86_400_000
@@ -881,42 +955,57 @@ def build_report(cache, specs, start_ms, end_ms):
 
 
 def main():
-    end_ms = int(time.time() * 1000)
+    # Akhiri 2 hari sebelum hari ini agar daily zip data.binance.vision sudah lengkap 100%
+    end_ms = int((time.time() - 2 * 86_400) * 1000)
     start_ms = end_ms - SCAN_DAYS * 86_400_000
     warmup_start_ms = start_ms - 7 * 86_400_000
 
-    print(f"⚡ BACKTEST BYBIT V5 — KINETIC PULSE V2 ({SCAN_DAYS} HARI 1-MENIT KRONOLOGIS MURNI)...")
-    specs = fetch_specs(P8_SYMBOLS)
+    print(f"🔀 BACKTEST UJI SILANG: BINANCE REAL TAKER-BUY → BYBIT V5 1M ({SCAN_DAYS} HARI)...")
+    specs = fetch_bybit_specs(P8_SYMBOLS)
     avail_syms = [s for s in P8_SYMBOLS if s in specs]
-    print(f"  📋 Koin P8 aktif di Bybit: {len(avail_syms)}/{len(P8_SYMBOLS)}")
+    print(f"  📋 Koin P8 aktif di Bybit V5: {len(avail_syms)}/{len(P8_SYMBOLS)}")
 
-    print(f"  ⬇️ Fetch 15m Kline Jangkar: {BTC_SYMBOL}...")
-    btc_kl = fetch_15m_klines(BTC_SYMBOL, warmup_start_ms, end_ms)
-    btc_feat = prepare_symbol_features(btc_kl)
+    # 1. Tarik 15m + Real taker_buy_quote_vol dari data.binance.vision paralel
+    print(f"  ⬇️ Tarik 15m + Real TakerBuy dari data.binance.vision ({len(avail_syms) + 1} koin)...")
+    raw_bin_15m = {}
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
+        futs = {ex.submit(fetch_binance_vision_15m, s, warmup_start_ms, end_ms): s for s in [BTC_SYMBOL] + avail_syms}
+        for fut in as_completed(futs):
+            sym = futs[fut]
+            raw_bin_15m[sym] = fut.result()
+            print(f"     ✓ Binance Vision 15m {sym}: {len(raw_bin_15m[sym]['t'])} bar")
 
-    features_by_sym, funding_by_sym = {}, {}
-    for idx, sym in enumerate(avail_syms, 1):
-        print(f"  ⬇️ Fetch 15m Kline & Funding [{idx}/{len(avail_syms)}]: {sym}...")
-        kl = fetch_15m_klines(sym, warmup_start_ms, end_ms)
-        if len(kl["t"]) >= 1000:
-            features_by_sym[sym] = prepare_symbol_features(kl)
-            funding_by_sym[sym] = fetch_funding_history(sym, start_ms, end_ms)
+    btc_feat = prepare_binance_features(raw_bin_15m[BTC_SYMBOL])
+    features_by_sym = {s: prepare_binance_features(raw_bin_15m[s]) for s in avail_syms}
 
-    cands, bars_1m_by_sym = extract_kp_candidates_and_1m(
-        features_by_sym, btc_feat, funding_by_sym, start_ms, end_ms
+    # 2. Tarik Funding Riil Bybit V5
+    print(f"  ⬇️ Tarik riwayat Funding Riil Bybit V5 ({len(avail_syms)} koin)...")
+    bybit_funding = {}
+    for sym in avail_syms:
+        bybit_funding[sym] = fetch_bybit_funding_history(sym, warmup_start_ms, end_ms)
+
+    # 3. Ekstrak kandidat & tarik 1m ASLI Bybit V5
+    cands_cross, cands_proxy, bars_1m_by_sym = extract_dual_candidates_and_bybit_1m(
+        features_by_sym, btc_feat, bybit_funding, start_ms, end_ms
     )
-    print(f"  🎯 Total kandidat sinyal KINETIC PULSE V2 (P8): {len(cands)}")
+    print(f"  🎯 Kandidat: Cross Real TakerBuy = {len(cands_cross)} | Kontrol Proxy = {len(cands_proxy)}")
 
-    unique_keys = sorted({(c[1], c[2], c[3], c[4], c[5]) for c in KP_CONFIGS})
-    print(f"  ⚙️ Prekomputasi eksekusi 1-menit untuk {len(unique_keys)} kombinasi exit...")
-    cache = precompute_outcomes(cands, bars_1m_by_sym, funding_by_sym, unique_keys)
+    unique_keys = sorted(set((c[1], c[2], c[3], c[4], c[5], c[6]) for c in CROSS_CONFIGS))
+    print(f"  ⚡ Prekomputasi simulasi 1-menit ASLI Bybit ({len(unique_keys)} profil eksekusi)...")
+    cache = precompute_outcomes(
+        {"cross": cands_cross, "proxy": cands_proxy},
+        bars_1m_by_sym, bybit_funding, unique_keys
+    )
 
+    print("  🧮 Menjalankan seluruh 14 skenario S1, S2, Walk-Forward, Streak & Monte Carlo 2000x...")
     report = build_report(cache, specs, start_ms, end_ms)
     print("\n" + report)
-    summary_path = os.getenv("GITHUB_STEP_SUMMARY", "").strip()
+
+    summary_path = os.getenv("GITHUB_STEP_SUMMARY")
     if summary_path:
         with open(summary_path, "a", encoding="utf-8") as f:
             f.write(report + "\n")
+        print(f"\n✅ Laporan uji silang berhasil ditulis ke GITHUB_STEP_SUMMARY ({summary_path}).")
 
 
 if __name__ == "__main__":
