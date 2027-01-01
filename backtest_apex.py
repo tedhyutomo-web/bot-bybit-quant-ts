@@ -14,19 +14,16 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 
 # ==============================================================================
-# BACKTEST UJI SILANG (CROSS-EXCHANGE): BINANCE REAL TAKER-BUY -> BYBIT V5 1M
+# BACKTEST UJI SILANG COMPOUNDING SWEET-SPOT: BINANCE REAL TAKER-BUY → BYBIT 1M
 # (730 HARI 1-MENIT KRONOLOGIS MURNI · ZERO LOOK-AHEAD · PURE PYTHON 3.11)
 # ==============================================================================
-# Tujuan Uji Silang:
-#   - Sinyal 15m (ret_1h, ret_4h, BTC ret_1h, dan Real TakerBuy CVD 1H) ditarik
-#     dari arsip publik `data.binance.vision` (bebas geo-block di GitHub Actions
-#     US runner, berisi kolom asli `taker_buy_quote_volume`).
-#   - Eksekusi 1-menit (Post-Only Maker Pullback, L2 scaling, SL-First, Anti
-#     Same-Minute TP, Time-Exit 12H), Funding Riil 8H, dan Contract Specs
-#     dijalankan 100% pada DATA ASLI BYBIT V5!
-#   - Disertakan pula Track Kontrol (`K0_PROXY` / `K1_PROXY`) memakai proksi
-#     signed-body Bybit pada rentang tanggal identik agar efek murni dari
-#     Real TakerBuy CVD terlihat langsung head-to-head.
+# Fokus Pengujian:
+#   - Menguji Mode A (Hybrid 50/50, Cap 10x) & Mode B (Full Compound, Cap 25x)
+#     pada Ratio 0.32, 0.35, 0.38, dan 0.40 (TP 1.00% & TP 0.85%)
+#   - Menguji opsi Daily Loss Brake (-10%: jeda entry hingga 00:00 UTC hari
+#     berikutnya jika kerugian harian menyentuh -10%)
+#   - Target: Menemukan konfigurasi compounding terbaik yang lulus ✅ GO penuh
+#     di S1 & S2 dengan TWRR MaxDD <= 35% pada data asli Bybit V5.
 # ==============================================================================
 
 BYBIT_BASE = os.getenv("BYBIT_API_BASE", "https://api.bybit.com").rstrip("/")
@@ -63,23 +60,40 @@ TIME_EXIT_MINS = 720      # 12 Jam murni intraday
 SL_COOLDOWN_MINS = 1440   # 24 Jam cooldown per-koin setelah SL
 MAX_SLOTS = 4
 
-# Matriks 14 Skenario: 2 Kontrol Proxy + 12 Cross-Exchange Real TakerBuy
-# (label, source_mode, lim_off, tp1, tpa, sl, layers, ratio, mode, scale_cap, cd_mins)
+# Matriks 22 Skenario Compounding Sweet-Spot (Ratio 0.32 - 0.40 + Daily Brake -10%)
+# (label, lim_off, tp1, tpa, sl, layers, ratio, mode, scale_cap, cd_mins, daily_brake_pct)
 CROSS_CONFIGS = [
-    ("C0. [KONTROL PROXY] Flat $60 · TP 1.00% (Ratio 0.35)",     "proxy", 0.0035, 0.0100, 0.006500, 0.045, (1.0, 1.5), 0.35, "none",     1.0,  1440),
-    ("C1. [KONTROL PROXY] Flat $60 · TP 0.85% (Ratio 0.35)",     "proxy", 0.0035, 0.0085, 0.005525, 0.045, (1.0, 1.5), 0.35, "none",     1.0,  1440),
-    ("X0. [CROSS TAKER] Flat $60 · TP 1.00% (Ratio 0.35)",       "cross", 0.0035, 0.0100, 0.006500, 0.045, (1.0, 1.5), 0.35, "none",     1.0,  1440),
-    ("X1. [CROSS TAKER] Flat $60 · TP 0.85% (Ratio 0.35 · WR88)","cross", 0.0035, 0.0085, 0.005525, 0.045, (1.0, 1.5), 0.35, "none",     1.0,  1440),
-    ("X2. [CROSS TAKER] Plateau · LimOff 0.25% · TP 1.00%",      "cross", 0.0025, 0.0100, 0.006500, 0.045, (1.0, 1.5), 0.35, "none",     1.0,  1440),
-    ("X3. [CROSS TAKER] Plateau · LimOff 0.45% · TP 1.00%",      "cross", 0.0045, 0.0100, 0.006500, 0.045, (1.0, 1.5), 0.35, "none",     1.0,  1440),
-    ("X4. [CROSS TAKER] Pure 1-Layer (Zero DCA) · TP 0.90%",     "cross", 0.0045, 0.0090, 0.009000, 0.042, (1.5,),     0.35, "none",     1.0,  1440),
-    ("X5. [CROSS TAKER] Mode A (Hybrid 50/50 · 0.45) TP 1.00%",  "cross", 0.0035, 0.0100, 0.006500, 0.045, (1.0, 1.5), 0.45, "hybrid50", 10.0, 1440),
-    ("X6. [CROSS TAKER] Mode A (Hybrid 50/50 · 0.45) TP 0.85%",  "cross", 0.0035, 0.0085, 0.005525, 0.045, (1.0, 1.5), 0.45, "hybrid50", 10.0, 1440),
-    ("X7. [CROSS TAKER] Mode B (Full Compound · 0.45) TP 1.00%", "cross", 0.0035, 0.0100, 0.006500, 0.045, (1.0, 1.5), 0.45, "full",     25.0, 1440),
-    ("X8. [CROSS TAKER] Mode B (Full Compound · 0.45) TP 0.85%", "cross", 0.0035, 0.0085, 0.005525, 0.045, (1.0, 1.5), 0.45, "full",     25.0, 1440),
-    ("X9. [CROSS TAKER] Mode A+ (Hybrid 50/50 · 0.55) TP 0.85%", "cross", 0.0035, 0.0085, 0.005525, 0.045, (1.0, 1.5), 0.55, "hybrid50", 10.0, 1440),
-    ("X10. [CROSS TAKER] Mode B+ (Full Comp · 0.55) TP 0.85%",   "cross", 0.0035, 0.0085, 0.005525, 0.045, (1.0, 1.5), 0.55, "full",     25.0, 1440),
-    ("X11. [CROSS TAKER] Mode B+ (Full Comp · 0.55) TP 1.00%",   "cross", 0.0035, 0.0100, 0.006500, 0.045, (1.0, 1.5), 0.55, "full",     25.0, 1440),
+    # Baseline Flat (Jangkar)
+    ("X0. Flat $60 · Ratio 0.35 · TP 1.00% (Baseline)",               0.0035, 0.0100, 0.006500, 0.045, (1.0, 1.5), 0.35, "none",     1.0,  1440, 0.00),
+    ("X1. Flat $60 · Ratio 0.35 · TP 0.85% (Baseline WR88)",          0.0035, 0.0085, 0.005525, 0.045, (1.0, 1.5), 0.35, "none",     1.0,  1440, 0.00),
+
+    # Mode A (Hybrid 50/50 · Cap 10x) — Tanpa Brake
+    ("A1. Mode A (Hybrid 50/50) · Ratio 0.32 · TP 1.00%",             0.0035, 0.0100, 0.006500, 0.045, (1.0, 1.5), 0.32, "hybrid50", 10.0, 1440, 0.00),
+    ("A2. Mode A (Hybrid 50/50) · Ratio 0.35 · TP 1.00%",             0.0035, 0.0100, 0.006500, 0.045, (1.0, 1.5), 0.35, "hybrid50", 10.0, 1440, 0.00),
+    ("A3. Mode A (Hybrid 50/50) · Ratio 0.38 · TP 1.00%",             0.0035, 0.0100, 0.006500, 0.045, (1.0, 1.5), 0.38, "hybrid50", 10.0, 1440, 0.00),
+    ("A4. Mode A (Hybrid 50/50) · Ratio 0.40 · TP 1.00%",             0.0035, 0.0100, 0.006500, 0.045, (1.0, 1.5), 0.40, "hybrid50", 10.0, 1440, 0.00),
+    ("A5. Mode A (Hybrid 50/50) · Ratio 0.35 · TP 0.85%",             0.0035, 0.0085, 0.005525, 0.045, (1.0, 1.5), 0.35, "hybrid50", 10.0, 1440, 0.00),
+    ("A6. Mode A (Hybrid 50/50) · Ratio 0.38 · TP 0.85%",             0.0035, 0.0085, 0.005525, 0.045, (1.0, 1.5), 0.38, "hybrid50", 10.0, 1440, 0.00),
+    ("A7. Mode A (Hybrid 50/50) · Ratio 0.40 · TP 0.85%",             0.0035, 0.0085, 0.005525, 0.045, (1.0, 1.5), 0.40, "hybrid50", 10.0, 1440, 0.00),
+
+    # Mode A (Hybrid 50/50 · Cap 10x) — Dengan Daily Loss Brake -10%
+    ("A8. Mode A · Ratio 0.38 · TP 1.00% [Brake -10%]",               0.0035, 0.0100, 0.006500, 0.045, (1.0, 1.5), 0.38, "hybrid50", 10.0, 1440, 0.10),
+    ("A9. Mode A · Ratio 0.40 · TP 1.00% [Brake -10%]",               0.0035, 0.0100, 0.006500, 0.045, (1.0, 1.5), 0.40, "hybrid50", 10.0, 1440, 0.10),
+
+    # Mode B (Full Compound · Cap 25x) — Tanpa Brake
+    ("B1. Mode B (Full Compound) · Ratio 0.32 · TP 1.00%",            0.0035, 0.0100, 0.006500, 0.045, (1.0, 1.5), 0.32, "full",     25.0, 1440, 0.00),
+    ("B2. Mode B (Full Compound) · Ratio 0.35 · TP 1.00%",            0.0035, 0.0100, 0.006500, 0.045, (1.0, 1.5), 0.35, "full",     25.0, 1440, 0.00),
+    ("B3. Mode B (Full Compound) · Ratio 0.38 · TP 1.00%",            0.0035, 0.0100, 0.006500, 0.045, (1.0, 1.5), 0.38, "full",     25.0, 1440, 0.00),
+    ("B4. Mode B (Full Compound) · Ratio 0.40 · TP 1.00%",            0.0035, 0.0100, 0.006500, 0.045, (1.0, 1.5), 0.40, "full",     25.0, 1440, 0.00),
+    ("B5. Mode B (Full Compound) · Ratio 0.35 · TP 0.85%",            0.0035, 0.0085, 0.005525, 0.045, (1.0, 1.5), 0.35, "full",     25.0, 1440, 0.00),
+    ("B6. Mode B (Full Compound) · Ratio 0.38 · TP 0.85%",            0.0035, 0.0085, 0.005525, 0.045, (1.0, 1.5), 0.38, "full",     25.0, 1440, 0.00),
+    ("B7. Mode B (Full Compound) · Ratio 0.40 · TP 0.85%",            0.0035, 0.0085, 0.005525, 0.045, (1.0, 1.5), 0.40, "full",     25.0, 1440, 0.00),
+
+    # Mode B (Full Compound · Cap 25x) — Dengan Daily Loss Brake -10%
+    ("B8. Mode B · Ratio 0.38 · TP 1.00% [Brake -10%]",               0.0035, 0.0100, 0.006500, 0.045, (1.0, 1.5), 0.38, "full",     25.0, 1440, 0.10),
+    ("B9. Mode B · Ratio 0.40 · TP 1.00% [Brake -10%]",               0.0035, 0.0100, 0.006500, 0.045, (1.0, 1.5), 0.40, "full",     25.0, 1440, 0.10),
+    ("B10. Mode B · Ratio 0.38 · TP 0.85% [Brake -10%]",              0.0035, 0.0085, 0.005525, 0.045, (1.0, 1.5), 0.38, "full",     25.0, 1440, 0.10),
+    ("B11. Mode B · Ratio 0.40 · TP 0.85% [Brake -10%]",              0.0035, 0.0085, 0.005525, 0.045, (1.0, 1.5), 0.40, "full",     25.0, 1440, 0.10),
 ]
 
 
@@ -109,7 +123,7 @@ def round_step_ceil(val, step):
 
 
 def _bybit_headers():
-    h = {"Accept": "application/json", "User-Agent": "KineticPulseV2Cross/1.0"}
+    h = {"Accept": "application/json", "User-Agent": "KineticPulseV2Cross/1.1"}
     if RELAY_SECRET:
         h["x-relay-secret"] = RELAY_SECRET
     return h
@@ -195,7 +209,7 @@ def fetch_bybit_1m_block(symbol, block_start_ms, block_end_ms):
 
 
 def _download_zip_rows(url):
-    req = urllib.request.Request(url, headers={"User-Agent": "KineticPulseV2Cross/1.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": "KineticPulseV2Cross/1.1"})
     for att in range(3):
         try:
             with urllib.request.urlopen(req, timeout=25) as resp:
@@ -207,9 +221,6 @@ def _download_zip_rows(url):
             for row in csv.reader(io.StringIO(text)):
                 if not row or not row[0].isdigit():
                     continue
-                # Binance UM kline CSV:
-                # 0:open_time, 1:open, 2:high, 3:low, 4:close, 5:vol, 6:close_time,
-                # 7:quote_vol, 8:count, 9:taker_buy_vol, 10:taker_buy_quote_vol
                 out.append((
                     int(row[0]),
                     float(row[1]), float(row[2]), float(row[3]), float(row[4]),
@@ -251,7 +262,6 @@ def fetch_binance_vision_15m(symbol, start_ms, end_ms):
                 if start_ms <= r[0] <= end_ms:
                     all_rows[r[0]] = r
 
-    # Fallback harian untuk bulan berjalan yang zip bulanannya belum terbit
     for y, m in missing_months:
         d_cur = datetime(y, m, 1, tzinfo=timezone.utc)
         d_lim = min(dt_e, (d_cur.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1))
@@ -268,9 +278,6 @@ def fetch_binance_vision_15m(symbol, start_ms, end_ms):
     sorted_rows = sorted(all_rows.values(), key=lambda x: x[0])
     return {
         "t": [x[0] for x in sorted_rows],
-        "o": [x[1] for x in sorted_rows],
-        "h": [x[2] for x in sorted_rows],
-        "l": [x[3] for x in sorted_rows],
         "c": [x[4] for x in sorted_rows],
         "qv": [x[5] for x in sorted_rows],
         "tb_qv": [x[6] for x in sorted_rows],
@@ -278,18 +285,13 @@ def fetch_binance_vision_15m(symbol, start_ms, end_ms):
 
 
 def prepare_binance_features(kl):
-    """Hitung fitur 15m strictly closed: ret_1h, ret_4h, real_cvd_1h (takerBuy), dan proxy_cvd_1h."""
-    t, o, h, l, c, qv, tb = kl["t"], kl["o"], kl["h"], kl["l"], kl["c"], kl["qv"], kl["tb_qv"]
+    """Hitung fitur 15m strictly closed: ret_1h, ret_4h, dan real_cvd_1h (takerBuy)."""
+    t, c, qv, tb = kl["t"], kl["c"], kl["qv"], kl["tb_qv"]
     n = len(t)
     ret1h = [0.0] * n
     ret4h = [0.0] * n
     real_d = [2.0 * tb[i] - qv[i] for i in range(n)]
-    prox_d = [
-        (qv[i] * ((c[i] - o[i]) / (h[i] - l[i]))) if (h[i] - l[i]) > 1e-12 else 0.0
-        for i in range(n)
-    ]
     real_cvd1h = [0.0] * n
-    prox_cvd1h = [0.0] * n
 
     for i in range(n):
         if i >= 4 and c[i - 4] > 0:
@@ -297,14 +299,9 @@ def prepare_binance_features(kl):
             q_sum = qv[i - 3] + qv[i - 2] + qv[i - 1] + qv[i]
             if q_sum > 1.0:
                 real_cvd1h[i] = (real_d[i - 3] + real_d[i - 2] + real_d[i - 1] + real_d[i]) / q_sum
-                prox_cvd1h[i] = (prox_d[i - 3] + prox_d[i - 2] + prox_d[i - 1] + prox_d[i]) / q_sum
         if i >= 16 and c[i - 16] > 0:
             ret4h[i] = (c[i] - c[i - 16]) / c[i - 16]
-    return {
-        "t": t, "c": c,
-        "ret_1h": ret1h, "ret_4h": ret4h,
-        "real_cvd_1h": real_cvd1h, "prox_cvd_1h": prox_cvd1h,
-    }
+    return {"t": t, "c": c, "ret_1h": ret1h, "ret_4h": ret4h, "real_cvd_1h": real_cvd1h}
 
 
 def get_last_settled_funding(fund_series, decision_ts_ms):
@@ -348,16 +345,15 @@ def merge_1m_windows(windows, max_span_ms=980 * 60_000):
     return blocks
 
 
-def extract_dual_candidates_and_bybit_1m(features_by_sym, btc_feat, bybit_funding_by_sym, start_ms, end_ms):
-    """Kumpulkan kandidat Cross (Real TakerBuy) & Kontrol (Proxy), lalu tarik 1m asli Bybit sekali saja."""
+def extract_cross_candidates_and_bybit_1m(features_by_sym, btc_feat, bybit_funding_by_sym, start_ms, end_ms):
+    """Kumpulkan kandidat Cross (Real TakerBuy) & tarik blok 1m asli Bybit V5."""
     btc_t_map = {ts: idx for idx, ts in enumerate(btc_feat["t"])}
-    cands_cross, cands_proxy = [], []
+    cands_cross = []
     all_blocks = []
 
     for sym, f in features_by_sym.items():
         t, c = f["t"], f["c"]
-        r1h, r4h = f["ret_1h"], f["ret_4h"]
-        rcvd, pcvd = f["real_cvd_1h"], f["prox_cvd_1h"]
+        r1h, r4h, rcvd = f["ret_1h"], f["ret_4h"], f["real_cvd_1h"]
         fser = bybit_funding_by_sym.get(sym, {"ts": [], "rate": []})
         wins = []
 
@@ -379,28 +375,16 @@ def extract_dual_candidates_and_bybit_1m(features_by_sym, btc_feat, bybit_fundin
             br1h = btc_feat["ret_1h"][bi]
             last_fr = get_last_settled_funding(fser, sig_close_ms)
 
-            base_long = (r1h[i] >= R1H_MIN and r4h[i] >= R4H_MIN and br1h >= BTC_R1H_MIN and last_fr < FUND_VETO)
-            base_short = (r1h[i] <= -R1H_MIN and r4h[i] <= -R4H_MIN and br1h <= -BTC_R1H_MIN and last_fr > -FUND_VETO)
-            if not (base_long or base_short):
+            direction = None
+            if r1h[i] >= R1H_MIN and r4h[i] >= R4H_MIN and br1h >= BTC_R1H_MIN and rcvd[i] >= CVD_1H_MIN and last_fr < FUND_VETO:
+                direction = "LONG"
+            elif r1h[i] <= -R1H_MIN and r4h[i] <= -R4H_MIN and br1h <= -BTC_R1H_MIN and rcvd[i] <= -CVD_1H_MIN and last_fr > -FUND_VETO:
+                direction = "SHORT"
+            if not direction:
                 continue
 
-            added_any = False
-            if base_long and rcvd[i] >= CVD_1H_MIN:
-                cands_cross.append({"sym": sym, "dir": "LONG", "sig_close_ms": sig_close_ms, "c15": c[i]})
-                added_any = True
-            elif base_short and rcvd[i] <= -CVD_1H_MIN:
-                cands_cross.append({"sym": sym, "dir": "SHORT", "sig_close_ms": sig_close_ms, "c15": c[i]})
-                added_any = True
-
-            if base_long and pcvd[i] >= CVD_1H_MIN:
-                cands_proxy.append({"sym": sym, "dir": "LONG", "sig_close_ms": sig_close_ms, "c15": c[i]})
-                added_any = True
-            elif base_short and pcvd[i] <= -CVD_1H_MIN:
-                cands_proxy.append({"sym": sym, "dir": "SHORT", "sig_close_ms": sig_close_ms, "c15": c[i]})
-                added_any = True
-
-            if added_any:
-                wins.append((sig_close_ms, sig_close_ms + (ENTRY_TTL_MINS + TIME_EXIT_MINS + 10) * 60_000))
+            cands_cross.append({"sym": sym, "dir": direction, "sig_close_ms": sig_close_ms, "c15": c[i]})
+            wins.append((sig_close_ms, sig_close_ms + (ENTRY_TTL_MINS + TIME_EXIT_MINS + 10) * 60_000))
 
         for bs, be in merge_1m_windows(wins):
             all_blocks.append((sym, bs, be))
@@ -421,15 +405,13 @@ def extract_dual_candidates_and_bybit_1m(features_by_sym, btc_feat, bybit_fundin
                 print(f"     ... progres 1m Bybit: {done}/{len(all_blocks)} blok selesai")
 
     cands_cross.sort(key=lambda x: (x["sig_close_ms"], x["sym"]))
-    cands_proxy.sort(key=lambda x: (x["sig_close_ms"], x["sym"]))
-    return cands_cross, cands_proxy, bars_1m_by_sym
+    return cands_cross, bars_1m_by_sym
 
 
 def simulate_kp_trade_1m_bybit(cand, bars_1m, fund_series, lim_off, tp1, tpa, sl, layers):
     """SOP Aturan 2, 4, 5: Limit-Cross Fill pada harga 1m Bybit asli, Anti Same-Minute TP, SL-First, Funding Riil Bybit."""
     is_long = (cand["dir"] == "LONG")
     sig_ms = cand["sig_close_ms"]
-    # Jangkar limit memakai open menit pertama Bybit (atau c15 Binance jika bar pertama belum tersedia)
     b_sig = bars_1m.get(sig_ms)
     anchor_px = b_sig[0] if b_sig else cand["c15"]
     l1_px = anchor_px * (1.0 - lim_off) if is_long else anchor_px * (1.0 + lim_off)
@@ -516,12 +498,12 @@ def simulate_kp_trade_1m_bybit(cand, bars_1m, fund_series, lim_off, tp1, tpa, sl
     }
 
 
-def precompute_outcomes(cands_by_src, bars_1m_by_sym, funding_by_sym, unique_keys):
+def precompute_outcomes(cands, bars_1m_by_sym, funding_by_sym, unique_keys):
     cache = {}
     for key in unique_keys:
-        src, lim_off, tp1, tpa, sl, layers = key
+        lim_off, tp1, tpa, sl, layers = key
         out_list = []
-        for c in cands_by_src[src]:
+        for c in cands:
             res = simulate_kp_trade_1m_bybit(
                 c, bars_1m_by_sym.get(c["sym"], {}),
                 funding_by_sym.get(c["sym"], {"ts": [], "rate": []}),
@@ -536,7 +518,8 @@ def precompute_outcomes(cands_by_src, bars_1m_by_sym, funding_by_sym, unique_key
 
 def run_sim_kp(precomp_trades, specs, start_ms, end_ms,
                ratio=0.35, mode="none", scale_cap=1.0, cd_mins=1440,
-               fund_mult=1.0, slippage_taker=0.0002):
+               daily_brake_pct=0.0, fund_mult=1.0, slippage_taker=0.0002):
+    """SOP Aturan 1 & 6 + Opsi Daily Loss Brake (-10% jeda entry hingga 00:00 UTC hari berikutnya)."""
     eq = INIT_CAP
     base_cap = INIT_CAP
     vault = 0.0
@@ -550,6 +533,8 @@ def run_sim_kp(precomp_trades, specs, start_ms, end_ms,
     active_pos = []
     sym_busy_until = {}
     sym_sl_cd = {}
+    brake_until_ts = 0
+    brake_triggers = 0
 
     cur_loss_streak, max_loss_streak = 0, 0
     cur_loss_usd, max_loss_usd = 0.0, 0.0
@@ -563,6 +548,7 @@ def run_sim_kp(precomp_trades, specs, start_ms, end_ms,
         nonlocal cur_loss_streak, max_loss_streak, cur_loss_usd, max_loss_usd
         nonlocal cur_loss_start_eq, max_loss_pct, cur_loss_start_dt, max_loss_period
         nonlocal cur_sl_streak, max_sl_streak, cur_sl_usd, max_sl_usd
+        nonlocal brake_until_ts, brake_triggers
 
         still_open, closing_now = [], []
         for pos in active_pos:
@@ -595,6 +581,14 @@ def run_sim_kp(precomp_trades, specs, start_ms, end_ms,
                 day_start_eq[dk] = eq_before
                 day_pnl[dk] = 0.0
             day_pnl[dk] += pnl_usd
+
+            # Daily Loss Brake (100% kronologis pada exit_ts): jeda entry baru sampai 00:00 UTC hari berikutnya
+            if daily_brake_pct > 0.0 and day_start_eq[dk] > 0.0:
+                if (day_pnl[dk] / day_start_eq[dk]) <= -daily_brake_pct:
+                    next_day_utc = ((pos["exit_ts"] // 86_400_000) + 1) * 86_400_000
+                    if next_day_utc > brake_until_ts:
+                        brake_until_ts = next_day_utc
+                        brake_triggers += 1
 
             ym = fmt_ym(pos["exit_ts"])
             if ym not in month_stats:
@@ -655,6 +649,8 @@ def run_sim_kp(precomp_trades, specs, start_ms, end_ms,
         flush_closed_until(ts)
         if eq < 5.0:
             break
+        if daily_brake_pct > 0.0 and ts < brake_until_ts:
+            continue
         if len(active_pos) >= MAX_SLOTS:
             continue
         if sym_busy_until.get(sym, 0) > ts:
@@ -720,7 +716,7 @@ def run_sim_kp(precomp_trades, specs, start_ms, end_ms,
         "max_loss_streak": max_loss_streak, "max_loss_usd": max_loss_usd,
         "max_loss_pct": max_loss_pct, "max_loss_period": max_loss_period,
         "max_sl_streak": max_sl_streak, "max_sl_usd": max_sl_usd,
-        "month_stats": month_stats,
+        "month_stats": month_stats, "brake_triggers": brake_triggers,
     }
 
 
@@ -754,14 +750,17 @@ def run_mc(ret_fracs, n_runs=2000, seed=42):
 
 
 def eval_row(cfg, cache, specs, start_ms, mid_ms, end_ms, fund_mult=1.0, slip=0.0002, prefix=""):
-    lbl, src, lim_off, tp1, tpa, sl, layers, ratio, mode, scap, cd_m = cfg
-    key = (src, lim_off, tp1, tpa, sl, layers)
+    lbl, lim_off, tp1, tpa, sl, layers, ratio, mode, scap, cd_m, d_brake = cfg
+    key = (lim_off, tp1, tpa, sl, layers)
     pre = cache[key]
     day_ms = 86_400_000
     roll_win = 90 if SCAN_DAYS >= 365 else 60
     span_roll = max(1, (end_ms - roll_win * day_ms) - start_ms)
 
-    kw = dict(ratio=ratio, mode=mode, scale_cap=scap, cd_mins=cd_m, fund_mult=fund_mult, slippage_taker=slip)
+    kw = dict(
+        ratio=ratio, mode=mode, scale_cap=scap, cd_mins=cd_m,
+        daily_brake_pct=d_brake, fund_mult=fund_mult, slippage_taker=slip,
+    )
     y1 = run_sim_kp(pre, specs, start_ms, mid_ms, **kw)
     y2 = run_sim_kp(pre, specs, mid_ms, end_ms, **kw)
     r = run_sim_kp(pre, specs, start_ms, end_ms, **kw)
@@ -781,79 +780,87 @@ def eval_row(cfg, cache, specs, start_ms, mid_ms, end_ms, fund_mult=1.0, slip=0.
         and r_pos >= 9 and mc["bt_prob"] >= 85.0 and mc["sh_dd50"] < 5.0
         and abs(r["worst_day_pct"]) <= 30.0 and r["tot"] >= 300
     )
+    is_go_35 = is_go and (r["max_dd"] <= 35.0)
     is_batas = (
         both_pos and r["pf"] >= 1.10 and r["max_dd"] <= 45.0
         and r_pos >= 7 and mc["bt_prob"] >= 75.0 and mc["sh_dd50"] <= 15.0
         and r["tot"] >= 150
     )
-    verdict = "✅ **GO**" if is_go else ("⚠️ **BATAS**" if is_batas else "❌ **NO-GO**")
+    if is_go_35:
+        verdict = "✅ **GO (DD≤35%)**"
+    elif is_go:
+        verdict = "✅ **GO**"
+    elif is_batas:
+        verdict = "⚠️ **BATAS**"
+    else:
+        verdict = "❌ **NO-GO**"
 
+    brake_note = f" (Brk:{r['brake_triggers']}×)" if d_brake > 0 else ""
     row = (
-        f"| **{prefix}{lbl}** | `{y1['growth']:+.1f}%` / `{y2['growth']:+.1f}%` | "
+        f"| **{prefix}{lbl}{brake_note}** | `{y1['growth']:+.1f}%` / `{y2['growth']:+.1f}%` | "
         f"**`${r['avg_usd_mo']:+.2f}/bln`** (`{fmt_rp(r['avg_usd_mo'])}`) | "
         f"WD `${r['vault']:.0f}` + Eq `${r['eq']:.0f}` → **${r['wealth']:.2f} (`{r['growth']:+.1f}%`)** | "
         f"`{r['tot']}` | **{r['wr']:.1f}%** / PF {r['pf']:.2f} / `-{r['max_dd']:.1f}%` | "
         f"`{r['worst_day_pct']:+.1f}%` | `{r_pos}/12` / `-{r_wdd:.1f}%` | "
         f"`{mc['bt_prob']:.1f}%` / **`{mc['sh_dd50']:.1f}%`** | {verdict} |"
     )
-    return row, r, mc, is_go
+    return row, r, mc, is_go, is_go_35
 
 
 def build_report(cache, specs, start_ms, end_ms):
     mid_ms = start_ms + (end_ms - start_ms) // 2
     hdr = (
-        "| Skenario `UJI SILANG (Binance Real TakerBuy → Bybit 1m)` | Thn 1 / Thn 2 | Avg Profit/Bln (`Rp`) | "
+        "| Skenario `COMPOUNDING SWEET-SPOT (Ratio 0.32–0.40 + Brake -10%)` | Thn 1 / Thn 2 | Avg Profit/Bln (`Rp`) | "
         "WD + Equity → Total Wealth | Trd | WR / PF / TWRR MaxDD | Worst Day | "
         "Roll 12x90H (`Pos / WorstDD`) | MC 2000x (`Prob / DD>=50%`) | Verdict |"
     )
     sep = "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |"
 
     lines = [
-        f"## 🔀 BACKTEST UJI SILANG — `BINANCE REAL TAKER-BUY → BYBIT V5 1M` ({SCAN_DAYS} HARI)",
+        f"## 🎯 UJI SILANG COMPOUNDING SWEET-SPOT — `BINANCE REAL TAKER-BUY → BYBIT V5 1M` ({SCAN_DAYS} HARI)",
         f"- **Rentang Data:** `{fmt_date(start_ms)}` s/d `{fmt_date(end_ms)}` | **Kurs:** `Rp {FX_IDR:,.0f}/USD` | **Leverage Cap:** `{LEVERAGE_KP}x` | **Settlement:** 100% `exit_ts <= ts`.",
-        f"- **Arsitektur Uji Silang:** Sinyal 15m (`ret_1h`, `ret_4h`, `BTC ret_1h`, `Real TakerBuy CVD 1H`) dari `data.binance.vision`; Eksekusi 1-menit, Contract Specs & Funding Riil 8H **100% dari Bybit V5**.",
+        f"- **Target Utama:** Menemukan konfigurasi **Mode A (`Hybrid 50/50`)** & **Mode B (`Full Compound`)** pada `Ratio 0.32 / 0.35 / 0.38 / 0.40` (dengan & tanpa `Daily Loss Brake -10%`) yang lulus **`✅ GO (DD≤35%)`** di S1 & S2.",
         "",
-        "### 💎 BAGIAN 1: S1 Realistis (Funding Riil Bybit + Slip `0.02%`) — Kontrol Proxy vs Cross TakerBuy",
+        "### 💎 BAGIAN 1: S1 Realistis (Funding Riil Bybit + Slip `0.02%`) — 22 Skenario",
         hdr, sep,
     ]
 
     s1_map = {}
     for cfg in CROSS_CONFIGS:
-        row, r, mc, ok = eval_row(cfg, cache, specs, start_ms, mid_ms, end_ms, 1.0, 0.0002)
+        row, r, mc, ok, ok35 = eval_row(cfg, cache, specs, start_ms, mid_ms, end_ms, 1.0, 0.0002)
         lines.append(row)
-        s1_map[cfg[0]] = (r, mc, ok)
+        s1_map[cfg[0]] = (r, mc, ok, ok35)
 
     lines.extend([
         "",
-        "### 🔥 BAGIAN 2: Stress-Test S2 (Funding Bayar 2× + Slip `0.05%`) — Seluruh 14 Skenario",
+        "### 🔥 BAGIAN 2: Stress-Test S2 (Funding Bayar 2× + Slip `0.05%`) — Seluruh 22 Skenario",
         hdr, sep,
     ])
     s2_map = {}
     for cfg in CROSS_CONFIGS:
-        row2, r2, mc2, ok2 = eval_row(cfg, cache, specs, start_ms, mid_ms, end_ms, 2.0, 0.0005, prefix="[S2] ")
+        row2, r2, mc2, ok2, ok2_35 = eval_row(cfg, cache, specs, start_ms, mid_ms, end_ms, 2.0, 0.0005, prefix="[S2] ")
         lines.append(row2)
-        s2_map[cfg[0]] = (r2, mc2, ok2)
+        s2_map[cfg[0]] = (r2, mc2, ok2, ok2_35)
 
-    # BAGIAN 3: Walk-Forward 6 Blok (Kontrol Proxy C0 vs Cross X0 TP 1.00% vs Cross X1 TP 0.85%, S2)
+    # BAGIAN 3: Walk-Forward 6 Blok (X0 Flat 0.35 vs A2 Mode A 0.35 vs B2 Mode B 0.35 vs B8 Mode B 0.38 Brake -10%, S2)
     lines.extend([
         "",
-        "### 🧭 BAGIAN 3: Walk-Forward 6 Blok Kronologis (`C0 Proxy` vs `X0 Cross TP 1.00%` vs `X1 Cross TP 0.85%` · S2)",
-        "| Blok Kronologis | `C0 Proxy TP 1.00%` (Trd / PF / Ret) | `X0 Cross TP 1.00%` (Trd / WR / PF / Ret) | `X1 Cross TP 0.85%` (Trd / WR / PF / Ret) |",
+        "### 🧭 BAGIAN 3: Walk-Forward 6 Blok Kronologis (`A2 Mode A 0.35` vs `B2 Mode B 0.35` vs `B8 Mode B 0.38 Brake -10%` · S2)",
+        "| Blok Kronologis | `A2 Mode A 0.35 TP1.0` (Trd / PF / Ret) | `B2 Mode B 0.35 TP1.0` (Trd / PF / Ret) | `B8 Mode B 0.38 Brk10%` (Trd / PF / Ret) |",
         "| :--- | :---: | :---: | :---: |",
     ])
-    m_c0 = s2_map[CROSS_CONFIGS[0][0]][0]["closed_meta"]
-    m_x0 = s2_map[CROSS_CONFIGS[2][0]][0]["closed_meta"]
-    m_x1 = s2_map[CROSS_CONFIGS[3][0]][0]["closed_meta"]
+    m_a2 = s2_map[CROSS_CONFIGS[3][0]][0]["closed_meta"]
+    m_b2 = s2_map[CROSS_CONFIGS[12][0]][0]["closed_meta"]
+    m_b8 = s2_map[CROSS_CONFIGS[18][0]][0]["closed_meta"]
     span6 = max(1, (end_ms - start_ms) // 6)
     wf_pos = [0, 0, 0]
     for b in range(6):
         bs = start_ms + b * span6
         be = start_ms + (b + 1) * span6 if b < 5 else end_ms + 1
         cells = []
-        for idx_r, meta in enumerate([m_c0, m_x0, m_x1]):
+        for idx_r, meta in enumerate([m_a2, m_b2, m_b8]):
             sub = [x for x in meta if bs <= x["exit_ts"] < be]
             n = len(sub)
-            wr = (sum(1 for x in sub if x["pnl"] > 0) / n * 100.0) if n > 0 else 0.0
             gw = sum(x["pnl"] for x in sub if x["pnl"] > 0)
             gl = abs(sum(x["pnl"] for x in sub if x["pnl"] <= 0))
             pf = gw / gl if gl > 1e-9 else (9.9 if gw > 0 else 0.0)
@@ -863,41 +870,40 @@ def build_report(cache, specs, start_ms, end_ms):
             ret = (nav - 1.0) * 100.0
             if ret > 0:
                 wf_pos[idx_r] += 1
-            if idx_r == 0:
-                cells.append(f"`{n}`t / PF `{pf:.2f}` / **`{ret:+.1f}%`**")
-            else:
-                cells.append(f"`{n}`t / `{wr:.1f}%` / PF `{pf:.2f}` / **`{ret:+.1f}%`**")
+            cells.append(f"`{n}`t / PF `{pf:.2f}` / **`{ret:+.1f}%`**")
         lines.append(f"| Blok {b + 1}/6 (`{fmt_date(bs)}`..`{fmt_date(be - 1)}`) | {cells[0]} | {cells[1]} | {cells[2]} |")
-    lines.append(f"- **Walk-Forward Positif (S2):** `C0 Proxy` = **`{wf_pos[0]}/6`** | `X0 Cross TP 1.00%` = **`{wf_pos[1]}/6`** | `X1 Cross TP 0.85%` = **`{wf_pos[2]}/6`**")
+    lines.append(f"- **Walk-Forward Positif (S2):** `A2 Mode A 0.35` = **`{wf_pos[0]}/6`** | `B2 Mode B 0.35` = **`{wf_pos[1]}/6`** | `B8 Mode B 0.38 Brk10%` = **`{wf_pos[2]}/6`**")
 
-    # BAGIAN 4: Rekap Pemenang GO S1 & S2
+    # BAGIAN 4: Rekap Pemenang GO S1 & S2 (Tandai khusus DD <= 35%)
     winners = []
     for cfg in CROSS_CONFIGS:
         lbl = cfg[0]
         if s1_map[lbl][2] and s2_map[lbl][2]:
-            r1, mc1, _ = s1_map[lbl]
-            r2, mc2, _ = s2_map[lbl]
-            winners.append((r2["avg_usd_mo"], lbl, r1, r2, mc1, mc2))
+            r1, mc1, _, ok35_1 = s1_map[lbl]
+            r2, mc2, _, ok35_2 = s2_map[lbl]
+            badge = "🛡️ **GO (DD≤35%)**" if (ok35_1 and ok35_2) else "✅ **GO (DD≤40%)**"
+            winners.append((r2["avg_usd_mo"], badge, lbl, r1, r2, mc1, mc2))
     winners.sort(reverse=True)
 
     lines.extend(["", "### 🏆 BAGIAN 4: Rekap Kandidat Lulus `✅ GO` di S1 & S2 (Diurutkan Profit Stress S2)"])
     if not winners:
         lines.append("- *(Belum ada skenario yang lulus `✅ GO` penuh di kedua rezim S1 & S2.)*")
-    for _, lbl, r1, r2, mc1, mc2 in winners:
+    for _, badge, lbl, r1, r2, mc1, mc2 in winners:
         lines.append(
-            f"- ✅ **`{lbl}`** → S1 `${r1['avg_usd_mo']:+.2f}/bln` ({fmt_rp(r1['avg_usd_mo'])}, `WR {r1['wr']:.1f}%`, `PF {r1['pf']:.2f}`, `DD -{r1['max_dd']:.1f}%`, `MC DD50 {mc1['sh_dd50']:.1f}%`) | "
+            f"- {badge} **`{lbl}`** → S1 `${r1['avg_usd_mo']:+.2f}/bln` ({fmt_rp(r1['avg_usd_mo'])}, `WR {r1['wr']:.1f}%`, `PF {r1['pf']:.2f}`, `DD -{r1['max_dd']:.1f}%`, `MC DD50 {mc1['sh_dd50']:.1f}%`) | "
             f"S2 `${r2['avg_usd_mo']:+.2f}/bln` ({fmt_rp(r2['avg_usd_mo'])}, `WR {r2['wr']:.1f}%`, `PF {r2['pf']:.2f}`, `DD -{r2['max_dd']:.1f}%`, `MC DD50 {mc2['sh_dd50']:.1f}%`)"
         )
 
     # BAGIAN 5: Audit Pasti SL/Rugi Beruntun Terburuk
     focus_cfgs = [
-        ("X5 Mode A · TP 1.00%", CROSS_CONFIGS[7]),
-        ("X7 Mode B · TP 1.00%", CROSS_CONFIGS[9]),
-        ("X10 Mode B+ · TP 0.85%", CROSS_CONFIGS[12]),
+        ("A2 Mode A 0.35 · TP 1.00%", CROSS_CONFIGS[3]),
+        ("B2 Mode B 0.35 · TP 1.00%", CROSS_CONFIGS[12]),
+        ("B8 Mode B 0.38 · TP 1.00% [Brk-10%]", CROSS_CONFIGS[18]),
+        ("B10 Mode B 0.38 · TP 0.85% [Brk-10%]", CROSS_CONFIGS[20]),
     ]
     lines.extend([
         "",
-        "### 📉 BAGIAN 5: Audit Pasti SL/Rugi Beruntun Terburuk (`Max Consecutive Losses` — Cross-Exchange)",
+        "### 📉 BAGIAN 5: Audit Pasti SL/Rugi Beruntun Terburuk (`Max Consecutive Losses` — Sweet-Spot)",
         "| Skenario & Mode | Rugi Beruntun Terburuk | Total Rugi Streak (`$` / `%`) | Periode Streak | SL Penuh Beruntun | TWRR MaxDD | Worst Day (`%` / `$`) |",
         "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
     ])
@@ -926,10 +932,13 @@ def build_report(cache, specs, start_ms, end_ms):
     ])
     active_days = max(1.0, SCAN_DAYS * (6.0 / 7.0))
     for short_name, cfg in focus_cfgs:
-        _, src, lim_off, tp1, tpa, sl, layers, ratio, mode, scap, cd_m = cfg
-        pre = cache[(src, lim_off, tp1, tpa, sl, layers)]
+        _, lim_off, tp1, tpa, sl, layers, ratio, mode, scap, cd_m, d_brake = cfg
+        pre = cache[(lim_off, tp1, tpa, sl, layers)]
         for mode_lbl, f_mult, slp in [("S1 Realistis", 1.0, 0.0002), ("S2 Stress", 2.0, 0.0005)]:
-            kw = dict(ratio=ratio, mode=mode, scale_cap=scap, cd_mins=cd_m, fund_mult=f_mult, slippage_taker=slp)
+            kw = dict(
+                ratio=ratio, mode=mode, scale_cap=scap, cd_mins=cd_m,
+                daily_brake_pct=d_brake, fund_mult=f_mult, slippage_taker=slp,
+            )
             day_ms = 86_400_000
             win_90 = 90 * day_ms
             step_30 = 30 * day_ms
@@ -955,17 +964,15 @@ def build_report(cache, specs, start_ms, end_ms):
 
 
 def main():
-    # Akhiri 2 hari sebelum hari ini agar daily zip data.binance.vision sudah lengkap 100%
     end_ms = int((time.time() - 2 * 86_400) * 1000)
     start_ms = end_ms - SCAN_DAYS * 86_400_000
     warmup_start_ms = start_ms - 7 * 86_400_000
 
-    print(f"🔀 BACKTEST UJI SILANG: BINANCE REAL TAKER-BUY → BYBIT V5 1M ({SCAN_DAYS} HARI)...")
+    print(f"🎯 UJI SILANG COMPOUNDING SWEET-SPOT: BINANCE REAL TAKER-BUY → BYBIT V5 1M ({SCAN_DAYS} HARI)...")
     specs = fetch_bybit_specs(P8_SYMBOLS)
     avail_syms = [s for s in P8_SYMBOLS if s in specs]
     print(f"  📋 Koin P8 aktif di Bybit V5: {len(avail_syms)}/{len(P8_SYMBOLS)}")
 
-    # 1. Tarik 15m + Real taker_buy_quote_vol dari data.binance.vision paralel
     print(f"  ⬇️ Tarik 15m + Real TakerBuy dari data.binance.vision ({len(avail_syms) + 1} koin)...")
     raw_bin_15m = {}
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
@@ -978,26 +985,21 @@ def main():
     btc_feat = prepare_binance_features(raw_bin_15m[BTC_SYMBOL])
     features_by_sym = {s: prepare_binance_features(raw_bin_15m[s]) for s in avail_syms}
 
-    # 2. Tarik Funding Riil Bybit V5
     print(f"  ⬇️ Tarik riwayat Funding Riil Bybit V5 ({len(avail_syms)} koin)...")
     bybit_funding = {}
     for sym in avail_syms:
         bybit_funding[sym] = fetch_bybit_funding_history(sym, warmup_start_ms, end_ms)
 
-    # 3. Ekstrak kandidat & tarik 1m ASLI Bybit V5
-    cands_cross, cands_proxy, bars_1m_by_sym = extract_dual_candidates_and_bybit_1m(
+    cands_cross, bars_1m_by_sym = extract_cross_candidates_and_bybit_1m(
         features_by_sym, btc_feat, bybit_funding, start_ms, end_ms
     )
-    print(f"  🎯 Kandidat: Cross Real TakerBuy = {len(cands_cross)} | Kontrol Proxy = {len(cands_proxy)}")
+    print(f"  🎯 Total Kandidat Cross Real TakerBuy: {len(cands_cross)}")
 
-    unique_keys = sorted(set((c[1], c[2], c[3], c[4], c[5], c[6]) for c in CROSS_CONFIGS))
-    print(f"  ⚡ Prekomputasi simulasi 1-menit ASLI Bybit ({len(unique_keys)} profil eksekusi)...")
-    cache = precompute_outcomes(
-        {"cross": cands_cross, "proxy": cands_proxy},
-        bars_1m_by_sym, bybit_funding, unique_keys
-    )
+    unique_keys = sorted(set((c[1], c[2], c[3], c[4], c[5]) for c in CROSS_CONFIGS))
+    print(f"  ⚡ Prekomputasi simulasi 1-menit ASLI Bybit ({len(unique_keys)} profil TP: 1.00% & 0.85%)...")
+    cache = precompute_outcomes(cands_cross, bars_1m_by_sym, bybit_funding, unique_keys)
 
-    print("  🧮 Menjalankan seluruh 14 skenario S1, S2, Walk-Forward, Streak & Monte Carlo 2000x...")
+    print(f"  🧮 Menjalankan seluruh {len(CROSS_CONFIGS)} skenario S1, S2, Walk-Forward, Streak & Monte Carlo 2000x...")
     report = build_report(cache, specs, start_ms, end_ms)
     print("\n" + report)
 
@@ -1005,7 +1007,7 @@ def main():
     if summary_path:
         with open(summary_path, "a", encoding="utf-8") as f:
             f.write(report + "\n")
-        print(f"\n✅ Laporan uji silang berhasil ditulis ke GITHUB_STEP_SUMMARY ({summary_path}).")
+        print(f"\n✅ Laporan sweet-spot compounding berhasil ditulis ke GITHUB_STEP_SUMMARY ({summary_path}).")
 
 
 if __name__ == "__main__":
