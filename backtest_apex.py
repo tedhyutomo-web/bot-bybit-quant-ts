@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 ====================================================================================
-BACKTEST BYBIT V5 — AETHER V15.6 UNIFIED (100% 1:1 EXACT 14-ENGINE + TWRR INVARIANT)
+BACKTEST BYBIT V5 — AETHER V16.0 UNIFIED (100% 1:1 EXACT 14-ENGINE + TWRR INVARIANT)
 ====================================================================================
 Arsitektur 1:1 Eksak dengan Quant Lab (Phase 53, 54, 80, 86, 89):
   1. Sinyal 15m Eksak dari `data.binance.vision` (`taker_buy_quote_volume` asli):
@@ -117,15 +117,15 @@ HRS_CORE = {2, 6, 15, 16, 23}
 EXTRA_S = {0, 4, 7, 8, 11, 12, 19, 20}
 EU_HRS = {8, 9, 10, 11, 12}
 
-# Parameter Terkunci AETHER V15.6 UNIFIED (Withdrawal-Invariant TWRR)
+# Parameter Terkunci AETHER V16.0 UNIFIED (Withdrawal-Invariant TWRR)
 UNIFIED_CFG = {
-    "base_scale": 1.08,
-    "base_risk": 2.65,
-    "base_beta": 6.09,
-    "base_tot": 21.0,
-    "base_intra": 10.08,
-    "base_cta": 17.85,
-    "post_prop_eff": 0.76,
+    "base_scale": 1.38,
+    "base_risk": 3.65,
+    "base_beta": 8.70,
+    "base_tot": 30.0,
+    "base_intra": 14.40,
+    "base_cta": 25.50,
+    "post_prop_eff": 0.72,
     "post_risk_fac": 0.95,
     "post_cap_fac": 0.80,
     "cb_eq_pct": 0.055,
@@ -145,6 +145,17 @@ UNIFIED_CFG = {
     "max_pos_cap": 64,
     "max_single_notional": 25000.0,
     "wd_floor": 120.0,
+    "margin_reserve_lev": 10.0,
+    # Konversi Margin Menganggur UTA -> BYUSDT (100% CVR) + USDe (100% CVR) sejak Hari ke-1
+    "uta_yield_enabled": True,
+    "uta_usdt_liquid_frac": 0.20,   # 20% USDT likuid (min $15) untuk settlement PnL/funding bebas bunga pinjam
+    "uta_usdt_liquid_min": 15.0,
+    "uta_byusdt_frac": 0.00,        # 0% BYUSDT (100% lepas tangan via auto-rebalance USDe API V5)
+    "uta_usde_frac": 0.80,          # 80% ekuitas UTA di atas buffer likuid -> USDe (100% CVR, 100% otomatis)
+    "byusdt_apr_s1": 0.0250,        # Konservatif S1 (base Easy Earn + bonus)
+    "byusdt_apr_s2": 0.0130,        # Stress S2 (base APR minimum)
+    "usde_apr_s1": 0.0475,          # Realistis S1 (Bybit USDe APR ~4.75%)
+    "usde_apr_s2": 0.0350,          # Stress S2 (konservatif)
 }
 
 # ====================================================================================
@@ -1146,7 +1157,7 @@ def extract_all_14_engines(
 
 
 # ====================================================================================
-# SIMULATOR PORTOFOLIO TWRR WITHDRAWAL-INVARIANT (AETHER V15.6 UNIFIED)
+# SIMULATOR PORTOFOLIO TWRR WITHDRAWAL-INVARIANT (AETHER V16.0 UNIFIED)
 # ====================================================================================
 def run_unified_portfolio(
     stream: List[Tuple[int, int, float, str, int, float, float, int, float, float]],
@@ -1155,6 +1166,7 @@ def run_unified_portfolio(
     mode: str = "SPLIT_50",  # WD_100, SPLIT_50, COMP_100, RANDOM_FREE
     seed: int = 42,
     mc_runs: int = MC_RUNS,
+    is_stress: bool = False,
 ) -> Dict[str, Any]:
     cfg = UNIFIED_CFG
     n_days = max(1, int((end_ms - start_ms) // DAY_MS) + 1)
@@ -1172,6 +1184,7 @@ def run_unified_portfolio(
     nav_peak = 1.0
     twrr_mdd = 0.0
     total_wd = 0.0
+    total_uta_yield = 0.0
     wins = 0
     n_tr = 0
     gp = 0.0
@@ -1201,37 +1214,50 @@ def run_unified_portfolio(
             rand_wd_days[d] = rng.uniform(0.25, 0.90)
             d += rng.randint(25, 110)
 
+    pending_wd = False
+
     def do_withdraw_check(cur_di: int) -> None:
-        nonlocal eq, total_wd, next_wd_day, wd_watermark, wd_cycle
+        nonlocal eq, total_wd, next_wd_day, wd_watermark, wd_cycle, pending_wd
+        rlev = cfg.get("margin_reserve_lev", 10.0)
+        open_not = intra_not + cta_not
+        safe_floor = max(cfg["wd_floor"], open_not / rlev) if rlev > 0 else cfg["wd_floor"]
         if mode == "WD_100":
+            triggered = False
             while cur_di >= next_wd_day:
-                if eq > cfg["wd_floor"]:
-                    w = eq - cfg["wd_floor"]
+                triggered = True
+                next_wd_day += 30
+            if triggered or pending_wd:
+                if eq > safe_floor:
+                    w = eq - safe_floor
                     eq -= w
                     total_wd += w
                     wd_cycle += 1
-                    wd_ledger.append((wd_cycle, cur_di, w, cfg["wd_floor"], eq))
-                next_wd_day += 30
+                    wd_ledger.append((wd_cycle, cur_di, w, safe_floor, eq))
+                    pending_wd = (safe_floor > cfg["wd_floor"] + 1.0)
+                else:
+                    pending_wd = (eq > cfg["wd_floor"] + 1.0)
         elif mode == "SPLIT_50":
             while cur_di >= next_wd_day:
-                if eq > wd_watermark:
-                    w = (eq - wd_watermark) * 0.50
-                    eq -= w
-                    wd_watermark = eq
-                    total_wd += w
-                    wd_cycle += 1
-                    wd_ledger.append((wd_cycle, cur_di, w, wd_watermark, eq))
+                if eq > wd_watermark and eq > safe_floor:
+                    w = min((eq - wd_watermark) * 0.50, eq - safe_floor)
+                    if w > 0.0:
+                        eq -= w
+                        wd_watermark = max(wd_watermark, eq)
+                        total_wd += w
+                        wd_cycle += 1
+                        wd_ledger.append((wd_cycle, cur_di, w, wd_watermark, eq))
                 next_wd_day += 30
         elif mode == "RANDOM_FREE":
             for rd in list(rand_wd_days.keys()):
                 if cur_di >= rd:
                     frac = rand_wd_days.pop(rd)
-                    if eq > 90.0:
-                        w = (eq - 90.0) * frac
-                        eq -= w
-                        total_wd += w
-                        wd_cycle += 1
-                        wd_ledger.append((wd_cycle, cur_di, w, 90.0, eq))
+                    if eq > safe_floor + 5.0:
+                        w = min((eq - cfg["wd_floor"]) * frac, eq - safe_floor)
+                        if w > 0.0:
+                            eq -= w
+                            total_wd += w
+                            wd_cycle += 1
+                            wd_ledger.append((wd_cycle, cur_di, w, safe_floor, eq))
 
     for en_ts, ex_ts, u_pnl, sym, side, u_not, slp, k, vr, sdown in stream:
         if k >= len(W_P85):
@@ -1281,9 +1307,30 @@ def run_unified_portfolio(
             if 0 <= di < n_days:
                 day_nav[di] = nav
             if di > last_day_idx:
+                elapsed_d = di - last_day_idx
+                # Akrual bunga pasif 24/7 margin UTA yang dikonversi ke BYUSDT + USDe sejak Hari ke-1
+                if cfg.get("uta_yield_enabled", False) and eq > cfg.get("uta_usdt_liquid_min", 15.0):
+                    liq_buf = max(cfg.get("uta_usdt_liquid_min", 15.0), eq * cfg.get("uta_usdt_liquid_frac", 0.20))
+                    conv_pool = max(0.0, eq - liq_buf)
+                    w_by = cfg.get("uta_byusdt_frac", 0.40)
+                    w_ue = cfg.get("uta_usde_frac", 0.40)
+                    w_sum = max(w_by + w_ue, 1e-9)
+                    apr_by = cfg.get("byusdt_apr_s2", 0.013) if is_stress else cfg.get("byusdt_apr_s1", 0.025)
+                    apr_ue = cfg.get("usde_apr_s2", 0.035) if is_stress else cfg.get("usde_apr_s1", 0.0475)
+                    blended_apr = (w_by * apr_by + w_ue * apr_ue) / w_sum
+                    y_amt = conv_pool * (blended_apr / 365.0) * elapsed_d
+                    if y_amt > 0.0:
+                        prev_y_eq = max(eq, 1.0)
+                        eq += y_amt
+                        total_uta_yield += y_amt
+                        nav *= (1.0 + y_amt / prev_y_eq)
+                        if nav > nav_peak:
+                            nav_peak = nav
+                        if 0 <= di < n_days:
+                            day_nav[di] = nav
                 dret = (nav / max(cur_day_nav_start, 1e-9)) - 1.0
                 daily_rets.append(dret)
-                for _ in range(di - last_day_idx - 1):
+                for _ in range(elapsed_d - 1):
                     daily_rets.append(0.0)
                 if len(daily_rets) > 16:
                     daily_rets = daily_rets[-16:]
@@ -1314,7 +1361,7 @@ def run_unified_portfolio(
             tt_cur = cfg["base_tot"] * eff_r
             it_cur = cfg["base_intra"] * eff_r
             ct_cur = cfg["base_cta"] * eff_r
-            pos_g = 34
+            pos_g = 36
         else:
             base_at_120_r = cfg["wd_floor"] / 60.0
             eff_eq = min(eq, 50000.0)
@@ -1327,7 +1374,7 @@ def run_unified_portfolio(
             tt_cur = cfg["base_tot"] * base_at_120_r * cap_mult
             it_cur = cfg["base_intra"] * base_at_120_r * cap_mult
             ct_cur = cfg["base_cta"] * base_at_120_r * cap_mult
-            pos_g = min(cfg["max_pos_cap"], int(round(34 + (eff_eq - cfg["wd_floor"]) / 40.0)))
+            pos_g = min(cfg["max_pos_cap"], int(round(36 + (eff_eq - cfg["wd_floor"]) / 40.0)))
 
         if active_cnt >= pos_g:
             continue
@@ -1335,12 +1382,13 @@ def run_unified_portfolio(
 
         # PERISAI TWRR-DD + RELATIVE CPPI (100% KEBAL WD & ANTI DEATH-FREEZE)
         cur_dd_frac = max(0.0, 1.0 - nav / nav_peak)
-        cppi_m = max(0.22, (max(1.0 - cur_dd_frac / cfg["cppi_dd_cap"], 0.0)) ** cfg["cppi_pow"])
-        if cur_dd_frac > cfg["dd_brake_start"]:
+        if cur_dd_frac <= cfg["dd_brake_start"]:
+            cppi_m = 1.0
+            dd_brake = 1.0
+        else:
+            cppi_m = max(0.22, (max(1.0 - cur_dd_frac / cfg["cppi_dd_cap"], 0.0)) ** cfg["cppi_pow"])
             pr_d = min(1.0, (cur_dd_frac - cfg["dd_brake_start"]) / max(cfg["dd_brake_full"] - cfg["dd_brake_start"], 1e-6))
             dd_brake = max(cfg["dd_brake_floor"], (1.0 - pr_d) ** 1.35)
-        else:
-            dd_brake = 1.0
         prot_m = min(cppi_m, dd_brake)
         vr_m = cfg["vr_mult"] if (is_intra and vr > cfg["vr_th"]) else 1.0
 
@@ -1539,6 +1587,7 @@ def run_unified_portfolio(
         "mc_pos": mc_prob_pos, "mc_dd50": mc_dd50,
         "verdict": verdict, "wf_blocks": wf_blocks,
         "wd_ledger": wd_ledger, "eng_stats": eng_stats,
+        "uta_yield": total_uta_yield,
     }
 
 
@@ -1561,9 +1610,9 @@ def render_report(
     d0 = datetime.fromtimestamp(start_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
     d1 = datetime.fromtimestamp(end_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
     lines = [
-        f"## 🎯 UJI SILANG BYBIT V5 1:1 — `AETHER V15.6 UNIFIED (14 Mesin w_p85 · TWRR Withdrawal-Invariant)` ({SCAN_DAYS} HARI)",
+        f"## 🎯 UJI SILANG BYBIT V5 1:1 — `AETHER V16.0 UNIFIED (14 Mesin w_p85 · TWRR Withdrawal-Invariant)` ({SCAN_DAYS} HARI)",
         f"- **Rentang Data:** `{d0}` s/d `{d1}` | **Koin Aktif Bybit:** `{n_active_coins}/24` | **Kurs:** `Rp {FX_IDR:,.0f}/USD` | **Durasi Run:** `{elapsed_s:.1f}s`",
-        f"- **Eksekusi 1:1:** Sinyal 15m Real TakerBuy CVD (`data.binance.vision`) → Eksekusi 1-Menit Asli Bybit V5 (`{cache_1m.fetches}` chunk baru, `{cache_1m.hits}` cache hit) + Funding Riil Bybit + Perisai TWRR Kebal WD.",
+        f"- **Eksekusi 1:1:** Sinyal 15m Real TakerBuy CVD (`data.binance.vision`) → Eksekusi 1-Menit Asli Bybit V5 (`{cache_1m.fetches}` chunk baru, `{cache_1m.hits}` cache hit) + Funding Riil Bybit + Perisai TWRR Kebal WD + **Margin UTA `USDe` (80% Auto-Rebalance 100% Lepas Tangan) Bunga 24/7 sejak Hari ke-1** (buffer `20%` USDT likuid).", 
         "",
     ]
 
@@ -1572,14 +1621,14 @@ def render_report(
         ("### 🔥 BAGIAN 2: Stress-Test S2 Bybit (Penetrasi Post-Only `0.02%` + Funding Bayar `2x` + Slip `0.05%`)", res_s2),
     ]:
         lines.append(title)
-        lines.append("| Perilaku User (`AETHER V15.6 UNIFIED · 1 Config Tunggal`) | Thn 1 / Thn 2 (TWRR) | Total/Hari (`Rp`) | WD + Eq Kerja → Total Wealth | Trd (`Trd/H`) | WR / PF / TWRR MaxDD | Med `$120` / Surv | Roll 12x (`Pos/WDD`) | MC (`Pos / DD>=50%`) | Verdict |")
+        lines.append("| Perilaku User (`AETHER V16.0 UNIFIED · 1 Config Tunggal`) | Thn 1 / Thn 2 (TWRR) | Total/Hari (`Rp`) | WD + Eq Kerja → Total Wealth | Trd (`Trd/H`) | WR / PF / TWRR MaxDD | Med `$120` / Surv | Roll 12x (`Pos/WDD`) | MC (`Pos / DD>=50%`) | Verdict |")
         lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
         for label, r in group:
             d120_s = f"{r['d120']:.0f}h" if r["d120"] is not None else "-"
             lines.append(
                 f"| **{label}** | `{r['y1_ret']:+.1f}%` / `{r['y2_ret']:+.1f}%` | "
                 f"**`${r['daily_total']:.2f}/h`** (`{fmt_rp(r['daily_total'])}`) | "
-                f"WD `${r['wd']:,.0f}` + Eq `${r['eq']:,.0f}` → **`${r['wealth']:,.0f}`** | "
+                f"WD `${r['wd']:,.0f}` + Eq `${r['eq']:,.0f}` (Yield UTA `${r.get('uta_yield', 0.0):,.1f}`) → **`${r['wealth']:,.0f}`** | "
                 f"`{r['n_tr']}` (`{r['n_tr']/r['n_days']:.1f}/h`) | "
                 f"**{r['wr']:.1f}%** / PF `{r['pf']:.2f}` / `-{r['twrr_mdd']:.1f}%` | "
                 f"`{d120_s}` / `{r['surv']:.0f}%` | `{r['roll_pos']}/{r['n_blocks']}` (`-{r['worst_bdd']:.1f}%`) | "
@@ -1638,7 +1687,7 @@ def render_report(
 # SELF-TEST SINTETIS OFFLINE (VERIFIKASI 14 MESIN + TWRR TANPA JARINGAN)
 # ====================================================================================
 def run_self_test() -> int:
-    print("Menjalankan self-test offline AETHER V15.6 UNIFIED...")
+    print("Menjalankan self-test offline AETHER V16.0 UNIFIED...")
     rng = random.Random(2027)
     end_ms = int(datetime(2026, 12, 31, tzinfo=timezone.utc).timestamp() * 1000)
     start_ms = end_ms - 180 * DAY_MS
@@ -1666,7 +1715,7 @@ def run_self_test() -> int:
     r1 = [(lbl, run_unified_portfolio(stream, start_ms, end_ms, mode=m, mc_runs=100)) for lbl, m in modes]
     cache = Bybit1mCache(enabled=False)
     rep = render_report(r1, r1, start_ms, end_ms, 24, cache, 0.2)
-    assert "AETHER V15.6 UNIFIED" in rep
+    assert "AETHER V16.0 UNIFIED" in rep
     assert "BAGIAN 4: Atribusi 14 Mesin" in rep
     for lbl, r in r1:
         assert r["n_tr"] > 50, f"Trade terlalu sedikit pada {lbl}"
@@ -1679,7 +1728,7 @@ def run_self_test() -> int:
 # MAIN ENTRYPOINT (GITHUB ACTIONS READY)
 # ====================================================================================
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Backtest Bybit V5 1:1 AETHER V15.6 UNIFIED")
+    parser = argparse.ArgumentParser(description="Backtest Bybit V5 1:1 AETHER V16.0 UNIFIED")
     parser.add_argument("--self-test", action="store_true", help="Jalankan verifikasi sintetik offline")
     args = parser.parse_args()
     if args.self_test:
@@ -1691,7 +1740,7 @@ def main() -> int:
     end_ms = ((now_ms // DAY_MS) * DAY_MS) - BAR15_MS
     start_ms = end_ms - SCAN_DAYS * DAY_MS
 
-    print(f"🚀 Memulai Uji Silang Bybit V5 1:1 — AETHER V15.6 UNIFIED ({SCAN_DAYS} hari)...", flush=True)
+    print(f"🚀 Memulai Uji Silang Bybit V5 1:1 — AETHER V16.0 UNIFIED ({SCAN_DAYS} hari)...", flush=True)
     specs = fetch_bybit_instruments()
     active_coins = [c for c in COINS_24 if c in specs] if specs else list(COINS_24)
     print(f"📡 Koin terverifikasi di Bybit V5 Linear: {len(active_coins)}/24", flush=True)
@@ -1731,8 +1780,8 @@ def main() -> int:
         ("U3. COMP_100 (Full Compound 100%)", "COMP_100"),
         ("U4. RANDOM_FREE (Tarik Acak Semaunya)", "RANDOM_FREE"),
     ]
-    res_s1 = [(lbl, run_unified_portfolio(st_s1, start_ms, end_ms, mode=m, mc_runs=MC_RUNS)) for lbl, m in modes]
-    res_s2 = [(lbl, run_unified_portfolio(st_s2, start_ms, end_ms, mode=m, mc_runs=MC_RUNS)) for lbl, m in modes]
+    res_s1 = [(lbl, run_unified_portfolio(st_s1, start_ms, end_ms, mode=m, mc_runs=MC_RUNS, is_stress=False)) for lbl, m in modes]
+    res_s2 = [(lbl, run_unified_portfolio(st_s2, start_ms, end_ms, mode=m, mc_runs=MC_RUNS, is_stress=True)) for lbl, m in modes]
 
     report = render_report(res_s1, res_s2, start_ms, end_ms, len(bars15_by_sym), cache_1m, time.time() - t0)
     print("\n" + report, flush=True)
