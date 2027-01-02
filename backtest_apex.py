@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 ====================================================================================
-BACKTEST BYBIT V5 — AETHER V16.0 UNIFIED (100% 1:1 EXACT 14-ENGINE + TWRR INVARIANT)
+BACKTEST BYBIT V5 — AETHER V16.1 UNIFIED (100% 1:1 EXACT 14-ENGINE + TWRR INVARIANT)
 ====================================================================================
 Arsitektur 1:1 Eksak dengan Quant Lab (Phase 53, 54, 80, 86, 89):
   1. Sinyal 15m Eksak dari `data.binance.vision` (`taker_buy_quote_volume` asli):
@@ -117,8 +117,11 @@ HRS_CORE = {2, 6, 15, 16, 23}
 EXTRA_S = {0, 4, 7, 8, 11, 12, 19, 20}
 EU_HRS = {8, 9, 10, 11, 12}
 
-# Parameter Terkunci AETHER V16.0 UNIFIED (Withdrawal-Invariant TWRR)
+# Parameter Terkunci AETHER V16.1 UNIFIED (Withdrawal-Invariant TWRR)
 UNIFIED_CFG = {
+    # Dual-Gear Smooth Ramp: g1 (saat modal $60, anti-DD Blok 1) -> g2 (penuh di lantai $120, >$3/hari)
+    "g1_scale": 1.20,
+    "g1_tot": 24.0,
     "base_scale": 1.38,
     "base_risk": 3.65,
     "base_beta": 8.70,
@@ -1157,7 +1160,7 @@ def extract_all_14_engines(
 
 
 # ====================================================================================
-# SIMULATOR PORTOFOLIO TWRR WITHDRAWAL-INVARIANT (AETHER V16.0 UNIFIED)
+# SIMULATOR PORTOFOLIO TWRR WITHDRAWAL-INVARIANT (AETHER V16.1 UNIFIED)
 # ====================================================================================
 def run_unified_portfolio(
     stream: List[Tuple[int, int, float, str, int, float, float, int, float, float]],
@@ -1354,13 +1357,17 @@ def run_unified_portfolio(
             continue
 
         if eq <= cfg["wd_floor"]:
+            prog = max(0.0, min(1.0, (eq - 60.0) / max(cfg["wd_floor"] - 60.0, 1.0)))
+            sc_b = cfg.get("g1_scale", cfg["base_scale"]) + (cfg["base_scale"] - cfg.get("g1_scale", cfg["base_scale"])) * prog
+            tot_b = cfg.get("g1_tot", cfg["base_tot"]) + (cfg["base_tot"] - cfg.get("g1_tot", cfg["base_tot"])) * prog
+            rk_b = sc_b * (cfg["base_risk"] / cfg["base_scale"])
             eff_r = max(eq, 25.0) / 60.0
-            sm_cur = cfg["base_scale"] * eff_r
-            rk_cur = cfg["base_risk"] * eff_r
-            bt_cur = cfg["base_beta"] * eff_r
-            tt_cur = cfg["base_tot"] * eff_r
-            it_cur = cfg["base_intra"] * eff_r
-            ct_cur = cfg["base_cta"] * eff_r
+            sm_cur = sc_b * eff_r
+            rk_cur = rk_b * eff_r
+            bt_cur = (tot_b * 0.29) * eff_r
+            tt_cur = tot_b * eff_r
+            it_cur = (tot_b * 0.48) * eff_r
+            ct_cur = (tot_b * 0.85) * eff_r
             pos_g = 36
         else:
             base_at_120_r = cfg["wd_floor"] / 60.0
@@ -1610,7 +1617,7 @@ def render_report(
     d0 = datetime.fromtimestamp(start_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
     d1 = datetime.fromtimestamp(end_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
     lines = [
-        f"## 🎯 UJI SILANG BYBIT V5 1:1 — `AETHER V16.0 UNIFIED (14 Mesin w_p85 · TWRR Withdrawal-Invariant)` ({SCAN_DAYS} HARI)",
+        f"## 🎯 UJI SILANG BYBIT V5 1:1 — `AETHER V16.1 UNIFIED (14 Mesin w_p85 · TWRR Withdrawal-Invariant)` ({SCAN_DAYS} HARI)",
         f"- **Rentang Data:** `{d0}` s/d `{d1}` | **Koin Aktif Bybit:** `{n_active_coins}/24` | **Kurs:** `Rp {FX_IDR:,.0f}/USD` | **Durasi Run:** `{elapsed_s:.1f}s`",
         f"- **Eksekusi 1:1:** Sinyal 15m Real TakerBuy CVD (`data.binance.vision`) → Eksekusi 1-Menit Asli Bybit V5 (`{cache_1m.fetches}` chunk baru, `{cache_1m.hits}` cache hit) + Funding Riil Bybit + Perisai TWRR Kebal WD + **Margin UTA `USDe` (80% Auto-Rebalance 100% Lepas Tangan) Bunga 24/7 sejak Hari ke-1** (buffer `20%` USDT likuid).", 
         "",
@@ -1621,7 +1628,7 @@ def render_report(
         ("### 🔥 BAGIAN 2: Stress-Test S2 Bybit (Penetrasi Post-Only `0.02%` + Funding Bayar `2x` + Slip `0.05%`)", res_s2),
     ]:
         lines.append(title)
-        lines.append("| Perilaku User (`AETHER V16.0 UNIFIED · 1 Config Tunggal`) | Thn 1 / Thn 2 (TWRR) | Total/Hari (`Rp`) | WD + Eq Kerja → Total Wealth | Trd (`Trd/H`) | WR / PF / TWRR MaxDD | Med `$120` / Surv | Roll 12x (`Pos/WDD`) | MC (`Pos / DD>=50%`) | Verdict |")
+        lines.append("| Perilaku User (`AETHER V16.1 UNIFIED · 1 Config Tunggal`) | Thn 1 / Thn 2 (TWRR) | Total/Hari (`Rp`) | WD + Eq Kerja → Total Wealth | Trd (`Trd/H`) | WR / PF / TWRR MaxDD | Med `$120` / Surv | Roll 12x (`Pos/WDD`) | MC (`Pos / DD>=50%`) | Verdict |")
         lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
         for label, r in group:
             d120_s = f"{r['d120']:.0f}h" if r["d120"] is not None else "-"
@@ -1687,7 +1694,7 @@ def render_report(
 # SELF-TEST SINTETIS OFFLINE (VERIFIKASI 14 MESIN + TWRR TANPA JARINGAN)
 # ====================================================================================
 def run_self_test() -> int:
-    print("Menjalankan self-test offline AETHER V16.0 UNIFIED...")
+    print("Menjalankan self-test offline AETHER V16.1 UNIFIED...")
     rng = random.Random(2027)
     end_ms = int(datetime(2026, 12, 31, tzinfo=timezone.utc).timestamp() * 1000)
     start_ms = end_ms - 180 * DAY_MS
@@ -1715,7 +1722,7 @@ def run_self_test() -> int:
     r1 = [(lbl, run_unified_portfolio(stream, start_ms, end_ms, mode=m, mc_runs=100)) for lbl, m in modes]
     cache = Bybit1mCache(enabled=False)
     rep = render_report(r1, r1, start_ms, end_ms, 24, cache, 0.2)
-    assert "AETHER V16.0 UNIFIED" in rep
+    assert "AETHER V16.1 UNIFIED" in rep
     assert "BAGIAN 4: Atribusi 14 Mesin" in rep
     for lbl, r in r1:
         assert r["n_tr"] > 50, f"Trade terlalu sedikit pada {lbl}"
@@ -1728,7 +1735,7 @@ def run_self_test() -> int:
 # MAIN ENTRYPOINT (GITHUB ACTIONS READY)
 # ====================================================================================
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Backtest Bybit V5 1:1 AETHER V16.0 UNIFIED")
+    parser = argparse.ArgumentParser(description="Backtest Bybit V5 1:1 AETHER V16.1 UNIFIED")
     parser.add_argument("--self-test", action="store_true", help="Jalankan verifikasi sintetik offline")
     args = parser.parse_args()
     if args.self_test:
@@ -1740,7 +1747,7 @@ def main() -> int:
     end_ms = ((now_ms // DAY_MS) * DAY_MS) - BAR15_MS
     start_ms = end_ms - SCAN_DAYS * DAY_MS
 
-    print(f"🚀 Memulai Uji Silang Bybit V5 1:1 — AETHER V16.0 UNIFIED ({SCAN_DAYS} hari)...", flush=True)
+    print(f"🚀 Memulai Uji Silang Bybit V5 1:1 — AETHER V16.1 UNIFIED ({SCAN_DAYS} hari)...", flush=True)
     specs = fetch_bybit_instruments()
     active_coins = [c for c in COINS_24 if c in specs] if specs else list(COINS_24)
     print(f"📡 Koin terverifikasi di Bybit V5 Linear: {len(active_coins)}/24", flush=True)
