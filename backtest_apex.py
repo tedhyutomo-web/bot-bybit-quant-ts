@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 ====================================================================================
-BACKTEST BYBIT V5 — AETHER V15.2 UNIFIED (100% 1:1 EXACT 14-ENGINE + TWRR INVARIANT)
+BACKTEST BYBIT V5 — AETHER V15.6 UNIFIED (100% 1:1 EXACT 14-ENGINE + TWRR INVARIANT)
 ====================================================================================
 Arsitektur 1:1 Eksak dengan Quant Lab (Phase 53, 54, 80, 86, 89):
   1. Sinyal 15m Eksak dari `data.binance.vision` (`taker_buy_quote_volume` asli):
@@ -101,7 +101,7 @@ ENGINE_NAMES = [
 ]
 W_P85 = [
     4.63, 3.67, 6.20, 4.75,
-    1.84, 3.20, 3.55, 1.34,
+    1.84, 3.20, 3.55, 0.00,
     7.20, 1.34, 5.22, 0.00,
     2.95, 5.20,
 ]
@@ -117,21 +117,21 @@ HRS_CORE = {2, 6, 15, 16, 23}
 EXTRA_S = {0, 4, 7, 8, 11, 12, 19, 20}
 EU_HRS = {8, 9, 10, 11, 12}
 
-# Parameter Terkunci AETHER V15.2 UNIFIED (Withdrawal-Invariant TWRR)
+# Parameter Terkunci AETHER V15.6 UNIFIED (Withdrawal-Invariant TWRR)
 UNIFIED_CFG = {
-    "base_scale": 0.95,
-    "base_risk": 2.20,
-    "base_beta": 4.80,
-    "base_tot": 16.0,
-    "base_intra": 8.0,
-    "base_cta": 14.0,
-    "post_prop_eff": 0.82,
-    "post_risk_fac": 1.00,
-    "post_cap_fac": 0.85,
+    "base_scale": 1.08,
+    "base_risk": 2.65,
+    "base_beta": 6.09,
+    "base_tot": 21.0,
+    "base_intra": 10.08,
+    "base_cta": 17.85,
+    "post_prop_eff": 0.76,
+    "post_risk_fac": 0.95,
+    "post_cap_fac": 0.80,
     "cb_eq_pct": 0.055,
     "dd_brake_start": 0.10,
     "dd_brake_full": 0.28,
-    "dd_brake_floor": 0.30,
+    "dd_brake_floor": 0.28,
     "cppi_dd_cap": 0.45,
     "cppi_pow": 1.25,
     "vr_th": 1.70,
@@ -1146,7 +1146,7 @@ def extract_all_14_engines(
 
 
 # ====================================================================================
-# SIMULATOR PORTOFOLIO TWRR WITHDRAWAL-INVARIANT (AETHER V15.2 UNIFIED)
+# SIMULATOR PORTOFOLIO TWRR WITHDRAWAL-INVARIANT (AETHER V15.6 UNIFIED)
 # ====================================================================================
 def run_unified_portfolio(
     stream: List[Tuple[int, int, float, str, int, float, float, int, float, float]],
@@ -1561,7 +1561,7 @@ def render_report(
     d0 = datetime.fromtimestamp(start_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
     d1 = datetime.fromtimestamp(end_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
     lines = [
-        f"## 🎯 UJI SILANG BYBIT V5 1:1 — `AETHER V15.2 UNIFIED (14 Mesin w_p85 · TWRR Withdrawal-Invariant)` ({SCAN_DAYS} HARI)",
+        f"## 🎯 UJI SILANG BYBIT V5 1:1 — `AETHER V15.6 UNIFIED (14 Mesin w_p85 · TWRR Withdrawal-Invariant)` ({SCAN_DAYS} HARI)",
         f"- **Rentang Data:** `{d0}` s/d `{d1}` | **Koin Aktif Bybit:** `{n_active_coins}/24` | **Kurs:** `Rp {FX_IDR:,.0f}/USD` | **Durasi Run:** `{elapsed_s:.1f}s`",
         f"- **Eksekusi 1:1:** Sinyal 15m Real TakerBuy CVD (`data.binance.vision`) → Eksekusi 1-Menit Asli Bybit V5 (`{cache_1m.fetches}` chunk baru, `{cache_1m.hits}` cache hit) + Funding Riil Bybit + Perisai TWRR Kebal WD.",
         "",
@@ -1572,7 +1572,7 @@ def render_report(
         ("### 🔥 BAGIAN 2: Stress-Test S2 Bybit (Penetrasi Post-Only `0.02%` + Funding Bayar `2x` + Slip `0.05%`)", res_s2),
     ]:
         lines.append(title)
-        lines.append("| Perilaku User (`AETHER V15.2 UNIFIED · 1 Config Tunggal`) | Thn 1 / Thn 2 (TWRR) | Total/Hari (`Rp`) | WD + Eq Kerja → Total Wealth | Trd (`Trd/H`) | WR / PF / TWRR MaxDD | Med `$120` / Surv | Roll 12x (`Pos/WDD`) | MC (`Pos / DD>=50%`) | Verdict |")
+        lines.append("| Perilaku User (`AETHER V15.6 UNIFIED · 1 Config Tunggal`) | Thn 1 / Thn 2 (TWRR) | Total/Hari (`Rp`) | WD + Eq Kerja → Total Wealth | Trd (`Trd/H`) | WR / PF / TWRR MaxDD | Med `$120` / Surv | Roll 12x (`Pos/WDD`) | MC (`Pos / DD>=50%`) | Verdict |")
         lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
         for label, r in group:
             d120_s = f"{r['d120']:.0f}h" if r["d120"] is not None else "-"
@@ -1638,7 +1638,7 @@ def render_report(
 # SELF-TEST SINTETIS OFFLINE (VERIFIKASI 14 MESIN + TWRR TANPA JARINGAN)
 # ====================================================================================
 def run_self_test() -> int:
-    print("Menjalankan self-test offline AETHER V15.2 UNIFIED...")
+    print("Menjalankan self-test offline AETHER V15.6 UNIFIED...")
     rng = random.Random(2027)
     end_ms = int(datetime(2026, 12, 31, tzinfo=timezone.utc).timestamp() * 1000)
     start_ms = end_ms - 180 * DAY_MS
@@ -1666,7 +1666,7 @@ def run_self_test() -> int:
     r1 = [(lbl, run_unified_portfolio(stream, start_ms, end_ms, mode=m, mc_runs=100)) for lbl, m in modes]
     cache = Bybit1mCache(enabled=False)
     rep = render_report(r1, r1, start_ms, end_ms, 24, cache, 0.2)
-    assert "AETHER V15.2 UNIFIED" in rep
+    assert "AETHER V15.6 UNIFIED" in rep
     assert "BAGIAN 4: Atribusi 14 Mesin" in rep
     for lbl, r in r1:
         assert r["n_tr"] > 50, f"Trade terlalu sedikit pada {lbl}"
@@ -1679,7 +1679,7 @@ def run_self_test() -> int:
 # MAIN ENTRYPOINT (GITHUB ACTIONS READY)
 # ====================================================================================
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Backtest Bybit V5 1:1 AETHER V15.2 UNIFIED")
+    parser = argparse.ArgumentParser(description="Backtest Bybit V5 1:1 AETHER V15.6 UNIFIED")
     parser.add_argument("--self-test", action="store_true", help="Jalankan verifikasi sintetik offline")
     args = parser.parse_args()
     if args.self_test:
@@ -1691,7 +1691,7 @@ def main() -> int:
     end_ms = ((now_ms // DAY_MS) * DAY_MS) - BAR15_MS
     start_ms = end_ms - SCAN_DAYS * DAY_MS
 
-    print(f"🚀 Memulai Uji Silang Bybit V5 1:1 — AETHER V15.2 UNIFIED ({SCAN_DAYS} hari)...", flush=True)
+    print(f"🚀 Memulai Uji Silang Bybit V5 1:1 — AETHER V15.6 UNIFIED ({SCAN_DAYS} hari)...", flush=True)
     specs = fetch_bybit_instruments()
     active_coins = [c for c in COINS_24 if c in specs] if specs else list(COINS_24)
     print(f"📡 Koin terverifikasi di Bybit V5 Linear: {len(active_coins)}/24", flush=True)
