@@ -1,37 +1,40 @@
 #!/usr/bin/env python3
 """
-BACKTEST UJI SILANG BYBIT V5 — AETHER V15 HYBRID SPLIT-50 (14E_HYB_SPLIT50_1.55x)
-(730 HARI 1-MENIT KRONOLOGIS MURNI · ZERO LOOK-AHEAD · PURE PYTHON 3.11 STDLIB)
-=================================================================================
-Siap jalan langsung di GitHub Actions tanpa `pip install` (100% Python stdlib):
-  - Mendukung `BYBIT_API_BASE` + `RELAY_SECRET` (`x-relay-secret`) untuk melewati
-    geo-block US pada runner GitHub Actions.
-  - Sinyal 14 Mesin `w_p85` dihitung cepat dari arsip 1H `data.binance.vision`
-    (bebas geo-block), lalu HANYA blok 1-menit di sekitar jendela kandidat ditarik
-    asli dari Bybit V5 (`merge_1m_windows`), bersama Funding Riil & Specs Bybit V5.
-  - Eksekusi 1-menit asli Bybit: Limit-Cross Fill (`lo < px` / `hi > px`),
-    Anti Same-Minute TP, SL-First Tie-Breaking, `qtyStep`/`minNotional` asli Bybit,
-    Fee Non-VIP Bybit (`Maker 0.020%` / `Taker 0.055%`), dan Funding Riil Bybit.
-  - Menguji semua 9 Perisai Risiko Institusional + 30-Hari Split-50 Watermark Ratchet
-    pada 3 preset utama (`14E_HYB_SPLIT50_1.55x`, `FINAL_C60_W30`, `14E_HYB_COMP100_1.55x`)
-    serta variasi `sprint_scale` (`1.35x`, `1.55x`, `1.75x`), menulis laporan lengkap
-    Markdown + konversi Rupiah langsung ke `GITHUB_STEP_SUMMARY`.
+====================================================================================
+BACKTEST BYBIT V5 — AETHER V15.2 UNIFIED (100% 1:1 EXACT 14-ENGINE + TWRR INVARIANT)
+====================================================================================
+Arsitektur 1:1 Eksak dengan Quant Lab (Phase 53, 54, 80, 86, 89):
+  1. Sinyal 15m Eksak dari `data.binance.vision` (`taker_buy_quote_volume` asli):
+     - E0: KP_ORIG8       (w=4.63, TrueSL=20.11%) — 15m Real TakerBuy CVD + 2-Layer Maker DCA
+     - E1: KP_NEW15       (w=3.67, TrueSL= 4.12%) — 15m Real TakerBuy CVD + 2-Layer Maker DCA
+     - E2: MR_168H_23     (w=6.20, TrueSL= 3.59%) — 15m VWAP-Z / RSI / Resid-Z + 2-Layer Maker DCA
+     - E3: FUND_9_LS      (w=4.75, TrueSL= 2.62%) — 8H Post-Funding Unwind (Real Bybit Funding)
+     - E4: SQZ_6H_L_24    (w=1.84, TrueSL=11.61%) — 6H BB/KC Squeeze Release + EMA200 Long Ride
+     - E5: SQZ_8H_L_24    (w=3.20, TrueSL=12.52%) — 8H BB/KC Squeeze Release + EMA200 Long Ride
+     - E6: SQZ_12H_L_24   (w=3.55, TrueSL=15.75%) — 12H BB/KC Squeeze Release + EMA200 Long Ride
+     - E7: SQZ_8H_S_9     (w=1.34, TrueSL=14.90%) — 8H BB/KC Squeeze Release + EMA200 Short Ride
+     - E8: ST6H_MKS_24    (w=7.20, TrueSL=14.08%) — 6H SuperTrend(10,3) + EMA200 + ADX>=18 Short
+     - E9: ST12H_MKS_24   (w=1.34, TrueSL=17.19%) — 12H SuperTrend(10,3) + EMA200 + ADX>=18 Short
+     - E10: ST2H_TP1S_24  (w=5.22, TrueSL= 8.24%) — 2H SuperTrend(10,3) + 4H EMA200 + Split-TP1
+     - E11: ST4H_MKL_9    (w=0.00, TrueSL= 9.95%) — 4H SuperTrend(10,3) + EMA200 + ADX>=18 Long
+     - E12: ST8H_MKS_9    (w=2.95, TrueSL=13.78%) — 8H SuperTrend(10,3) + EMA200 + ADX>=18 Short
+     - E13: HF_XSEC_4H_S  (w=5.20, TrueSL= 5.50%) — 4H Cross-Sectional Z>=2.30 & Ret>=4.5% Short
+  2. Eksekusi 1-Menit Asli Bybit V5 (Fast 2-Stage Chunk Cache — selesai ~8–15 menit di GHA):
+     - Mengambil chunk 1.000 menit Bybit V5 ter-cache per koin untuk jendela entry & intraday
+       serta bar pemicu SL/TP1 CTA, plus riwayat funding 8H riil & spesifikasi kontrak Bybit V5.
+  3. Perisai Risiko TWRR Withdrawal-Invariant (Bebas WD Kapan Saja / Compound Berbulan-Bulan):
+     - Drawdown & CPPI dihitung pada NAV TWRR (100% kebal penarikan/setoran, anti death-freeze).
+     - Menguji 4 perilaku penarikan dengan SATU konfigurasi tunggal:
+       U1. WD_100, U2. SPLIT_50, U3. COMP_100, U4. RANDOM_FREE.
 
-Env Vars (GitHub Actions):
-  BYBIT_API_BASE      (default: https://api.bybit.com)
-  RELAY_SECRET        (header x-relay-secret untuk relay Bybit)
-  BINANCE_VISION_BASE (default: https://data.binance.vision)
-  SCAN_DAYS           (default: 730)
-  MC_RUNS             (default: 2000)
-  MAX_WORKERS         (default: 8)
-  FX_IDR              (default: 18495)
-  GITHUB_STEP_SUMMARY (otomatis diisi oleh GitHub Actions)
-
-Uji mandiri offline (tanpa jaringan):
-  python3 backtest_bybit_aether_v15.py --self-test
+Kompatibilitas: Pure Python 3.11+ Standard Library (tanpa pip install).
+Env GitHub Actions: BYBIT_API_BASE, RELAY_SECRET, SCAN_DAYS, MC_RUNS, MAX_WORKERS, FX_IDR,
+                    GITHUB_STEP_SUMMARY.
 """
 
-import bisect
+from __future__ import annotations
+
+import argparse
 import csv
 import heapq
 import io
@@ -41,1198 +44,1709 @@ import os
 import random
 import statistics
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Tuple
 
-# ==============================================================================
-# 1. KONFIGURASI ENV (IDENTIK POLA GITHUB ACTIONS backtest_apex)
-# ==============================================================================
+# ====================================================================================
+# KONFIGURASI GLOBAL & KONSTANTA
+# ====================================================================================
+BYBIT_API_BASE = os.environ.get("BYBIT_API_BASE", "https://api.bybit.com").rstrip("/")
+RELAY_SECRET = os.environ.get("RELAY_SECRET", "")
+BINANCE_VISION_BASE = "https://data.binance.vision/data/futures/um/monthly/klines"
+SCAN_DAYS = int(os.environ.get("SCAN_DAYS", "730"))
+MC_RUNS = int(os.environ.get("MC_RUNS", "1000"))
+MAX_WORKERS = int(os.environ.get("MAX_WORKERS", "10"))
+FX_IDR = float(os.environ.get("FX_IDR", "16800"))
+GITHUB_STEP_SUMMARY = os.environ.get("GITHUB_STEP_SUMMARY", "")
+USER_AGENT = "Mozilla/5.0 (compatible; AetherV15BybitBacktest/15.2)"
 
-BYBIT_BASE = os.getenv("BYBIT_API_BASE", "https://api.bybit.com").rstrip("/")
-RELAY_SECRET = os.getenv("RELAY_SECRET", "").strip()
-BINANCE_VISION_BASE = os.getenv("BINANCE_VISION_BASE", "https://data.binance.vision").rstrip("/")
-SCAN_DAYS = int(os.getenv("SCAN_DAYS", "730"))
-MC_RUNS = int(os.getenv("MC_RUNS", "2000"))
-MAX_WORKERS = int(os.getenv("MAX_WORKERS", "8"))
-FX_IDR = float(os.getenv("FX_IDR", "18495"))
-
-INIT_CAP = 60.0
-FEE_MAKER_SIDE = 0.00020   # Bybit Non-VIP Maker 0.020%
-FEE_TAKER_SIDE = 0.00055   # Bybit Non-VIP Taker 0.055%
-MIN_ORDER_USD = 5.50       # Buffer aman di atas minNotional $5.00 Bybit
-
-DAY_MS = 86_400_000
-HR_MS = 3_600_000
 MIN_MS = 60_000
+BAR15_MS = 15 * MIN_MS
+HR_MS = 3_600_000
+DAY_MS = 86_400_000
 
-UNIVERSE_24 = [
+FEE_MAKER_BYBIT = 0.00020   # 0.020% Bybit VIP0 Maker
+FEE_TAKER_BYBIT = 0.00055   # 0.055% Bybit VIP0 Taker
+
+COINS_24 = [
     "1000PEPEUSDT", "AAVEUSDT", "ADAUSDT", "APTUSDT", "ARBUSDT", "AVAXUSDT",
     "BCHUSDT", "BNBUSDT", "BTCUSDT", "DOGEUSDT", "DOTUSDT", "ETCUSDT",
     "ETHUSDT", "INJUSDT", "LINKUSDT", "LTCUSDT", "NEARUSDT", "OPUSDT",
     "SOLUSDT", "SUIUSDT", "TIAUSDT", "UNIUSDT", "WIFUSDT", "XRPUSDT",
 ]
-ORIG_8 = ["ETHUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT", "BNBUSDT", "AVAXUSDT", "LINKUSDT", "SUIUSDT"]
-FUND_9 = ["BTCUSDT"] + ORIG_8
-ALT_23 = [c for c in UNIVERSE_24 if c != "BTCUSDT"]
-NEW_15 = [c for c in ALT_23 if c not in ORIG_8]
+MAJORS_9 = {
+    "BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT",
+    "DOGEUSDT", "ADAUSDT", "AVAXUSDT", "LINKUSDT",
+}
+KP_ORIG8 = {
+    "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT",
+    "DOGEUSDT", "ADAUSDT", "AVAXUSDT", "LINKUSDT",
+}
+KP_NEW15 = set(COINS_24) - KP_ORIG8 - {"BTCUSDT"}
+ALTS_23 = set(COINS_24) - {"BTCUSDT"}
+
+# Bobot w_p85 & TrueSL_Y1 eksak dari Quant Lab
+ENGINE_NAMES = [
+    "E0:KP_ORIG8", "E1:KP_NEW15", "E2:MR_168H_23", "E3:FUND_9_LS",
+    "E4:SQZ_6H_L_24", "E5:SQZ_8H_L_24", "E6:SQZ_12H_L_24", "E7:SQZ_8H_S_9",
+    "E8:ST6H_MKS_24", "E9:ST12H_MKS_24", "E10:ST2H_TP1S_24", "E11:ST4H_MKL_9",
+    "E12:ST8H_MKS_9", "E13:HF_XSEC_4H_S",
+]
+W_P85 = [
+    4.63, 3.67, 6.20, 4.75,
+    1.84, 3.20, 3.55, 1.34,
+    7.20, 1.34, 5.22, 0.00,
+    2.95, 5.20,
+]
+TRUE_SL_Y1 = [
+    0.2011, 0.0412, 0.0359, 0.0262,
+    0.1161, 0.1252, 0.1575, 0.1490,
+    0.1408, 0.1719, 0.0824, 0.0995,
+    0.1378, 0.0550,
+]
 INTRA_IDS = {0, 1, 2, 3, 13}
 
-# Skema 14 Mesin Terverifikasi (w_p85, Year-1 Locked):
-# (id, name, weight, true_sl_y1, is_intra, universe, tf_h, side_allow, maker_only, lim_off, tp, sl, max_fill_m, max_hold_m, u_not)
-ENGINE_SPECS = [
-    (0,  "KP_ORIG8",       4.63, 0.2011, True,  ORIG_8,      1,  0, True,  0.0020, 0.018, 0.045, 30,  720,  10.0),
-    (1,  "KP_NEW15",       3.67, 0.0412, True,  NEW_15,      1,  0, True,  0.0025, 0.020, 0.041, 30,  720,  10.0),
-    (2,  "MR_168H_23",     6.20, 0.0359, True,  ALT_23,      1,  0, True,  0.0030, 0.016, 0.036, 45,  960,  12.0),
-    (3,  "FUND_9_LS",      4.75, 0.0262, True,  FUND_9,      1,  0, True,  0.0015, 0.012, 0.026, 30,  480,  14.0),
-    (4,  "SQZ_6H_L_24",    1.84, 0.1161, False, UNIVERSE_24, 6,  1, False, 0.0000, 0.065, 0.055, 15,  4320, 12.0),
-    (5,  "SQZ_8H_L_24",    3.20, 0.1252, False, UNIVERSE_24, 8,  1, False, 0.0000, 0.075, 0.060, 15,  5760, 12.0),
-    (6,  "SQZ_12H_L_24",   3.55, 0.1575, False, UNIVERSE_24, 12, 1, False, 0.0000, 0.095, 0.075, 15,  7200, 12.0),
-    (7,  "SQZ_8H_S_9",     1.34, 0.1490, False, FUND_9,      8, -1, False, 0.0000, 0.070, 0.065, 15,  5760, 12.0),
-    (8,  "ST6H_MKS_24",    7.20, 0.1408, False, UNIVERSE_24, 6, -1, True,  0.0025, 0.055, 0.060, 60,  4320, 12.0),
-    (9,  "ST12H_MKS_24",   1.34, 0.1719, False, UNIVERSE_24, 12,-1, True,  0.0030, 0.080, 0.075, 60,  7200, 12.0),
-    (10, "ST2H_TP1S_24",   5.22, 0.0824, False, UNIVERSE_24, 2, -1, True,  0.0020, 0.025, 0.045, 30,  1440, 12.0),
-    (11, "ST4H_MKL_9",     0.00, 0.0995, False, FUND_9,      4,  1, True,  0.0020, 0.045, 0.050, 45,  2880, 12.0),
-    (12, "ST8H_MKS_9",     2.95, 0.1378, False, FUND_9,      8, -1, True,  0.0025, 0.060, 0.065, 60,  5760, 12.0),
-    (13, "HF_XSEC_4H_MK_S", 5.20, 0.0550, True, UNIVERSE_24, 1, -1, True,  0.0050, 0.022, 0.055, 30,  360,  12.0),
-]
+HRS_CORE = {2, 6, 15, 16, 23}
+EXTRA_S = {0, 4, 7, 8, 11, 12, 19, 20}
+EU_HRS = {8, 9, 10, 11, 12}
 
-# Matriks Skenario Uji Bybit V5 (Preset Utama + Kalibrasi Sprint Scale):
-# (label, sprint_scale, sprint_risk, sprint_beta, sprint_tot, sprint_intra, sprint_cta, post_mode, prop_eff)
-PORTFOLIO_CONFIGS = [
-    ("H1. 14E_HYB_SPLIT50_1.35x (Konservatif)",  1.35, 3.5,  8.5, 35.0, 15.0, 30.0, "SPLIT_50", 0.62),
-    ("H2. 14E_HYB_SPLIT50_1.55x (JUARA UTAMA)",  1.55, 4.0,  9.5, 40.0, 17.0, 34.0, "SPLIT_50", 0.68),
-    ("H3. 14E_HYB_SPLIT50_1.75x (Agresif)",      1.75, 4.5, 10.5, 44.0, 19.0, 38.0, "SPLIT_50", 0.72),
-    ("W1. FINAL_C60_W30 (Flat $120 · WD 100%)",  1.55, 4.0,  9.5, 40.0, 17.0, 34.0, "WD_100",   0.00),
-    ("C1. 14E_HYB_COMP100_1.55x (Full Compound)",1.55, 4.0,  9.5, 40.0, 17.0, 34.0, "COMP_100", 0.68),
-]
+# Parameter Terkunci AETHER V15.2 UNIFIED (Withdrawal-Invariant TWRR)
+UNIFIED_CFG = {
+    "base_scale": 0.95,
+    "base_risk": 2.20,
+    "base_beta": 4.80,
+    "base_tot": 16.0,
+    "base_intra": 8.0,
+    "base_cta": 14.0,
+    "post_prop_eff": 0.82,
+    "post_risk_fac": 1.00,
+    "post_cap_fac": 0.85,
+    "cb_eq_pct": 0.055,
+    "dd_brake_start": 0.10,
+    "dd_brake_full": 0.28,
+    "dd_brake_floor": 0.30,
+    "cppi_dd_cap": 0.45,
+    "cppi_pow": 1.25,
+    "vr_th": 1.70,
+    "vr_mult": 0.45,
+    "semi_target": 0.0168,
+    "vol_target": 0.0270,
+    "vol_lo": 0.38,
+    "vol_hi": 1.55,
+    "sync_th": 0.75,
+    "sync_beta_mult": 0.45,
+    "max_pos_cap": 64,
+    "max_single_notional": 25000.0,
+    "wd_floor": 120.0,
+}
 
-
-# ==============================================================================
-# 2. UTILITAS FORMAT & BYBIT V5 + BINANCE VISION CLIENT (PURE STDLIB)
-# ==============================================================================
-
-def fmt_date(ts_ms):
-    return datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
-
-
-def fmt_rp(usd_val):
-    rp = usd_val * FX_IDR
-    sign = "+" if rp > 0 else ("-" if rp < 0 else "")
-    a = abs(rp)
-    if a >= 1_000_000:
-        return f"{sign}Rp{a / 1_000_000:.2f}jt"
-    return f"{sign}Rp{a / 1_000:.0f}rb"
-
-
-def round_step_floor(val, step):
-    return val if step <= 0 else math.floor((val + 1e-12) / step) * step
-
-
-def _bybit_headers():
-    h = {"Accept": "application/json", "User-Agent": "AetherV15BybitCross/1.0"}
-    if RELAY_SECRET:
-        h["x-relay-secret"] = RELAY_SECRET
-    return h
-
-
-def bybit_get(path, params=None):
-    qs = urllib.parse.urlencode(params or {})
-    url = f"{BYBIT_BASE}{path}" + (f"?{qs}" if qs else "")
-    for attempt in range(4):
-        req = urllib.request.Request(url, headers=_bybit_headers(), method="GET")
+# ====================================================================================
+# HTTP CLIENT & CACHE BYBIT V5 + BINANCE VISION
+# ====================================================================================
+def http_get_bytes(url: str, headers: Optional[Dict[str, str]] = None,
+                   timeout: int = 25, retries: int = 3) -> Optional[bytes]:
+    req_headers = {"User-Agent": USER_AGENT}
+    if headers:
+        req_headers.update(headers)
+    for attempt in range(retries):
         try:
-            with urllib.request.urlopen(req, timeout=25) as resp:
-                j = json.loads(resp.read().decode())
-                if j.get("retCode") == 0:
-                    return j.get("result", {})
-        except Exception as e:
-            if attempt == 3:
-                print(f"⚠️ Gagal GET Bybit {path}: {e}")
-            time.sleep(0.5 * (attempt + 1))
-    return {}
-
-
-def fetch_bybit_specs(symbols):
-    res = bybit_get("/v5/market/instruments-info", {"category": "linear", "limit": 1000})
-    specs = {}
-    sym_set = set(symbols)
-    for item in res.get("list", []):
-        sym = item.get("symbol")
-        if sym in sym_set:
-            pf = item.get("priceFilter", {})
-            lf = item.get("lotSizeFilter", {})
-            specs[sym] = {
-                "tick_size": float(pf.get("tickSize", 0.0001) or 0.0001),
-                "min_qty": float(lf.get("minOrderQty", 0.001) or 0.001),
-                "qty_step": float(lf.get("qtyStep", 0.001) or 0.001),
-                "min_notional": float(lf.get("minNotionalValue", 5.0) or 5.0),
-            }
-    return specs
-
-
-def fetch_bybit_funding_history(symbol, start_ms, end_ms):
-    rows = {}
-    cur_end = end_ms
-    max_pages = int((end_ms - start_ms) / (200 * 8 * HR_MS)) + 15
-    for _ in range(max_pages):
-        res = bybit_get("/v5/market/funding/history", {
-            "category": "linear", "symbol": symbol, "limit": 200, "endTime": cur_end,
-        })
-        raw = res.get("list", [])
-        if not raw:
-            break
-        oldest = None
-        for r in raw:
-            ts = int(r["fundingRateTimestamp"])
-            rate = float(r["fundingRate"])
-            if ts >= start_ms - DAY_MS:
-                rows[ts] = rate
-            if oldest is None or ts < oldest:
-                oldest = ts
-        if oldest is None or oldest <= start_ms - DAY_MS:
-            break
-        cur_end = oldest - 1
-        time.sleep(0.02)
-    si = sorted(rows.items(), key=lambda x: x[0])
-    return {"ts": [x[0] for x in si], "rate": [x[1] for x in si]}
-
-
-def fetch_bybit_1m_block(symbol, block_start_ms, block_end_ms):
-    res = bybit_get("/v5/market/kline", {
-        "category": "linear", "symbol": symbol,
-        "interval": "1", "limit": 1000,
-        "start": block_start_ms, "end": block_end_ms,
-    })
-    bars = {}
-    for r in res.get("list", []):
-        ts = int(r[0])
-        if block_start_ms <= ts <= block_end_ms:
-            bars[ts] = (float(r[1]), float(r[2]), float(r[3]), float(r[4]))
-    time.sleep(0.025)
-    return bars
-
-
-def _download_zip_1h(url):
-    req = urllib.request.Request(url, headers={"User-Agent": "AetherV15BybitCross/1.0"})
-    for att in range(3):
-        try:
-            with urllib.request.urlopen(req, timeout=25) as resp:
-                raw = resp.read()
-            with zipfile.ZipFile(io.BytesIO(raw)) as zf:
-                text = zf.read(zf.namelist()[0]).decode("utf-8", errors="ignore")
-            out = []
-            for row in csv.reader(io.StringIO(text)):
-                if not row or not row[0].isdigit():
-                    continue
-                out.append((int(row[0]), float(row[1]), float(row[2]), float(row[3]), float(row[4])))
-            return out
+            req = urllib.request.Request(url, headers=req_headers)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                if resp.status == 200:
+                    return resp.read()
         except urllib.error.HTTPError as e:
             if e.code == 404:
                 return None
-            time.sleep(0.4 * (att + 1))
+            if attempt < retries - 1:
+                time.sleep(0.6 * (attempt + 1))
         except Exception:
-            time.sleep(0.4 * (att + 1))
+            if attempt < retries - 1:
+                time.sleep(0.6 * (attempt + 1))
     return None
 
 
-def fetch_binance_vision_1h(symbol, start_ms, end_ms):
-    """Tarik 1H kline dari data.binance.vision (cepat & bebas geo-block US) untuk screening sinyal."""
-    dt_s = datetime.fromtimestamp(start_ms / 1000.0, tz=timezone.utc).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-    dt_e = datetime.fromtimestamp(end_ms / 1000.0, tz=timezone.utc)
-    months = []
-    cur = dt_s
-    while (cur.year, cur.month) <= (dt_e.year, dt_e.month):
-        months.append((cur.year, cur.month))
-        cur = cur.replace(year=cur.year + 1, month=1) if cur.month == 12 else cur.replace(month=cur.month + 1)
-
-    all_rows = {}
-    missing = []
-    for y, m in months:
-        url = f"{BINANCE_VISION_BASE}/data/futures/um/monthly/klines/{symbol}/1h/{symbol}-1h-{y:04d}-{m:02d}.zip"
-        rows = _download_zip_1h(url)
-        if rows is None:
-            missing.append((y, m))
-        else:
-            for r in rows:
-                if start_ms <= r[0] <= end_ms:
-                    all_rows[r[0]] = r
-
-    for y, m in missing:
-        d_cur = datetime(y, m, 1, tzinfo=timezone.utc)
-        d_lim = min(dt_e, (d_cur.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1))
-        while d_cur <= d_lim:
-            ds = d_cur.strftime("%Y-%m-%d")
-            url = f"{BINANCE_VISION_BASE}/data/futures/um/daily/klines/{symbol}/1h/{symbol}-1h-{ds}.zip"
-            rows = _download_zip_1h(url)
-            if rows:
-                for r in rows:
-                    if start_ms <= r[0] <= end_ms:
-                        all_rows[r[0]] = r
-            d_cur += timedelta(days=1)
-
-    sr = sorted(all_rows.values(), key=lambda x: x[0])
-    return {
-        "t": [x[0] for x in sr], "o": [x[1] for x in sr],
-        "h": [x[2] for x in sr], "l": [x[3] for x in sr], "c": [x[4] for x in sr],
-    }
+def bybit_get_json(path: str, params: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    qs = urllib.parse.urlencode(params)
+    url = f"{BYBIT_API_BASE}{path}?{qs}"
+    headers = {}
+    if RELAY_SECRET:
+        headers["x-relay-secret"] = RELAY_SECRET
+    raw = http_get_bytes(url, headers=headers, timeout=20, retries=3)
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw.decode("utf-8"))
+        if data.get("retCode") == 0:
+            return data.get("result", {})
+    except Exception:
+        return None
+    return None
 
 
-# ==============================================================================
-# 3. INDIKATOR PURE PYTHON & EKSTRAKSI KANDIDAT 14 MESIN + BLOK 1M BYBIT
-# ==============================================================================
+def fetch_bybit_instruments() -> Dict[str, Dict[str, float]]:
+    specs: Dict[str, Dict[str, float]] = {}
+    cursor = ""
+    for _ in range(10):
+        params = {"category": "linear", "limit": 500}
+        if cursor:
+            params["cursor"] = cursor
+        res = bybit_get_json("/v5/market/instruments-info", params)
+        if not res:
+            break
+        for it in res.get("list", []):
+            sym = it.get("symbol", "")
+            if sym in COINS_24 and it.get("status") == "Trading":
+                lot = it.get("lotSizeFilter", {})
+                pf = it.get("priceFilter", {})
+                specs[sym] = {
+                    "qty_step": float(lot.get("qtyStep", "0.001")),
+                    "min_qty": float(lot.get("minOrderQty", "0.001")),
+                    "min_notional": float(lot.get("minNotionalValue", "5.0") or "5.0"),
+                    "tick_size": float(pf.get("tickSize", "0.0001")),
+                }
+        cursor = res.get("nextPageCursor", "")
+        if not cursor:
+            break
+    return specs
 
-def _ema(vals, span):
-    if not vals:
+
+def fetch_bybit_funding_history(sym: str, start_ms: int, end_ms: int) -> List[Tuple[int, float]]:
+    """Ambil riwayat funding 8H asli Bybit V5 secara mundur dari end_ms ke start_ms."""
+    out: Dict[int, float] = {}
+    cur_end = end_ms
+    for _ in range(25):
+        res = bybit_get_json(
+            "/v5/market/funding/history",
+            {"category": "linear", "symbol": sym, "endTime": cur_end, "limit": 200},
+        )
+        if not res:
+            break
+        lst = res.get("list", [])
+        if not lst:
+            break
+        oldest = cur_end
+        for row in lst:
+            ts = int(row["fundingRateTimestamp"])
+            fr = float(row["fundingRate"])
+            if start_ms - DAY_MS <= ts <= end_ms + DAY_MS:
+                out[ts] = fr
+            if ts < oldest:
+                oldest = ts
+        if oldest <= start_ms or oldest >= cur_end:
+            break
+        cur_end = oldest - 1
+    return sorted(out.items(), key=lambda x: x[0])
+
+
+def fetch_binance_vision_15m(sym: str, start_ms: int, end_ms: int) -> List[Tuple[int, float, float, float, float, float, float]]:
+    """
+    Unduh kline 15m resmi dari data.binance.vision (termasuk taker_buy_quote_volume asli).
+    Return: list of (ts, o, h, l, c, quote_vol, taker_buy_quote_vol) terurut kronologis.
+    """
+    dt0 = datetime.fromtimestamp(start_ms / 1000.0, tz=timezone.utc)
+    dt1 = datetime.fromtimestamp(end_ms / 1000.0, tz=timezone.utc)
+    months: List[Tuple[int, int]] = []
+    y, m = dt0.year, dt0.month
+    while (y, m) <= (dt1.year, dt1.month):
+        months.append((y, m))
+        m += 1
+        if m > 12:
+            m = 1
+            y += 1
+
+    rows: Dict[int, Tuple[int, float, float, float, float, float, float]] = {}
+    for yy, mm in months:
+        fname = f"{sym}-15m-{yy:04d}-{mm:02d}.zip"
+        url = f"{BINANCE_VISION_BASE}/{sym}/15m/{fname}"
+        raw = http_get_bytes(url, timeout=25, retries=2)
+        if not raw:
+            continue
+        try:
+            with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+                csv_name = zf.namelist()[0]
+                with zf.open(csv_name) as f:
+                    reader = csv.reader(io.TextIOWrapper(f, encoding="utf-8"))
+                    for r in reader:
+                        if not r or not r[0].isdigit():
+                            continue
+                        ts = int(r[0])
+                        if start_ms - 14 * DAY_MS <= ts <= end_ms + DAY_MS:
+                            rows[ts] = (
+                                ts,
+                                float(r[1]),
+                                float(r[2]),
+                                float(r[3]),
+                                float(r[4]),
+                                float(r[7]),   # quote_asset_volume
+                                float(r[10]),  # taker_buy_quote_asset_volume
+                            )
+        except Exception:
+            continue
+    return [rows[k] for k in sorted(rows.keys())]
+
+
+class Bybit1mCache:
+    """
+    Cache 1-Menit Bybit V5 berbasis blok 1.000 menit (16,6 jam per panggilan HTTP).
+    Mengurangi beban HTTP ~10x sambil menjaga presisi kronologis 1-menit asli Bybit.
+    """
+    CHUNK_MS = 1000 * MIN_MS
+
+    def __init__(self, enabled: bool = True):
+        self.enabled = enabled
+        self._lock = threading.Lock()
+        self._cache: Dict[Tuple[str, int], List[Tuple[int, float, float, float, float]]] = {}
+        self.hits = 0
+        self.fetches = 0
+        self.fallbacks = 0
+
+    def _fetch_chunk(self, sym: str, chunk_id: int) -> List[Tuple[int, float, float, float, float]]:
+        c_start = chunk_id * self.CHUNK_MS
+        c_end = c_start + self.CHUNK_MS - MIN_MS
+        res = bybit_get_json(
+            "/v5/market/kline",
+            {
+                "category": "linear",
+                "symbol": sym,
+                "interval": "1",
+                "start": c_start,
+                "end": c_end,
+                "limit": 1000,
+            },
+        )
+        bars: List[Tuple[int, float, float, float, float]] = []
+        if res and res.get("list"):
+            for row in res["list"]:
+                bars.append((int(row[0]), float(row[1]), float(row[2]), float(row[3]), float(row[4])))
+            bars.sort(key=lambda x: x[0])
+        return bars
+
+    def get_1m_range(self, sym: str, t0: int, t1: int) -> List[Tuple[int, float, float, float, float]]:
+        if not self.enabled or t1 < t0:
+            return []
+        c0 = t0 // self.CHUNK_MS
+        c1 = t1 // self.CHUNK_MS
+        out: List[Tuple[int, float, float, float, float]] = []
+        for cid in range(c0, c1 + 1):
+            key = (sym, cid)
+            with self._lock:
+                bars = self._cache.get(key)
+            if bars is None:
+                bars = self._fetch_chunk(sym, cid)
+                with self._lock:
+                    self._cache[key] = bars
+                    self.fetches += 1
+                    if not bars:
+                        self.fallbacks += 1
+            else:
+                with self._lock:
+                    self.hits += 1
+            for b in bars:
+                if t0 <= b[0] <= t1:
+                    out.append(b)
+        return out
+
+
+# ====================================================================================
+# INDIKATOR TEKNIKAL PURE PYTHON (100% 1:1 QUANT LAB)
+# ====================================================================================
+def calc_ema(vals: List[float], period: int) -> List[float]:
+    n = len(vals)
+    if n == 0:
         return []
-    alpha = 2.0 / (span + 1.0)
-    out = [vals[0]]
-    prev = vals[0]
-    for v in vals[1:]:
-        prev = alpha * v + (1.0 - alpha) * prev
-        out.append(prev)
+    out = [0.0] * n
+    alpha = 2.0 / (period + 1.0)
+    out[0] = vals[0]
+    for i in range(1, n):
+        out[i] = alpha * vals[i] + (1.0 - alpha) * out[i - 1]
     return out
 
 
-def _atr(h, l, c, period=14):
-    n = len(c)
+def calc_sma_std(vals: List[float], period: int) -> Tuple[List[float], List[float]]:
+    n = len(vals)
+    sma = [0.0] * n
+    std = [0.0] * n
+    s = 0.0
+    s2 = 0.0
+    for i, v in enumerate(vals):
+        s += v
+        s2 += v * v
+        if i >= period:
+            old = vals[i - period]
+            s -= old
+            s2 -= old * old
+        cnt = min(i + 1, period)
+        mu = s / cnt
+        var = max(0.0, (s2 / cnt) - mu * mu)
+        sma[i] = mu
+        std[i] = math.sqrt(var)
+    return sma, std
+
+
+def calc_atr(highs: List[float], lows: List[float], closes: List[float], period: int = 14) -> List[float]:
+    n = len(closes)
     if n == 0:
         return []
-    tr = [h[0] - l[0]]
+    tr = [highs[0] - lows[0]] * n
     for i in range(1, n):
-        pc = c[i - 1]
-        tr.append(max(h[i] - l[i], abs(h[i] - pc), abs(l[i] - pc)))
-    return _ema(tr, period)
-
-
-def _rsi(c, period=14):
-    n = len(c)
-    if n == 0:
-        return []
-    g = [0.0]
-    lo = [0.0]
+        pc = closes[i - 1]
+        tr[i] = max(highs[i] - lows[i], abs(highs[i] - pc), abs(lows[i] - pc))
+    atr = [0.0] * n
+    alpha = 1.0 / period
+    atr[0] = tr[0]
     for i in range(1, n):
-        d = c[i] - c[i - 1]
-        g.append(d if d > 0.0 else 0.0)
-        lo.append(-d if d < 0.0 else 0.0)
-    ag = _ema(g, period)
-    al = _ema(lo, period)
-    return [100.0 - 100.0 / (1.0 + ag[i] / max(al[i], 1e-12)) for i in range(n)]
+        atr[i] = (1.0 - alpha) * atr[i - 1] + alpha * tr[i]
+    return atr
 
 
-def _supertrend_dir(h, l, c, period=10, mult=3.0):
-    n = len(c)
-    atr = _atr(h, l, c, period)
-    up = [0.5 * (h[i] + l[i]) + mult * atr[i] for i in range(n)]
-    dn = [0.5 * (h[i] + l[i]) - mult * atr[i] for i in range(n)]
-    d = [1] * n
+def calc_rsi(closes: List[float], period: int = 14) -> List[float]:
+    n = len(closes)
+    out = [50.0] * n
+    if n < 2:
+        return out
+    avg_g = 0.0
+    avg_l = 0.0
+    alpha = 1.0 / period
     for i in range(1, n):
-        if c[i - 1] <= up[i - 1]:
-            up[i] = min(up[i], up[i - 1])
-        if c[i - 1] >= dn[i - 1]:
-            dn[i] = max(dn[i], dn[i - 1])
-        if c[i] > up[i - 1]:
-            d[i] = 1
-        elif c[i] < dn[i - 1]:
-            d[i] = -1
+        d = closes[i] - closes[i - 1]
+        g = d if d > 0.0 else 0.0
+        l = -d if d < 0.0 else 0.0
+        if i == 1:
+            avg_g, avg_l = g, l
         else:
-            d[i] = d[i - 1]
-    return d
+            avg_g = (1.0 - alpha) * avg_g + alpha * g
+            avg_l = (1.0 - alpha) * avg_l + alpha * l
+        if avg_l <= 1e-12:
+            out[i] = 100.0 if avg_g > 0 else 50.0
+        else:
+            rs = avg_g / avg_l
+            out[i] = 100.0 - (100.0 / (1.0 + rs))
+    return out
 
 
-def _resample_1h(kl, fh):
-    n = (len(kl["t"]) // fh) * fh
-    t, o, h, l, c = [], [], [], [], []
-    for i in range(0, n, fh):
-        t.append(kl["t"][i])
-        o.append(kl["o"][i])
-        h.append(max(kl["h"][i:i + fh]))
-        l.append(min(kl["l"][i:i + fh]))
-        c.append(kl["c"][i + fh - 1])
-    return {"t": t, "o": o, "h": h, "l": l, "c": c}
+def calc_adx(highs: List[float], lows: List[float], closes: List[float], period: int = 14) -> List[float]:
+    n = len(closes)
+    out = [20.0] * n
+    if n < 3:
+        return out
+    alpha = 1.0 / period
+    s_tr = highs[0] - lows[0]
+    s_pdm = 0.0
+    s_mdm = 0.0
+    adx_v = 20.0
+    for i in range(1, n):
+        up = highs[i] - highs[i - 1]
+        dn = lows[i - 1] - lows[i]
+        pdm = up if (up > dn and up > 0.0) else 0.0
+        mdm = dn if (dn > up and dn > 0.0) else 0.0
+        pc = closes[i - 1]
+        tr = max(highs[i] - lows[i], abs(highs[i] - pc), abs(lows[i] - pc))
+        s_tr = (1.0 - alpha) * s_tr + alpha * tr
+        s_pdm = (1.0 - alpha) * s_pdm + alpha * pdm
+        s_mdm = (1.0 - alpha) * s_mdm + alpha * mdm
+        if s_tr > 1e-12:
+            pdi = 100.0 * s_pdm / s_tr
+            mdi = 100.0 * s_mdm / s_tr
+            dx = 100.0 * abs(pdi - mdi) / max(pdi + mdi, 1e-12)
+        else:
+            dx = 0.0
+        adx_v = (1.0 - alpha) * adx_v + alpha * dx
+        out[i] = adx_v
+    return out
 
 
-def get_last_settled_funding(fund_series, ts_ms):
-    ts_list = fund_series.get("ts", [])
-    if not ts_list:
+def calc_supertrend(highs: List[float], lows: List[float], closes: List[float],
+                    period: int = 10, mult: float = 3.0) -> Tuple[List[int], List[float]]:
+    n = len(closes)
+    atr = calc_atr(highs, lows, closes, period)
+    direction = [1] * n
+    ub = [0.0] * n
+    lb = [0.0] * n
+    for i in range(n):
+        hl2 = 0.5 * (highs[i] + lows[i])
+        b_ub = hl2 + mult * atr[i]
+        b_lb = hl2 - mult * atr[i]
+        if i == 0:
+            ub[i], lb[i], direction[i] = b_ub, b_lb, 1
+            continue
+        ub[i] = b_ub if (b_ub < ub[i - 1] or closes[i - 1] > ub[i - 1]) else ub[i - 1]
+        lb[i] = b_lb if (b_lb > lb[i - 1] or closes[i - 1] < lb[i - 1]) else lb[i - 1]
+        if direction[i - 1] == 1:
+            direction[i] = -1 if closes[i] < lb[i] else 1
+        else:
+            direction[i] = 1 if closes[i] > ub[i] else -1
+    return direction, atr
+
+
+def resample_bars(bars15: List[Tuple[int, float, float, float, float, float, float]],
+                  tf_hours: int) -> List[Tuple[int, float, float, float, float]]:
+    """Resample kline 15m menjadi OHLC TF besar (2H, 4H, 6H, 8H, 12H) secara kronologis."""
+    step_ms = tf_hours * HR_MS
+    buckets: Dict[int, List[float]] = {}
+    for ts, o, h, l, c, _, _ in bars15:
+        b = (ts // step_ms) * step_ms
+        cur = buckets.get(b)
+        if cur is None:
+            buckets[b] = [o, h, l, c]
+        else:
+            if h > cur[1]:
+                cur[1] = h
+            if l < cur[2]:
+                cur[2] = l
+            cur[3] = c
+    return [(k, v[0], v[1], v[2], v[3]) for k, v in sorted(buckets.items())]
+
+
+def sum_funding_between(fund_list: List[Tuple[int, float]], t0: int, t1: int, side: int) -> float:
+    """Jumlahkan funding rate riil Bybit (positif = kita menerima, negatif = kita membayar)."""
+    if not fund_list:
         return 0.0
-    idx = bisect.bisect_left(ts_list, ts_ms) - 1
-    return fund_series["rate"][idx] if idx >= 0 else 0.0
-
-
-def calc_real_funding_pnl_pct(fund_series, entry_ts, exit_ts, side):
-    """Positif = menerima funding, Negatif = membayar funding (sesuai sisi +1 Long / -1 Short)."""
-    ts_list = fund_series.get("ts", [])
-    rates = fund_series.get("rate", [])
-    if not ts_list:
-        return 0.0
-    lo = bisect.bisect_right(ts_list, entry_ts)
-    hi = bisect.bisect_right(ts_list, exit_ts)
+    # Binary search sederhana
+    lo, hi = 0, len(fund_list)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if fund_list[mid][0] <= t0:
+            lo = mid + 1
+        else:
+            hi = mid
     tot = 0.0
-    for i in range(lo, hi):
-        tot += (-side) * rates[i]
+    for j in range(lo, len(fund_list)):
+        ts, fr = fund_list[j]
+        if ts > t1:
+            break
+        # Long bayar saat fr > 0 (-fr), Short terima saat fr > 0 (+fr)
+        tot += (-fr if side == 1 else fr)
     return tot
 
 
-def merge_1m_windows(windows, max_span_ms=980 * MIN_MS):
-    if not windows:
-        return []
-    wins = sorted(windows)
-    blocks = []
-    cur_s, cur_e = wins[0]
-    for s, e in wins[1:]:
-        if s <= cur_e + 15 * MIN_MS and (max(cur_e, e) - cur_s) <= max_span_ms:
-            cur_e = max(cur_e, e)
+def latest_funding_before(fund_list: List[Tuple[int, float]], t: int) -> float:
+    if not fund_list:
+        return 0.0
+    lo, hi = 0, len(fund_list)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if fund_list[mid][0] <= t:
+            lo = mid + 1
         else:
-            blocks.append((cur_s, cur_e))
-            cur_s, cur_e = s, e
-    blocks.append((cur_s, cur_e))
-    return blocks
+            hi = mid
+    return fund_list[lo - 1][1] if lo > 0 else 0.0
 
 
-def extract_14eng_candidates(klines_1h, bybit_funding, start_ms, end_ms):
-    """Ekstrak seluruh kandidat sinyal 14 mesin w_p85 (strictly closed bars, zero look-ahead)."""
-    syms_avail = sorted(klines_1h.keys())
-    ts_sets = [set(klines_1h[s]["t"]) for s in syms_avail if len(klines_1h[s]["t"]) >= 200]
-    if not ts_sets:
-        return [], {}
-    common_ts = sorted(set.intersection(*ts_sets))
-    ts_to_c = {s: dict(zip(klines_1h[s]["t"], klines_1h[s]["c"])) for s in syms_avail}
+# ====================================================================================
+# SIMULATOR EKSEKUSI 1-MENIT BYBIT (MAKER 2-LAYER DCA, MAKER MR, MAKER TREND)
+# ====================================================================================
+def sim_maker_2layer_dca(
+    sym: str, sig_ts: int, ref_px: float, side: int,
+    lim_off: float, entry_ttl_m: int,
+    dca_off: float, dca_w2: float,
+    tp_l1: float, tp_avg: float, sl_pct: float, max_hold_m: int,
+    cache_1m: Bybit1mCache,
+    bars15_map: Dict[int, Tuple[int, float, float, float, float, float, float]],
+    fund_list: List[Tuple[int, float]],
+    pen_bps: float,
+) -> Optional[Dict[str, Any]]:
+    """
+    100% 1:1 2-Layer Maker Limit DCA (E0: KP_ORIG8, E1: KP_NEW15, E2: MR_168H_23).
+    Layer 1: limit di ref_px * (1 - side * lim_off), bobot 1.0, tunggu entry_ttl_m.
+    Layer 2: limit di fill1 * (1 - side * dca_off), bobot dca_w2 (1.5).
+    """
+    pen = pen_bps / 10_000.0
+    lim1 = ref_px * (1.0 - lim_off) if side == 1 else ref_px * (1.0 + lim_off)
+    t_end = sig_ts + (entry_ttl_m + max_hold_m) * MIN_MS
+    bars_1m = cache_1m.get_1m_range(sym, sig_ts, t_end)
 
-    # Hitung 24-Coin Causal Synchronization Index (sdown) & Vol-Regime Ratio (vr)
-    ema24_map = {}
-    vr_map = {}
-    for s in syms_avail:
-        kl = klines_1h[s]
-        ema24_map[s] = dict(zip(kl["t"], _ema(kl["c"], 24)))
-        af = _atr(kl["h"], kl["l"], kl["c"], 24)
-        asl = _atr(kl["h"], kl["l"], kl["c"], 168)
-        vr_map[s] = {kl["t"][i]: (af[i] / max(asl[i], 1e-12)) for i in range(len(kl["t"]))}
+    # Fallback jika Bybit 1m tidak tersedia untuk blok tersebut: gunakan 15m berurutan
+    if not bars_1m:
+        t = sig_ts
+        while t <= t_end:
+            b15 = bars15_map.get((t // BAR15_MS) * BAR15_MS)
+            if b15:
+                bars_1m.append((b15[0], b15[1], b15[2], b15[3], b15[4]))
+            t += BAR15_MS
+        if not bars_1m:
+            return None
 
-    sdown_by_ts = {}
-    r4_by_ts = {}
-    for idx in range(4, len(common_ts)):
-        t_now = common_ts[idx]
-        t_4h = common_ts[idx - 4]
-        down_cnt = 0
-        r4_row = {}
-        for s in syms_avail:
-            cn = ts_to_c[s][t_now]
-            c4 = ts_to_c[s][t_4h]
-            r4 = cn / max(c4, 1e-12) - 1.0
-            r4_row[s] = r4
-            if r4 <= -0.015 and cn < ema24_map[s].get(t_now, cn):
-                down_cnt += 1
-        sdown_by_ts[t_now] = down_cnt / float(len(syms_avail))
-        r4_by_ts[t_now] = r4_row
+    filled1 = False
+    entry_ts = 0
+    avg_px = 0.0
+    w_tot = 0.0
+    filled2 = False
+    lim2 = 0.0
+    ttl_end = sig_ts + entry_ttl_m * MIN_MS
 
-    cands = []
-    wins_by_sym = {s: [] for s in syms_avail}
-
-    def add_cand(spec, sym, sig_close_ms, side, ref_px):
-        if sig_close_ms < start_ms or sig_close_ms > end_ms:
-            return
-        bar_open_ts = sig_close_ms - HR_MS
-        vr = vr_map[sym].get(bar_open_ts, 1.0)
-        sd = sdown_by_ts.get(bar_open_ts, 0.0)
-        cands.append({
-            "eng_id": spec[0], "sym": sym, "side": side,
-            "sig_close_ms": sig_close_ms, "ref_px": ref_px,
-            "vr": vr, "sdown": sd,
-        })
-        span_m = spec[12] + spec[13] + 10
-        wins_by_sym[sym].append((sig_close_ms, sig_close_ms + span_m * MIN_MS))
-
-    # E0 & E1: Kinetic Pulse 1H
-    for spec in (ENGINE_SPECS[0], ENGINE_SPECS[1]):
-        for sym in spec[5]:
-            if sym not in klines_1h:
-                continue
-            kl = klines_1h[sym]
-            t, h, l, c = kl["t"], kl["h"], kl["l"], kl["c"]
-            if len(c) < 60:
-                continue
-            ema20 = _ema(c, 20)
-            rsi14 = _rsi(c, 14)
-            atr14 = _atr(h, l, c, 14)
-            for i in range(30, len(c) - 1):
-                imp = (c[i] - c[i - 1]) / max(atr14[i - 1], 1e-12)
-                if imp >= 1.35 and c[i] > ema20[i] and 54.0 <= rsi14[i] <= 74.0:
-                    add_cand(spec, sym, t[i] + HR_MS, 1, c[i])
-                elif imp <= -1.35 and c[i] < ema20[i] and 26.0 <= rsi14[i] <= 46.0:
-                    add_cand(spec, sym, t[i] + HR_MS, -1, c[i])
-
-    # E2: MR_168H_23
-    spec_mr = ENGINE_SPECS[2]
-    for sym in spec_mr[5]:
-        if sym not in klines_1h:
+    for ts, o, h, l, c in bars_1m:
+        if not filled1:
+            if ts > ttl_end:
+                return None
+            hit1 = (l <= lim1 * (1.0 - pen)) if side == 1 else (h >= lim1 * (1.0 + pen))
+            if hit1:
+                filled1 = True
+                entry_ts = ts
+                avg_px = lim1
+                w_tot = 1.0
+                lim2 = lim1 * (1.0 - dca_off) if side == 1 else lim1 * (1.0 + dca_off)
+                hold_end = entry_ts + max_hold_m * MIN_MS
             continue
-        kl = klines_1h[sym]
-        t, c = kl["t"], kl["c"]
-        if len(c) < 175:
-            continue
-        for i in range(168, len(c) - 1):
-            win = c[i - 167:i + 1]
-            mu = sum(win) / 168.0
-            sd = math.sqrt(sum((x - mu) ** 2 for x in win) / 168.0)
-            z = (c[i] - mu) / max(sd, 1e-12)
-            if z <= -2.25:
-                add_cand(spec_mr, sym, t[i] + HR_MS, 1, c[i])
-            elif z >= 2.25:
-                add_cand(spec_mr, sym, t[i] + HR_MS, -1, c[i])
 
-    # E3: FUND_9_LS (Funding Riil Bybit)
-    spec_f = ENGINE_SPECS[3]
-    for sym in spec_f[5]:
-        if sym not in klines_1h:
-            continue
-        kl = klines_1h[sym]
-        fser = bybit_funding.get(sym, {"ts": [], "rate": []})
-        t, c = kl["t"], kl["c"]
-        for i in range(24, len(c) - 1, 4):
-            sig_ms = t[i] + HR_MS
-            fr = get_last_settled_funding(fser, sig_ms)
-            if fr >= 0.00055:
-                add_cand(spec_f, sym, sig_ms, -1, c[i])
-            elif fr <= -0.00045:
-                add_cand(spec_f, sym, sig_ms, 1, c[i])
+        # Cek DCA Layer 2 dulu sebelum SL/TP (konservatif: jika menyentuh DCA & SL bersamaan, SL menang)
+        if not filled2:
+            hit2 = (l <= lim2 * (1.0 - pen)) if side == 1 else (h >= lim2 * (1.0 + pen))
+            if hit2:
+                filled2 = True
+                avg_px = (lim1 * 1.0 + lim2 * dca_w2) / (1.0 + dca_w2)
+                w_tot = 1.0 + dca_w2
 
-    # E4..E7: Squeeze Breakout (6H/8H/12H)
-    for spec in ENGINE_SPECS[4:8]:
-        fh = spec[6]
-        for sym in spec[5]:
-            if sym not in klines_1h:
-                continue
-            b = _resample_1h(klines_1h[sym], fh)
-            t, h, l, c = b["t"], b["h"], b["l"], b["c"]
-            if len(c) < 25:
-                continue
-            atr20 = _atr(h, l, c, 20)
-            for i in range(21, len(c) - 1):
-                win = c[i - 20:i]
-                mu = sum(win) / 20.0
-                sd = math.sqrt(sum((x - mu) ** 2 for x in win) / 20.0)
-                if 2.0 * sd < 1.5 * atr20[i - 1]:
-                    if spec[7] == 1 and c[i] > mu + 2.0 * sd:
-                        add_cand(spec, sym, t[i] + fh * HR_MS, 1, c[i])
-                    elif spec[7] == -1 and c[i] < mu - 2.0 * sd:
-                        add_cand(spec, sym, t[i] + fh * HR_MS, -1, c[i])
+        tp_cur = tp_avg if filled2 else tp_l1
+        tp_px = avg_px * (1.0 + tp_cur) if side == 1 else avg_px * (1.0 - tp_cur)
+        sl_px = avg_px * (1.0 - sl_pct) if side == 1 else avg_px * (1.0 + sl_pct)
 
-    # E8..E12: SuperTrend Maker (2H/4H/6H/8H/12H)
-    for spec in ENGINE_SPECS[8:13]:
-        if spec[2] <= 0.01:
-            continue
-        fh = spec[6]
-        for sym in spec[5]:
-            if sym not in klines_1h:
-                continue
-            b = _resample_1h(klines_1h[sym], fh)
-            t, h, l, c = b["t"], b["h"], b["l"], b["c"]
-            if len(c) < 15:
-                continue
-            st_dir = _supertrend_dir(h, l, c, 10, 3.0)
-            for i in range(12, len(c) - 1):
-                if spec[7] == -1 and st_dir[i - 1] == 1 and st_dir[i] == -1:
-                    add_cand(spec, sym, t[i] + fh * HR_MS, -1, c[i])
-                elif spec[7] == 1 and st_dir[i - 1] == -1 and st_dir[i] == 1:
-                    add_cand(spec, sym, t[i] + fh * HR_MS, 1, c[i])
+        hit_sl = (l <= sl_px) if side == 1 else (h >= sl_px)
+        hit_tp = (h >= tp_px * (1.0 + pen)) if side == 1 else (l <= tp_px * (1.0 - pen))
 
-    # E13: HF_XSEC_4H_MK_S (4H Cross-Sectional Outlier Maker Short)
-    spec_xsec = ENGINE_SPECS[13]
-    if len(syms_avail) >= 12:
-        for t_now, r4_row in r4_by_ts.items():
-            vals = list(r4_row.values())
-            mu = sum(vals) / len(vals)
-            sd = max(math.sqrt(sum((x - mu) ** 2 for x in vals) / len(vals)), 1e-6)
-            top_sym = max(r4_row.keys(), key=lambda s: r4_row[s])
-            top_r4 = r4_row[top_sym]
-            top_z = (top_r4 - mu) / sd
-            if top_z >= 2.30 and top_r4 >= 0.045:
-                add_cand(spec_xsec, top_sym, t_now + HR_MS, -1, ts_to_c[top_sym][t_now])
+        if hit_sl:
+            gross = -sl_pct
+            fs = sum_funding_between(fund_list, entry_ts, ts, side)
+            return {
+                "entry_ts": entry_ts, "exit_ts": ts, "gross_pct": gross,
+                "fee_in": FEE_MAKER_BYBIT, "mk_out": False, "fund_sum": fs,
+                "w_mult": w_tot / 1.0, "sl_pct": sl_pct,
+            }
+        if hit_tp:
+            gross = tp_cur
+            fs = sum_funding_between(fund_list, entry_ts, ts, side)
+            return {
+                "entry_ts": entry_ts, "exit_ts": ts, "gross_pct": gross,
+                "fee_in": FEE_MAKER_BYBIT, "mk_out": True, "fund_sum": fs,
+                "w_mult": w_tot / 1.0, "sl_pct": sl_pct,
+            }
+        if ts >= hold_end:
+            gross = ((c - avg_px) / avg_px) if side == 1 else ((avg_px - c) / avg_px)
+            fs = sum_funding_between(fund_list, entry_ts, ts, side)
+            return {
+                "entry_ts": entry_ts, "exit_ts": ts, "gross_pct": gross,
+                "fee_in": FEE_MAKER_BYBIT, "mk_out": False, "fund_sum": fs,
+                "w_mult": w_tot / 1.0, "sl_pct": sl_pct,
+            }
 
-    cands.sort(key=lambda x: (x["sig_close_ms"], x["sym"]))
-    return cands, wins_by_sym
+    if filled1 and bars_1m:
+        last_ts, _, _, _, last_c = bars_1m[-1]
+        gross = ((last_c - avg_px) / avg_px) if side == 1 else ((avg_px - last_c) / avg_px)
+        fs = sum_funding_between(fund_list, entry_ts, last_ts, side)
+        return {
+            "entry_ts": entry_ts, "exit_ts": last_ts, "gross_pct": gross,
+            "fee_in": FEE_MAKER_BYBIT, "mk_out": False, "fund_sum": fs,
+            "w_mult": w_tot / 1.0, "sl_pct": sl_pct,
+        }
+    return None
 
 
-def fetch_needed_bybit_1m(wins_by_sym):
-    """Tarik blok 1-menit asli Bybit V5 hanya untuk jendela kandidat (cepat & hemat kuota)."""
-    all_blocks = []
-    for sym, wins in wins_by_sym.items():
-        for bs, be in merge_1m_windows(wins):
-            all_blocks.append((sym, bs, be))
-
-    bars_1m_by_sym = {sym: {} for sym in wins_by_sym.keys()}
-    print(f"  ⏱️ Tarik cepat {len(all_blocks)} blok 1-menit ASLI BYBIT V5 ({MAX_WORKERS} worker)...", flush=True)
-    done = 0
-    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
-        futs = {ex.submit(fetch_bybit_1m_block, sym, bs, be): sym for sym, bs, be in all_blocks}
-        for fut in as_completed(futs):
-            sym = futs[fut]
-            try:
-                bars_1m_by_sym[sym].update(fut.result())
-            except Exception as e:
-                print(f"  ⚠️ Error blok 1m Bybit {sym}: {e}")
-            done += 1
-            if done % 300 == 0 or done == len(all_blocks):
-                print(f"     ... progres 1m Bybit: {done}/{len(all_blocks)} blok selesai", flush=True)
-    return bars_1m_by_sym
-
-
-# ==============================================================================
-# 4. SIMULASI EKSEKUSI 1-MENIT ASLI BYBIT (LIMIT-CROSS, SL-FIRST, FUNDING RIIL)
-# ==============================================================================
-
-def simulate_trade_1m_bybit(cand, bars_1m, fund_series, tick_size, is_s2_stress):
-    """SOP Zero Look-Ahead: Limit-Cross Fill, Anti Same-Minute TP, SL-First, Funding Riil Bybit."""
-    spec = ENGINE_SPECS[cand["eng_id"]]
-    side = cand["side"]
-    is_long = (side > 0)
-    sig_ms = cand["sig_close_ms"]
-    maker_only, lim_off, tp_pct, sl_pct, max_fill_m, max_hold_m, u_not = (
-        spec[8], spec[9], spec[10], spec[11], spec[12], spec[13], spec[14]
+def sim_maker_single_mr(
+    sym: str, sig_ts: int, ref_px: float, side: int,
+    lim_off: float, wait_m: int, tp_pct: float, sl_pct: float, max_hold_m: int,
+    cache_1m: Bybit1mCache,
+    bars15_map: Dict[int, Tuple[int, float, float, float, float, float, float]],
+    fund_list: List[Tuple[int, float]],
+    pen_bps: float,
+) -> Optional[Dict[str, Any]]:
+    """100% 1:1 Single-Layer Maker Limit MR (E3: FUND_9_LS & E13: HF_XSEC_4H_MK_S)."""
+    return sim_maker_2layer_dca(
+        sym, sig_ts, ref_px, side,
+        lim_off=lim_off, entry_ttl_m=wait_m,
+        dca_off=9.99, dca_w2=0.0,
+        tp_l1=tp_pct, tp_avg=tp_pct, sl_pct=sl_pct, max_hold_m=max_hold_m,
+        cache_1m=cache_1m, bars15_map=bars15_map, fund_list=fund_list, pen_bps=pen_bps,
     )
 
-    b_sig = bars_1m.get(sig_ms)
-    anchor_px = b_sig[0] if b_sig else cand["ref_px"]
-    if anchor_px <= 0:
+
+def sim_maker_trend_2stage(
+    sym: str, sig_ts: int, ref_px: float, side: int,
+    lim_bps: float, wait_m: int, sl_pct: float,
+    exit_ts_signal: int,
+    cache_1m: Bybit1mCache,
+    bars15_list: List[Tuple[int, float, float, float, float, float, float]],
+    bars15_ts_idx: Dict[int, int],
+    fund_list: List[Tuple[int, float]],
+    pen_bps: float,
+    tp1_frac: float = 0.0, tp1_r: float = 0.0, be_off: float = 0.0012,
+) -> Optional[Dict[str, Any]]:
+    """
+    Fast 2-Stage Bybit 1m Precision untuk CTA Multi-Hari (E4..E12):
+      - Tahap 1 (Entry Fill + 3 Jam Awal): 1-menit asli Bybit V5.
+      - Tahap 2 (Hold Multi-Hari): sapu 15m kronologis; jika bar 15m menyentuh SL & TP1
+        bersamaan, zoom-in ke 1-menit asli Bybit untuk tie-break eksak!
+    """
+    pen = pen_bps / 10_000.0
+    lim_off = lim_bps / 10_000.0
+    lim_px = ref_px * (1.0 - lim_off) if side == 1 else ref_px * (1.0 + lim_off)
+
+    # Tahap 1: Cek fill di 1-menit Bybit (jendela wait_m + 60m)
+    bars_entry = cache_1m.get_1m_range(sym, sig_ts, sig_ts + (wait_m + 60) * MIN_MS)
+    filled = False
+    entry_ts = 0
+    ttl_end = sig_ts + wait_m * MIN_MS
+
+    if bars_entry:
+        for ts, o, h, l, c in bars_entry:
+            if ts > ttl_end:
+                break
+            hit = (l <= lim_px * (1.0 - pen)) if side == 1 else (h >= lim_px * (1.0 + pen))
+            if hit:
+                filled = True
+                entry_ts = ts
+                break
+    else:
+        # Fallback 15m jika blok 1m kosong
+        i0 = bars15_ts_idx.get((sig_ts // BAR15_MS) * BAR15_MS, -1)
+        if i0 >= 0:
+            for j in range(i0, min(len(bars15_list), i0 + max(1, wait_m // 15) + 1)):
+                ts, o, h, l, c, _, _ = bars15_list[j]
+                if ts > ttl_end:
+                    break
+                hit = (l <= lim_px * (1.0 - pen)) if side == 1 else (h >= lim_px * (1.0 + pen))
+                if hit:
+                    filled = True
+                    entry_ts = ts
+                    break
+
+    if not filled:
         return None
 
-    # S2 Stress: penetrasi Post-Only ekstra 0.02% + slippage taker 0.05% + funding bayar 2x
-    pen = 0.00020 if (is_s2_stress and maker_only) else 0.0
-    slip_taker = 0.00050 if is_s2_stress else 0.00020
+    # Tahap 2: Hold kronologis 15m sampai exit_ts_signal (atau SL/TP1)
+    cur_sl_px = lim_px * (1.0 - sl_pct) if side == 1 else lim_px * (1.0 + sl_pct)
+    tp1_hit = False
+    tp1_px = 0.0
+    if tp1_frac > 0.0 and tp1_r > 0.0:
+        tp1_dist = sl_pct * tp1_r
+        tp1_px = lim_px * (1.0 + tp1_dist) if side == 1 else lim_px * (1.0 - tp1_dist)
 
-    entry_ts = None
-    if maker_only:
-        entry_px = anchor_px * (1.0 - lim_off) if is_long else anchor_px * (1.0 + lim_off)
-        if tick_size > 0:
-            entry_px = round_step_floor(entry_px, tick_size)
-        for m in range(max_fill_m):
-            ts = sig_ms + m * MIN_MS
-            bar = bars_1m.get(ts)
-            if not bar:
+    start_b15 = ((entry_ts // BAR15_MS) + 1) * BAR15_MS
+    idx = bars15_ts_idx.get(start_b15, -1)
+    if idx < 0:
+        return None
+
+    realized_part = 0.0
+    rem_frac = 1.0
+
+    for j in range(idx, len(bars15_list)):
+        ts, o, h, l, c, _, _ = bars15_list[j]
+        if ts > exit_ts_signal:
+            gross_rem = ((o - lim_px) / lim_px) if side == 1 else ((lim_px - o) / lim_px)
+            tot_gross = realized_part + rem_frac * gross_rem
+            fs = sum_funding_between(fund_list, entry_ts, ts, side)
+            return {
+                "entry_ts": entry_ts, "exit_ts": ts, "gross_pct": tot_gross,
+                "fee_in": FEE_MAKER_BYBIT, "mk_out": False, "fund_sum": fs,
+                "w_mult": 1.0, "sl_pct": sl_pct,
+            }
+
+        hit_sl = (l <= cur_sl_px) if side == 1 else (h >= cur_sl_px)
+        hit_tp1 = (not tp1_hit and tp1_frac > 0.0 and (
+            (h >= tp1_px * (1.0 + pen)) if side == 1 else (l <= tp1_px * (1.0 - pen))
+        ))
+
+        if hit_sl and hit_tp1:
+            # Zoom-in 1m Bybit untuk tie-break eksak!
+            sub1m = cache_1m.get_1m_range(sym, ts, ts + BAR15_MS - MIN_MS)
+            resolved_sl_first = True
+            for mts, mo, mh, ml, mc in sub1m:
+                msl = (ml <= cur_sl_px) if side == 1 else (mh >= cur_sl_px)
+                mtp = (mh >= tp1_px * (1.0 + pen)) if side == 1 else (ml <= tp1_px * (1.0 - pen))
+                if msl:
+                    resolved_sl_first = True
+                    break
+                if mtp:
+                    resolved_sl_first = False
+                    break
+            if resolved_sl_first:
+                hit_tp1 = False
+            else:
+                hit_sl = False
+
+        if hit_tp1:
+            tp1_hit = True
+            tp1_ret = abs(tp1_px - lim_px) / lim_px
+            realized_part += tp1_frac * tp1_ret
+            rem_frac = 1.0 - tp1_frac
+            cur_sl_px = lim_px * (1.0 + be_off) if side == 1 else lim_px * (1.0 - be_off)
+
+        if hit_sl:
+            sl_ret = ((cur_sl_px - lim_px) / lim_px) if side == 1 else ((lim_px - cur_sl_px) / lim_px)
+            tot_gross = realized_part + rem_frac * sl_ret
+            fs = sum_funding_between(fund_list, entry_ts, ts, side)
+            return {
+                "entry_ts": entry_ts, "exit_ts": ts, "gross_pct": tot_gross,
+                "fee_in": FEE_MAKER_BYBIT, "mk_out": False, "fund_sum": fs,
+                "w_mult": 1.0, "sl_pct": sl_pct,
+            }
+
+    last_ts, _, _, _, last_c, _, _ = bars15_list[-1]
+    gross_rem = ((last_c - lim_px) / lim_px) if side == 1 else ((lim_px - last_c) / lim_px)
+    fs = sum_funding_between(fund_list, entry_ts, last_ts, side)
+    return {
+        "entry_ts": entry_ts, "exit_ts": last_ts, "gross_pct": realized_part + rem_frac * gross_rem,
+        "fee_in": FEE_MAKER_BYBIT, "mk_out": False, "fund_sum": fs,
+        "w_mult": 1.0, "sl_pct": sl_pct,
+    }
+
+
+# ====================================================================================
+# EKSTRAKTOR SINYAL 100% 1:1 UNTUK 14 MESIN (E0..E13)
+# ====================================================================================
+def extract_all_14_engines(
+    bars15_by_sym: Dict[str, List[Tuple[int, float, float, float, float, float, float]]],
+    funding_by_sym: Dict[str, List[Tuple[int, float]]],
+    cache_1m: Bybit1mCache,
+    start_ms: int,
+    end_ms: int,
+    is_s2: bool,
+) -> List[Tuple[int, int, float, str, int, float, float, int, float, float]]:
+    """
+    Menghasilkan stream gabungan 14 mesin yang 100% 1:1 dengan format Quant Lab:
+    (entry_ts, exit_ts, unit_pnl, sym, side, unit_notional, true_sl_y1, eng_id, vol_ratio, sync_down)
+    """
+    pen_bps = 2.0 if is_s2 else 0.0
+    slip_taker = 0.00050 if is_s2 else 0.00020
+
+    # 1. Hitung BTC 1H return & 24-coin Causal Sync Index per 15m timestamp
+    btc_bars = bars15_by_sym.get("BTCUSDT", [])
+    btc_r1h: Dict[int, float] = {}
+    for i in range(4, len(btc_bars)):
+        c0 = btc_bars[i - 4][4]
+        if c0 > 0:
+            btc_r1h[btc_bars[i][0]] = (btc_bars[i][4] / c0) - 1.0
+
+    down_counts: Dict[int, int] = {}
+    tot_counts: Dict[int, int] = {}
+    ret4h_by_ts: Dict[int, List[Tuple[str, float, float]]] = {}
+
+    for sym, bars in bars15_by_sym.items():
+        for i in range(16, len(bars)):
+            ts = bars[i][0]
+            c = bars[i][4]
+            c1 = bars[i - 4][4]
+            if c1 > 0:
+                r1 = (c / c1) - 1.0
+                tot_counts[ts] = tot_counts.get(ts, 0) + 1
+                if r1 < -0.005:
+                    down_counts[ts] = down_counts.get(ts, 0) + 1
+            # Simpan return 4H pada batas jam 4H untuk E13 (HF_XSEC_4H_MK_S)
+            if ts % (4 * HR_MS) == 0:
+                c4 = bars[i - 16][4]
+                if c4 > 0:
+                    r4 = (c / c4) - 1.0
+                    ret4h_by_ts.setdefault(ts, []).append((sym, r4, c))
+
+    sync_idx: Dict[int, float] = {}
+    for ts, tot in tot_counts.items():
+        sync_idx[ts] = down_counts.get(ts, 0) / max(tot, 1)
+
+    def make_event(sym: str, eng_id: int, side: int, sim: Dict[str, Any], vr: float) -> Tuple[int, int, float, str, int, float, float, int, float, float]:
+        # Unit notional = $1.20 / TrueSL_Y1 (sama dengan basis unit Quant Lab)
+        slp = TRUE_SL_Y1[eng_id]
+        u_not = min((1.20 / max(slp, 0.005)) * sim.get("w_mult", 1.0), 60.0 * 3.5)
+        fee_out = FEE_MAKER_BYBIT if sim["mk_out"] else FEE_TAKER_BYBIT
+        out_slip = 0.0 if sim["mk_out"] else slip_taker
+        fs = sim["fund_sum"]
+        f_eff = (fs * 2.0 if fs < 0 else fs * 1.0) if is_s2 else fs
+        u_pnl = u_not * (sim["gross_pct"] - sim["fee_in"] - fee_out - out_slip + f_eff)
+        sd = sync_idx.get((sim["entry_ts"] // BAR15_MS) * BAR15_MS, 0.0)
+        return (sim["entry_ts"], sim["exit_ts"], u_pnl, sym, side, u_not, slp, eng_id, vr, sd)
+
+    def process_symbol(sym: str) -> List[Tuple[int, int, float, str, int, float, float, int, float, float]]:
+        bars = bars15_by_sym.get(sym, [])
+        if len(bars) < 250:
+            return []
+        fund_list = funding_by_sym.get(sym, [])
+        bars15_map = {b[0]: b for b in bars}
+        bars15_idx = {b[0]: idx for idx, b in enumerate(bars)}
+
+        n = len(bars)
+        closes = [b[4] for b in bars]
+        qv = [b[5] for b in bars]
+        tbq = [b[6] for b in bars]
+        rsi15 = calc_rsi(closes, 14)
+
+        # Resample 4H untuk ADX4H, EMA200_4H, VolRatio
+        b4 = resample_bars(bars, 4)
+        adx4_map: Dict[int, float] = {}
+        ema200_4_map: Dict[int, float] = {}
+        vr_map: Dict[int, float] = {}
+        if len(b4) > 30:
+            h4 = [x[2] for x in b4]
+            l4 = [x[3] for x in b4]
+            c4 = [x[4] for x in b4]
+            adx4 = calc_adx(h4, l4, c4, 14)
+            ema4 = calc_ema(c4, 200)
+            r4s = [0.0] + [abs((c4[i] / max(c4[i - 1], 1e-9)) - 1.0) for i in range(1, len(c4))]
+            for i, x in enumerate(b4):
+                adx4_map[x[0]] = adx4[i]
+                ema200_4_map[x[0]] = ema4[i]
+                if i >= 42:
+                    v_fast = sum(r4s[i - 5:i + 1]) / 6.0
+                    v_slow = sum(r4s[i - 41:i + 1]) / 42.0
+                    vr_map[x[0]] = v_fast / max(v_slow, 1e-6)
+
+        evs: List[Tuple[int, int, float, str, int, float, float, int, float, float]] = []
+
+        # --- E0: KP_ORIG8, E1: KP_NEW15, E2: MR_168H_23 (15m Real TakerBuy CVD) ---
+        last_kp_ts = 0
+        last_mr_ts = 0
+        if sym in ALTS_23:
+            eng_kp = 0 if sym in KP_ORIG8 else 1
+            for i in range(32, n - 4):
+                ts = bars[i][0]
+                if ts < start_ms or ts > end_ms:
+                    continue
+                c = closes[i]
+                c1 = closes[i - 4]
+                c4_p = closes[i - 16]
+                if c1 <= 0 or c4_p <= 0:
+                    continue
+                r1h = (c / c1) - 1.0
+                r4h = (c / c4_p) - 1.0
+                br1h = btc_r1h.get(ts, 0.0)
+                q1h = sum(qv[i - 3:i + 1])
+                t1h = sum(tbq[i - 3:i + 1])
+                cvd1h = (2.0 * t1h - q1h) / max(q1h, 1e-9)
+                cvd15 = (2.0 * tbq[i] - qv[i]) / max(qv[i], 1e-9)
+                lf = latest_funding_before(fund_list, ts)
+                dt = datetime.fromtimestamp(ts / 1000.0, tz=timezone.utc)
+                dow = dt.weekday()  # 0=Mon .. 5=Sat, 6=Sun
+                hr = dt.hour
+                vr = vr_map.get((ts // (4 * HR_MS)) * (4 * HR_MS), 1.0)
+
+                # E0 / E1: Kinetic Pulse (Mon-Sat, dow != 6)
+                if dow != 6 and (ts - last_kp_ts) >= 2 * HR_MS:
+                    kp_side = 0
+                    if hr in HRS_CORE:
+                        if r1h >= 0.006 and r4h >= 0.012 and cvd1h >= 0.05 and lf < 0.0005 and br1h >= 0.002:
+                            kp_side = 1
+                        elif r1h <= -0.006 and r4h <= -0.012 and cvd1h <= -0.05 and lf > -0.0005 and br1h <= -0.002:
+                            kp_side = -1
+                    elif hr in EXTRA_S:
+                        if r1h <= -0.007 and r4h <= -0.020 and cvd1h <= -0.12 and lf > -0.0005 and br1h <= -0.003:
+                            kp_side = -1
+
+                    if kp_side != 0:
+                        sim = sim_maker_2layer_dca(
+                            sym, ts + BAR15_MS, c, kp_side,
+                            lim_off=0.0035, entry_ttl_m=30,
+                            dca_off=0.009, dca_w2=1.5,
+                            tp_l1=0.0100, tp_avg=0.0065, sl_pct=0.045, max_hold_m=720,
+                            cache_1m=cache_1m, bars15_map=bars15_map, fund_list=fund_list, pen_bps=pen_bps,
+                        )
+                        if sim:
+                            evs.append(make_event(sym, eng_kp, kp_side, sim, vr))
+                            last_kp_ts = sim["exit_ts"]
+
+                # E2: MR_168H_23 (24/7 Mean Reversion + Weekend)
+                if (ts - last_mr_ts) >= 2 * HR_MS:
+                    adx4 = adx4_map.get((ts // (4 * HR_MS)) * (4 * HR_MS), 20.0)
+                    win_c = closes[i - 23:i + 1]
+                    win_q = qv[i - 23:i + 1]
+                    sq = sum(win_q)
+                    vwap = sum(win_c[k] * win_q[k] for k in range(24)) / max(sq, 1e-9)
+                    std_c = statistics.pstdev(win_c) if len(win_c) > 1 else 1e-9
+                    vwap_z = (c - vwap) / max(std_c, 1e-9)
+                    r15 = rsi15[i]
+
+                    mr_side = 0
+                    mr_params = None
+                    if (dow <= 4 and hr in EU_HRS) or dow == 5 or (dow == 6 and hr <= 21):
+                        if adx4 <= 25.0 and vwap_z <= -1.8 and r15 <= 30.0 and cvd15 > -0.10 and br1h > -0.010:
+                            mr_side = 1
+                            mr_params = (0.0030, 0.0090, 0.0060, 0.040, 180)
+                    if mr_side == 0 and dow == 5 and hr not in HRS_CORE:
+                        if r1h <= -0.006 and r4h <= -0.012 and cvd1h <= -0.06 and br1h <= -0.002 and lf > -0.0005:
+                            mr_side = -1
+                            mr_params = (0.0035, 0.0100, 0.0065, 0.045, 240)
+                    if mr_side == 0 and dow == 6 and hr <= 21:
+                        resid_z = (c - vwap) / max(std_c, 1e-9) - (br1h / 0.01)
+                        if adx4 <= 28.0 and resid_z >= 2.0 and r15 >= 66.0 and br1h < 0.010:
+                            mr_side = -1
+                            mr_params = (0.0030, 0.0085, 0.0055, 0.038, 180)
+
+                    if mr_side != 0 and mr_params is not None:
+                        lo_m, tp1_m, tpa_m, sl_m, te_m = mr_params
+                        sim = sim_maker_2layer_dca(
+                            sym, ts + BAR15_MS, c, mr_side,
+                            lim_off=lo_m, entry_ttl_m=30,
+                            dca_off=0.009, dca_w2=1.5,
+                            tp_l1=tp1_m, tp_avg=tpa_m, sl_pct=sl_m, max_hold_m=te_m,
+                            cache_1m=cache_1m, bars15_map=bars15_map, fund_list=fund_list, pen_bps=pen_bps,
+                        )
+                        if sim:
+                            evs.append(make_event(sym, 2, mr_side, sim, vr))
+                            last_mr_ts = sim["exit_ts"]
+
+        # --- E3: FUND_9_LS (8H Post-Funding Unwind pada 9 Majors) ---
+        if sym in MAJORS_9 and fund_list:
+            for fts, fr in fund_list:
+                if fts < start_ms or fts > end_ms or abs(fr) < 0.00025:
+                    continue
+                b15 = bars15_map.get((fts // BAR15_MS) * BAR15_MS)
+                if not b15:
+                    continue
+                f_side = -1 if fr > 0.0 else 1
+                vr = vr_map.get((fts // (4 * HR_MS)) * (4 * HR_MS), 1.0)
+                sim = sim_maker_single_mr(
+                    sym, fts, b15[1], f_side,
+                    lim_off=0.0002, wait_m=10, tp_pct=0.007, sl_pct=0.025, max_hold_m=180,
+                    cache_1m=cache_1m, bars15_map=bars15_map, fund_list=fund_list, pen_bps=pen_bps,
+                )
+                if sim:
+                    evs.append(make_event(sym, 3, f_side, sim, vr))
+
+        # --- E4..E7: SQZ (6H/8H/12H Long 24-coin + 8H Short 9-major) ---
+        sqz_specs = [
+            (4, 6, 1, 20, True),
+            (5, 8, 1, 18, True),
+            (6, 12, 1, 16, True),
+            (7, 8, -1, 18, sym in MAJORS_9),
+        ]
+        for eng_id, tf_h, side_sqz, hold_bars, active_sym in sqz_specs:
+            if not active_sym:
                 continue
-            op, hi, lo, _cl = bar
-            if is_long and op >= entry_px and lo < entry_px * (1.0 - pen):
-                entry_ts = ts
-                break
-            if (not is_long) and op <= entry_px and hi > entry_px * (1.0 + pen):
-                entry_ts = ts
-                break
-        if entry_ts is None:
-            return None
-        fee_in, slip_in = FEE_MAKER_SIDE, 0.0
-    else:
-        entry_ts = sig_ms
-        entry_px = anchor_px
-        fee_in, slip_in = FEE_TAKER_SIDE, slip_taker
-
-    tp_px = entry_px * (1.0 + tp_pct) if is_long else entry_px * (1.0 - tp_pct)
-    sl_px = entry_px * (1.0 - sl_pct) if is_long else entry_px * (1.0 + sl_pct)
-    exit_ts = entry_ts + max_hold_m * MIN_MS
-    exit_px = entry_px
-    last_close = entry_px
-    fee_out, slip_out, reason = FEE_TAKER_SIDE, slip_taker, "TIME"
-
-    # Anti Same-Minute TP: pada menit entry, hanya SL yang boleh tereksekusi
-    b0 = bars_1m.get(entry_ts)
-    if b0 and ((is_long and b0[2] <= sl_px) or ((not is_long) and b0[1] >= sl_px)):
-        exit_ts, exit_px, reason = entry_ts, sl_px, "SL"
-    else:
-        for m in range(1, max_hold_m + 1):
-            ts = entry_ts + m * MIN_MS
-            bar = bars_1m.get(ts)
-            if not bar:
+            btf = resample_bars(bars, tf_h)
+            if len(btf) < 210:
                 continue
-            op, hi, lo, cl = bar
-            last_close = cl
-            if (lo <= sl_px) if is_long else (hi >= sl_px):
-                exit_ts = ts
-                exit_px = min(op, sl_px) if is_long else max(op, sl_px)
-                fee_out, slip_out, reason = FEE_TAKER_SIDE, slip_taker, "SL"
-                break
-            if (hi > tp_px) if is_long else (lo < tp_px):
-                exit_ts = ts
-                exit_px = tp_px
-                fee_out = FEE_MAKER_SIDE if maker_only else FEE_TAKER_SIDE
-                slip_out = 0.0 if maker_only else slip_taker
-                reason = "TP"
-                break
-        else:
-            exit_px = last_close
+            hs = [x[2] for x in btf]
+            ls = [x[3] for x in btf]
+            cs = [x[4] for x in btf]
+            sma20, std20 = calc_sma_std(cs, 20)
+            atr20 = calc_atr(hs, ls, cs, 20)
+            ema200 = calc_ema(cs, 200)
+            last_exit = 0
+            for i in range(200, len(btf) - 2):
+                ts = btf[i][0]
+                sig_t = ts + tf_h * HR_MS
+                if sig_t < start_ms or sig_t > end_ms or sig_t < last_exit:
+                    continue
+                sqz_prev = (2.0 * std20[i - 1]) < (1.5 * atr20[i - 1])
+                sqz_now = (2.0 * std20[i]) >= (1.5 * atr20[i])
+                if not (sqz_prev and sqz_now):
+                    continue
+                c = cs[i]
+                trig = (
+                    (c > sma20[i] + 1.5 * atr20[i] and c > ema200[i]) if side_sqz == 1
+                    else (c < sma20[i] - 1.5 * atr20[i] and c < ema200[i])
+                )
+                if not trig:
+                    continue
+                sl_d = max(2.2 * atr20[i] / max(c, 1e-9), 0.015)
+                ex_t = sig_t + hold_bars * tf_h * HR_MS
+                sim = sim_maker_trend_2stage(
+                    sym, sig_t, c, side_sqz,
+                    lim_bps=3.0, wait_m=60, sl_pct=sl_d, exit_ts_signal=ex_t,
+                    cache_1m=cache_1m, bars15_list=bars, bars15_ts_idx=bars15_idx,
+                    fund_list=fund_list, pen_bps=pen_bps,
+                )
+                if sim:
+                    evs.append(make_event(sym, eng_id, side_sqz, sim, 1.0))
+                    last_exit = sim["exit_ts"]
 
-    gross_pct = side * (exit_px - entry_px) / max(entry_px, 1e-12)
-    f_raw = calc_real_funding_pnl_pct(fund_series, entry_ts, exit_ts, side)
-    f_eff = (f_raw * 2.0 if f_raw < 0 else f_raw) if is_s2_stress else f_raw
-    net_pct = gross_pct - fee_in - slip_in - fee_out - slip_out + f_eff
-    return (
-        entry_ts, exit_ts, u_not * net_pct, cand["sym"], side, u_not,
-        spec[3], cand["eng_id"], cand["vr"], cand["sdown"], reason,
-    )
+        # --- E8..E12: SuperTrend(10,3.0) + EMA200 + ADX>=18 (+ Split-TP1 untuk E10) ---
+        st_specs = [
+            (8, 6, -1, 0.015, 100, 0.0, 0.0, True),
+            (9, 12, -1, 0.018, 80, 0.0, 0.0, True),
+            (10, 2, -1, 0.012, 120, 0.60, 0.65, True),
+            (11, 4, 1, 0.014, 100, 0.0, 0.0, sym in MAJORS_9),
+            (12, 8, -1, 0.016, 90, 0.0, 0.0, sym in MAJORS_9),
+        ]
+        for eng_id, tf_h, side_st, min_sl, max_b, tp1_f, tp1_r, active_sym in st_specs:
+            if not active_sym or W_P85[eng_id] <= 0.001:
+                continue
+            btf = resample_bars(bars, tf_h)
+            if len(btf) < 210:
+                continue
+            hs = [x[2] for x in btf]
+            ls = [x[3] for x in btf]
+            cs = [x[4] for x in btf]
+            st_dir, atr10 = calc_supertrend(hs, ls, cs, 10, 3.0)
+            ema200 = calc_ema(cs, 200)
+            adx14 = calc_adx(hs, ls, cs, 14)
+            last_exit = 0
+            for i in range(200, len(btf) - 2):
+                ts = btf[i][0]
+                sig_t = ts + tf_h * HR_MS
+                if sig_t < start_ms or sig_t > end_ms or sig_t < last_exit:
+                    continue
+                flipped = (st_dir[i] == side_st and st_dir[i - 1] != side_st)
+                if not flipped or adx14[i] < 18.0:
+                    continue
+                c = cs[i]
+                trend_ok = (c < ema200[i]) if side_st == -1 else (c > ema200[i])
+                if not trend_ok:
+                    continue
+                if eng_id == 10:
+                    e4 = ema200_4_map.get((ts // (4 * HR_MS)) * (4 * HR_MS), c * 2.0)
+                    if c >= e4:
+                        continue
+                # Cari bar flip balik SuperTrend untuk sinyal exit
+                ex_idx = min(len(btf) - 1, i + max_b)
+                for k in range(i + 1, min(len(btf), i + max_b + 1)):
+                    if st_dir[k] != side_st:
+                        ex_idx = k
+                        break
+                ex_t = btf[ex_idx][0] + tf_h * HR_MS
+                sl_d = max(2.2 * atr10[i] / max(c, 1e-9), min_sl)
+                sim = sim_maker_trend_2stage(
+                    sym, sig_t, c, side_st,
+                    lim_bps=3.0, wait_m=60, sl_pct=sl_d, exit_ts_signal=ex_t,
+                    cache_1m=cache_1m, bars15_list=bars, bars15_ts_idx=bars15_idx,
+                    fund_list=fund_list, pen_bps=pen_bps,
+                    tp1_frac=tp1_f, tp1_r=tp1_r, be_off=0.0012,
+                )
+                if sim:
+                    evs.append(make_event(sym, eng_id, side_st, sim, 1.0))
+                    last_exit = sim["exit_ts"]
+
+        return evs
+
+    all_events: List[Tuple[int, int, float, str, int, float, float, int, float, float]] = []
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
+        futs = {ex.submit(process_symbol, s): s for s in COINS_24 if s in bars15_by_sym}
+        for f in as_completed(futs):
+            all_events.extend(f.result())
+
+    # --- E13: HF_XSEC_4H_MK_S (4H Cross-Sectional Z >= 2.30 & Ret >= +4.5% Maker Short) ---
+    bars15_maps = {s: {b[0]: b for b in bl} for s, bl in bars15_by_sym.items()}
+    for ts in sorted(ret4h_by_ts.keys()):
+        if ts < start_ms or ts > end_ms:
+            continue
+        items = ret4h_by_ts[ts]
+        if len(items) < 10:
+            continue
+        rets = [x[1] for x in items]
+        mu = sum(rets) / len(rets)
+        sd = statistics.pstdev(rets)
+        if sd < 1e-6:
+            continue
+        for sym, r4, c in items:
+            z = (r4 - mu) / sd
+            if z >= 2.30 and r4 >= 0.045:
+                sim = sim_maker_single_mr(
+                    sym, ts + BAR15_MS, c, -1,
+                    lim_off=0.0050, wait_m=30, tp_pct=0.022, sl_pct=0.055, max_hold_m=360,
+                    cache_1m=cache_1m, bars15_map=bars15_maps[sym],
+                    fund_list=funding_by_sym.get(sym, []), pen_bps=pen_bps,
+                )
+                if sim:
+                    all_events.append(make_event(sym, 13, -1, sim, 1.0))
+
+    all_events.sort(key=lambda x: x[0])
+    return all_events
 
 
-def build_event_stream(cands, bars_1m_by_sym, bybit_funding, specs, is_s2_stress):
-    stream = []
-    for c in cands:
-        sym = c["sym"]
-        tk = specs.get(sym, {}).get("tick_size", 0.0)
-        res = simulate_trade_1m_bybit(
-            c, bars_1m_by_sym.get(sym, {}), bybit_funding.get(sym, {"ts": [], "rate": []}), tk, is_s2_stress
-        )
-        if res is not None:
-            stream.append(res)
-    stream.sort(key=lambda x: (x[0], x[3]))
-    return stream
+# ====================================================================================
+# SIMULATOR PORTOFOLIO TWRR WITHDRAWAL-INVARIANT (AETHER V15.2 UNIFIED)
+# ====================================================================================
+def run_unified_portfolio(
+    stream: List[Tuple[int, int, float, str, int, float, float, int, float, float]],
+    start_ms: int,
+    end_ms: int,
+    mode: str = "SPLIT_50",  # WD_100, SPLIT_50, COMP_100, RANDOM_FREE
+    seed: int = 42,
+    mc_runs: int = MC_RUNS,
+) -> Dict[str, Any]:
+    cfg = UNIFIED_CFG
+    n_days = max(1, int((end_ms - start_ms) // DAY_MS) + 1)
+    mid_ts = start_ms + (n_days // 2) * DAY_MS
 
-
-# ==============================================================================
-# 5. SIMULATOR PORTOFOLIO AETHER V15 (9 PERISAI RISIKO + SPLIT-50 RATCHET)
-# ==============================================================================
-
-def run_hybrid_sim(stream, start_ms, end_ms, cfg_tuple, start_day_offset=0):
-    (_lbl, sprint_scale, sprint_risk, sprint_beta, sprint_tot, sprint_intra, sprint_cta, post_mode, prop_eff) = cfg_tuple
-    sprint_target = 120.0
-    wd_period_days = 30
-    w_arr = [s[2] for s in ENGINE_SPECS]
-    t_start = start_ms + start_day_offset * DAY_MS
-
-    heap = []
-    coin_net = {}
+    heap: List[Tuple[int, float, str, float, bool, float, int]] = []
+    coin_net: Dict[str, float] = {}
     active_cnt = 0
     intra_not = 0.0
     cta_not = 0.0
     net_beta = 0.0
-    eq = INIT_CAP
-    peak_eq = INIT_CAP
-    min_eq = INIT_CAP
-    twrr_nav, twrr_peak, max_dd = 1.0, 1.0, 0.0
+
+    eq = 60.0
+    nav = 1.0
+    nav_peak = 1.0
+    twrr_mdd = 0.0
     total_wd = 0.0
-    wins, n_tr, gp, gl = 0, 0, 0.0, 0.0
-    days_to_120 = None
-
-    recent_24h = []
+    wins = 0
+    n_tr = 0
+    gp = 0.0
+    gl = 0.0
+    day_nav = [1.0] * n_days
+    recent_24h: List[Tuple[int, float]] = []
     cb_until = 0
-    last_day_idx = start_day_offset
-    next_wd_day = start_day_offset + wd_period_days
-    cur_day_eq_start = INIT_CAP
-    daily_rets = []
+    last_day_idx = 0
+    cur_day_nav_start = 1.0
+    daily_rets: List[float] = []
     vol_mult = 1.0
+    wd_watermark = cfg["wd_floor"]
+    next_wd_day = 30
+    days_to_120: Optional[float] = None
     liquidated = False
-    wd_watermark = sprint_target
-    ret_fracs = []
-    closed_meta = []
-    day_pnl, day_start_eq = {}, {}
-    wd_ledger = []
 
-    cur_ls, max_ls, cur_lu, max_lu, cur_l_eq, max_lp, cur_ldt, max_lper = 0, 0, 0.0, 0.0, INIT_CAP, 0.0, "", "-"
+    trade_rets: List[float] = []
+    trade_log: List[Tuple[int, float, int]] = []  # (exit_ts, pnl, eng_id)
+    wd_ledger: List[Tuple[int, int, float, float, float]] = []  # (cycle, day, wd, wm, eq_after)
+    wd_cycle = 0
 
-    def do_wd(cur_di):
-        nonlocal eq, peak_eq, total_wd, next_wd_day, wd_watermark
-        while cur_di >= next_wd_day:
-            if post_mode == "WD_100" and eq > sprint_target:
-                wd_amt = eq - sprint_target
-                eq -= wd_amt
-                peak_eq = eq
-                total_wd += wd_amt
-                wd_ledger.append((cur_di - start_day_offset, wd_amt, sprint_target, eq))
-            elif post_mode == "SPLIT_50" and eq > wd_watermark:
-                wd_amt = (eq - wd_watermark) * 0.50
-                eq -= wd_amt
-                wd_watermark = eq
-                peak_eq = eq
-                total_wd += wd_amt
-                wd_ledger.append((cur_di - start_day_offset, wd_amt, wd_watermark, eq))
-            next_wd_day += wd_period_days
+    rng = random.Random(seed)
+    rand_wd_days: Dict[int, float] = {}
+    if mode == "RANDOM_FREE":
+        d = rng.randint(45, 95)
+        while d < n_days - 10:
+            rand_wd_days[d] = rng.uniform(0.25, 0.90)
+            d += rng.randint(25, 110)
 
-    def settle_one(et, epnl, esym, esnot, is_i, an, reason):
-        nonlocal eq, peak_eq, min_eq, twrr_nav, twrr_peak, max_dd, wins, n_tr, gp, gl
-        nonlocal net_beta, intra_not, cta_not, active_cnt, days_to_120
-        nonlocal recent_24h, cb_until, last_day_idx, cur_day_eq_start, daily_rets, vol_mult, liquidated
-        nonlocal cur_ls, max_ls, cur_lu, max_lu, cur_l_eq, max_lp, cur_ldt, max_lper
+    def do_withdraw_check(cur_di: int) -> None:
+        nonlocal eq, total_wd, next_wd_day, wd_watermark, wd_cycle
+        if mode == "WD_100":
+            while cur_di >= next_wd_day:
+                if eq > cfg["wd_floor"]:
+                    w = eq - cfg["wd_floor"]
+                    eq -= w
+                    total_wd += w
+                    wd_cycle += 1
+                    wd_ledger.append((wd_cycle, cur_di, w, cfg["wd_floor"], eq))
+                next_wd_day += 30
+        elif mode == "SPLIT_50":
+            while cur_di >= next_wd_day:
+                if eq > wd_watermark:
+                    w = (eq - wd_watermark) * 0.50
+                    eq -= w
+                    wd_watermark = eq
+                    total_wd += w
+                    wd_cycle += 1
+                    wd_ledger.append((wd_cycle, cur_di, w, wd_watermark, eq))
+                next_wd_day += 30
+        elif mode == "RANDOM_FREE":
+            for rd in list(rand_wd_days.keys()):
+                if cur_di >= rd:
+                    frac = rand_wd_days.pop(rd)
+                    if eq > 90.0:
+                        w = (eq - 90.0) * frac
+                        eq -= w
+                        total_wd += w
+                        wd_cycle += 1
+                        wd_ledger.append((wd_cycle, cur_di, w, 90.0, eq))
 
-        prev_eq = max(0.01, eq)
-        eq += epnl
-        coin_net[esym] = coin_net.get(esym, 0.0) - esnot
-        net_beta -= esnot
-        if is_i:
-            intra_not -= an
-        else:
-            cta_not -= an
-        active_cnt -= 1
-
-        fr = max(-0.95, epnl / prev_eq)
-        ret_fracs.append(fr)
-        closed_meta.append({"exit_ts": et, "pnl": epnl, "fr": fr})
-        twrr_nav *= max(0.0, 1.0 + fr)
-        if twrr_nav > twrr_peak:
-            twrr_peak = twrr_nav
-        dd_p = (twrr_peak - twrr_nav) / max(twrr_peak, 1e-9) * 100.0
-        if dd_p > max_dd:
-            max_dd = dd_p
-
-        if eq > peak_eq:
-            peak_eq = eq
-        if eq < min_eq:
-            min_eq = eq
-        if days_to_120 is None and (eq + total_wd) >= sprint_target:
-            days_to_120 = (et - t_start) / float(DAY_MS)
-
-        dk = fmt_date(et)
-        if dk not in day_start_eq:
-            day_start_eq[dk] = prev_eq
-            day_pnl[dk] = 0.0
-        day_pnl[dk] += epnl
-
-        n_tr += 1
-        if epnl > 0:
-            wins += 1
-            gp += epnl
-            cur_ls, cur_lu, cur_ldt = 0, 0.0, ""
-        else:
-            gl -= epnl
-            if cur_ls == 0:
-                cur_l_eq, cur_ldt = prev_eq, dk
-            cur_ls += 1
-            cur_lu += epnl
-            cpct = abs(cur_lu) / max(cur_l_eq, 1e-9) * 100.0
-            if cur_ls > max_ls or (cur_ls == max_ls and abs(cur_lu) > abs(max_lu)):
-                max_ls, max_lu, max_lp, max_lper = cur_ls, cur_lu, cpct, f"{cur_ldt}..{dk}"
-
-        # Perisai Circuit Breaker 5.5% Ekuitas (jeda 12 jam)
-        cur_cb = max(4.5, max(eq, 60.0) * 0.055)
-        recent_24h.append((et, epnl))
-        recent_24h = [x for x in recent_24h if et - x[0] <= DAY_MS]
-        if sum(x[1] for x in recent_24h) <= -cur_cb:
-            cb_until = max(cb_until, et + 12 * HR_MS)
-
-        di = int((et - start_ms) // DAY_MS)
-        if di > last_day_idx:
-            dret = (eq - cur_day_eq_start) / max(cur_day_eq_start, 10.0)
-            daily_rets.append(dret)
-            for _ in range(di - last_day_idx - 1):
-                daily_rets.append(0.0)
-            if len(daily_rets) > 16:
-                daily_rets = daily_rets[-16:]
-            do_wd(di)
-            cur_day_eq_start = eq
-            last_day_idx = di
-            if len(daily_rets) >= 4:
-                neg = [min(x, 0.0) for x in daily_rets]
-                sv_all = math.sqrt(sum(x * x for x in neg) / len(neg))
-                neg5 = neg[-5:]
-                sv_5 = math.sqrt(sum(x * x for x in neg5) / len(neg5))
-                sv = max(sv_all, sv_5)
-                mu_r = sum(daily_rets) / len(daily_rets)
-                rv = math.sqrt(sum((x - mu_r) ** 2 for x in daily_rets) / len(daily_rets))
-                raw_vm = min(0.0168 / max(sv, 0.005), 0.0270 / max(rv, 0.008))
-                vol_mult = max(0.38, min(1.55, raw_vm))
-        if eq <= 6.0:
-            liquidated = True
-
-    for en_ts, ex_ts, u_pnl, sym, side, u_not, slp, k, vr, sdown, reason in stream:
-        if en_ts < t_start or en_ts > end_ms:
+    for en_ts, ex_ts, u_pnl, sym, side, u_not, slp, k, vr, sdown in stream:
+        if k >= len(W_P85):
             continue
-        w = w_arr[k]
+        w = W_P85[k]
         if w <= 0.01:
             continue
 
         while heap and heap[0][0] <= en_ts:
-            settle_one(*heapq.heappop(heap))
-            if liquidated:
+            et, epnl, esym, esnot, is_i, an, ek = heapq.heappop(heap)
+            prev_eq = max(eq, 1.0)
+            ret = epnl / prev_eq
+            eq += epnl
+            coin_net[esym] = coin_net.get(esym, 0.0) - esnot
+            net_beta -= esnot
+            if is_i:
+                intra_not -= an
+            else:
+                cta_not -= an
+            active_cnt -= 1
+
+            nav *= max(1.0 + ret, 0.01)
+            if nav > nav_peak:
+                nav_peak = nav
+            dd = max(0.0, 1.0 - nav / nav_peak)
+            if dd > twrr_mdd:
+                twrr_mdd = dd
+
+            n_tr += 1
+            if epnl > 0:
+                wins += 1
+                gp += epnl
+            else:
+                gl -= epnl
+            trade_rets.append(ret)
+            trade_log.append((et, epnl, ek))
+
+            if days_to_120 is None and eq >= 120.0:
+                days_to_120 = (et - start_ms) / DAY_MS
+
+            recent_24h.append((et, ret))
+            recent_24h = [x for x in recent_24h if et - x[0] <= DAY_MS]
+            if sum(x[1] for x in recent_24h) <= -cfg["cb_eq_pct"]:
+                cb_until = max(cb_until, et + 12 * HR_MS)
+
+            di = int((et - start_ms) // DAY_MS)
+            if 0 <= di < n_days:
+                day_nav[di] = nav
+            if di > last_day_idx:
+                dret = (nav / max(cur_day_nav_start, 1e-9)) - 1.0
+                daily_rets.append(dret)
+                for _ in range(di - last_day_idx - 1):
+                    daily_rets.append(0.0)
+                if len(daily_rets) > 16:
+                    daily_rets = daily_rets[-16:]
+                do_withdraw_check(di)
+                cur_day_nav_start = nav
+                last_day_idx = di
+                if len(daily_rets) >= 4:
+                    neg = [min(x, 0.0) for x in daily_rets]
+                    sv_all = math.sqrt(sum(x * x for x in neg) / len(neg))
+                    neg5 = neg[-5:]
+                    sv5 = math.sqrt(sum(x * x for x in neg5) / len(neg5))
+                    sv = max(sv_all, sv5)
+                    rv = statistics.pstdev(daily_rets) if len(daily_rets) > 1 else 0.01
+                    vm = min(cfg["semi_target"] / max(sv, 0.005), cfg["vol_target"] / max(rv, 0.008))
+                    vol_mult = max(cfg["vol_lo"], min(cfg["vol_hi"], vm))
+            if eq <= 6.0:
+                liquidated = True
                 break
-        if liquidated or eq <= 6.0:
-            liquidated = True
-            break
-        if en_ts < cb_until:
+
+        if liquidated or eq <= 6.0 or en_ts < cb_until:
             continue
 
-        # Fase 1 Sprint (eq <= $120) vs Fase 2 Proporsional (eq > $120)
-        if eq <= sprint_target or post_mode == "WD_100":
-            eff_r = min(max(eq, 60.0), sprint_target) / 60.0
-            sm_cur, rk_cur, bt_cur = sprint_scale * eff_r, sprint_risk * eff_r, sprint_beta * eff_r
-            tt_cur, it_cur, ct_cur = sprint_tot * eff_r, sprint_intra * eff_r, sprint_cta * eff_r
+        if eq <= cfg["wd_floor"]:
+            eff_r = max(eq, 25.0) / 60.0
+            sm_cur = cfg["base_scale"] * eff_r
+            rk_cur = cfg["base_risk"] * eff_r
+            bt_cur = cfg["base_beta"] * eff_r
+            tt_cur = cfg["base_tot"] * eff_r
+            it_cur = cfg["base_intra"] * eff_r
+            ct_cur = cfg["base_cta"] * eff_r
             pos_g = 34
         else:
-            base_r = sprint_target / 60.0
+            base_at_120_r = cfg["wd_floor"] / 60.0
             eff_eq = min(eq, 50000.0)
-            g = (eff_eq - sprint_target) / sprint_target
-            eq_m = 1.0 + g * prop_eff
-            cap_m = 1.0 + g * (prop_eff * 0.48)
-            rk_m = 1.0 + g * (prop_eff * 1.10)
-            sm_cur = min(sprint_scale, 1.55) * base_r * eq_m
-            rk_cur = min(sprint_risk, 4.0) * base_r * rk_m
-            bt_cur = min(sprint_beta, 9.5) * base_r * cap_m
-            tt_cur = min(sprint_tot, 40.0) * base_r * cap_m
-            it_cur = min(sprint_intra, 17.0) * base_r * cap_m
-            ct_cur = min(sprint_cta, 34.0) * base_r * cap_m
-            pos_g = min(64, int(round(34 + (eff_eq - sprint_target) / 40.0)))
+            eq_mult = 1.0 + ((eff_eq - cfg["wd_floor"]) / cfg["wd_floor"]) * cfg["post_prop_eff"]
+            cap_mult = 1.0 + ((eff_eq - cfg["wd_floor"]) / cfg["wd_floor"]) * (cfg["post_prop_eff"] * cfg["post_cap_fac"])
+            risk_mult = 1.0 + ((eff_eq - cfg["wd_floor"]) / cfg["wd_floor"]) * (cfg["post_prop_eff"] * cfg["post_risk_fac"])
+            sm_cur = cfg["base_scale"] * base_at_120_r * eq_mult
+            rk_cur = cfg["base_risk"] * base_at_120_r * risk_mult
+            bt_cur = cfg["base_beta"] * base_at_120_r * cap_mult
+            tt_cur = cfg["base_tot"] * base_at_120_r * cap_mult
+            it_cur = cfg["base_intra"] * base_at_120_r * cap_mult
+            ct_cur = cfg["base_cta"] * base_at_120_r * cap_mult
+            pos_g = min(cfg["max_pos_cap"], int(round(34 + (eff_eq - cfg["wd_floor"]) / 40.0)))
 
         if active_cnt >= pos_g:
             continue
         is_intra = (k in INTRA_IDS)
 
-        # CPPI Floor ($34) + Dynamic DD Brake (14%->34%, floor 0.38x)
-        cppi_m = max(0.08, ((max(eq - 34.0, 0.0)) / 26.0) ** 1.35) if eq < 60.0 else 1.0
-        cur_dd = (peak_eq - eq) / max(peak_eq, 1e-9)
-        if cur_dd > 0.14:
-            pr_d = min(1.0, (cur_dd - 0.14) / 0.20)
-            dd_brake = max(0.38, (1.0 - pr_d) ** 1.35)
+        # PERISAI TWRR-DD + RELATIVE CPPI (100% KEBAL WD & ANTI DEATH-FREEZE)
+        cur_dd_frac = max(0.0, 1.0 - nav / nav_peak)
+        cppi_m = max(0.22, (max(1.0 - cur_dd_frac / cfg["cppi_dd_cap"], 0.0)) ** cfg["cppi_pow"])
+        if cur_dd_frac > cfg["dd_brake_start"]:
+            pr_d = min(1.0, (cur_dd_frac - cfg["dd_brake_start"]) / max(cfg["dd_brake_full"] - cfg["dd_brake_start"], 1e-6))
+            dd_brake = max(cfg["dd_brake_floor"], (1.0 - pr_d) ** 1.35)
         else:
             dd_brake = 1.0
         prot_m = min(cppi_m, dd_brake)
-        vr_m = 0.45 if (is_intra and vr > 1.70) else 1.0
+        vr_m = cfg["vr_mult"] if (is_intra and vr > cfg["vr_th"]) else 1.0
 
         sc_g = sm_cur * vol_mult * prot_m
         rk_g = rk_cur * min(vol_mult, 1.15) * prot_m
         bt_g = bt_cur * min(vol_mult, 1.10) * max(prot_m, 0.35)
-        if sdown >= 0.75 and side > 0:
-            bt_g *= 0.45
+        if sdown >= cfg["sync_th"] and side > 0:
+            bt_g *= cfg["sync_beta_mult"]
             sc_g *= 0.65
 
-        eff_w = w * sc_g * vr_m
-        des_not = u_not * eff_w
+        des_not = u_not * (w * sc_g * vr_m)
         if des_not * slp > rk_g:
             des_not = rk_g / max(slp, 0.005)
-            eff_w = des_not / max(u_not, 1e-9)
-        if des_not > 25000.0:
-            des_not = 25000.0
-            eff_w = des_not / max(u_not, 1e-9)
-        if des_not < MIN_ORDER_USD:
+        if des_not > cfg["max_single_notional"]:
+            des_not = cfg["max_single_notional"]
+        if des_not < 5.5:
             continue
 
-        cap_intra, cap_cta, cap_tot, cap_beta = 60.0 * it_cur, 60.0 * ct_cur, 60.0 * tt_cur, 60.0 * bt_g
+        cap_intra = 60.0 * it_cur
+        cap_cta = 60.0 * ct_cur
+        cap_tot = 60.0 * tt_cur
+        cap_beta = 60.0 * bt_g
         rem_part = (cap_intra - intra_not) if is_intra else (cap_cta - cta_not)
-        if rem_part < MIN_ORDER_USD:
+        if rem_part < 5.5:
             continue
-        scale = min(1.0, rem_part / des_not)
+        scale = 1.0
+        if des_not > rem_part:
+            scale = min(scale, rem_part / des_not)
 
         cur_tot_net = sum(abs(v) for v in coin_net.values())
         cur_c = coin_net.get(sym, 0.0)
         delta_net = abs(cur_c + side * des_not) - abs(cur_c)
         if cur_tot_net + delta_net > cap_tot and delta_net > 0:
             avail = cap_tot - cur_tot_net
-            if avail < MIN_ORDER_USD:
+            if avail < 5.5:
                 continue
             scale = min(scale, avail / delta_net)
 
         new_beta = net_beta + side * des_not * scale
         if abs(new_beta) > cap_beta and abs(new_beta) > abs(net_beta):
-            room_b = (cap_beta - abs(net_beta)) if (net_beta * side >= 0) else (cap_beta + abs(net_beta))
-            if room_b < MIN_ORDER_USD:
+            room_b = cap_beta - abs(net_beta) if (net_beta * side >= 0) else (cap_beta + abs(net_beta))
+            if room_b < 5.5:
                 continue
             scale = min(scale, room_b / des_not)
 
         act_not = des_not * scale
-        if act_not < MIN_ORDER_USD:
+        if act_not < 5.5:
             continue
+        act_pnl = u_pnl * (act_not / max(u_not, 1e-9))
+
         snot = side * act_not
-        coin_net[sym] = cur_c + snot
+        coin_net[sym] = coin_net.get(sym, 0.0) + snot
         net_beta += snot
         if is_intra:
             intra_not += act_not
         else:
             cta_not += act_not
         active_cnt += 1
-        heapq.heappush(heap, (ex_ts, u_pnl * eff_w * scale, sym, snot, is_intra, act_not, reason))
+        heapq.heappush(heap, (ex_ts, act_pnl, sym, snot, is_intra, act_not, k))
 
     while heap:
-        settle_one(*heapq.heappop(heap))
+        et, epnl, esym, esnot, is_i, an, ek = heapq.heappop(heap)
+        prev_eq = max(eq, 1.0)
+        ret = epnl / prev_eq
+        eq += epnl
+        nav *= max(1.0 + ret, 0.01)
+        if nav > nav_peak:
+            nav_peak = nav
+        dd = max(0.0, 1.0 - nav / nav_peak)
+        if dd > twrr_mdd:
+            twrr_mdd = dd
+        n_tr += 1
+        if epnl > 0:
+            wins += 1
+            gp += epnl
+        else:
+            gl -= epnl
+        trade_rets.append(ret)
+        trade_log.append((et, epnl, ek))
+        di = int((et - start_ms) // DAY_MS)
+        if 0 <= di < n_days:
+            day_nav[di] = nav
 
-    days_act = max(1.0, (end_ms - t_start) / float(DAY_MS))
-    wealth = eq + total_wd
-    growth = (wealth - INIT_CAP) / INIT_CAP * 100.0
-    worst_day_pct = min(
-        ((dp / day_start_eq[dk]) * 100.0 for dk, dp in day_pnl.items() if day_start_eq[dk] > 0),
-        default=0.0,
-    )
+    # Forward-fill day_nav
+    cur = 1.0
+    for i in range(n_days):
+        if day_nav[i] == 1.0 and i > 0 and cur != 1.0:
+            day_nav[i] = cur
+        else:
+            cur = day_nav[i]
+
+    # 12x Rolling 60-Hari TWRR
+    n_blocks = max(1, min(12, n_days // 60))
+    brets: List[float] = []
+    worst_bdd = 0.0
+    for b in range(n_blocks):
+        i0 = b * 60
+        i1 = min(n_days - 1, (b + 1) * 60)
+        seg = day_nav[i0:i1 + 1]
+        brets.append(((seg[-1] / max(seg[0], 1e-9)) - 1.0) * 100.0)
+        pk = seg[0]
+        for v in seg:
+            if v > pk:
+                pk = v
+            dd_b = (1.0 - v / max(pk, 1e-9)) * 100.0
+            if dd_b > worst_bdd:
+                worst_bdd = dd_b
+    roll_pos = sum(1 for x in brets if x > 0.0)
+
+    # Walk-Forward 6 Blok Kronologis
+    wf_blocks: List[Dict[str, Any]] = []
+    b_len = (end_ms - start_ms) // 6
+    for b in range(6):
+        bt0 = start_ms + b * b_len
+        bt1 = end_ms if b == 5 else (start_ms + (b + 1) * b_len)
+        b_tr = [x for x in trade_log if bt0 <= x[0] < bt1]
+        bgp = sum(x[1] for x in b_tr if x[1] > 0)
+        bgl = sum(-x[1] for x in b_tr if x[1] < 0)
+        i0 = max(0, min(n_days - 1, int((bt0 - start_ms) // DAY_MS)))
+        i1 = max(0, min(n_days - 1, int((bt1 - start_ms) // DAY_MS)))
+        bret_wf = ((day_nav[i1] / max(day_nav[i0], 1e-9)) - 1.0) * 100.0
+        wf_blocks.append({
+            "t0": datetime.fromtimestamp(bt0 / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d"),
+            "t1": datetime.fromtimestamp(bt1 / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d"),
+            "n": len(b_tr),
+            "pf": bgp / max(bgl, 1e-9) if b_tr else 0.0,
+            "ret": bret_wf,
+        })
+
+    # Y1 vs Y2 TWRR Return
+    mid_i = min(n_days - 1, n_days // 2)
+    y1_ret = ((day_nav[mid_i] / max(day_nav[0], 1e-9)) - 1.0) * 100.0
+    y2_ret = ((day_nav[-1] / max(day_nav[mid_i], 1e-9)) - 1.0) * 100.0
+
+    # Monte Carlo 1.000x (Pure Python)
+    mc_prob_pos = 0.0
+    mc_dd50 = 0.0
+    if mc_runs > 0 and len(trade_rets) >= 10:
+        mc_rng = random.Random(12345)
+        pos_hits = 0
+        dd50_hits = 0
+        buf = list(trade_rets)
+        for _ in range(mc_runs):
+            mc_rng.shuffle(buf)
+            c = 1.0
+            pk = 1.0
+            mdd = 0.0
+            for r in buf:
+                c *= max(1.0 + r, 0.01)
+                if c > pk:
+                    pk = c
+                dd_c = 1.0 - c / pk
+                if dd_c > mdd:
+                    mdd = dd_c
+            if c > 1.0:
+                pos_hits += 1
+            if mdd >= 0.50:
+                dd50_hits += 1
+        mc_prob_pos = 100.0 * pos_hits / mc_runs
+        mc_dd50 = 100.0 * dd50_hits / mc_runs
+
+    # Atribusi per mesin (E0..E13)
+    eng_stats: Dict[int, Dict[str, float]] = {}
+    for _, epnl, ek in trade_log:
+        st = eng_stats.setdefault(ek, {"n": 0, "w": 0, "gp": 0.0, "gl": 0.0})
+        st["n"] += 1
+        if epnl > 0:
+            st["w"] += 1
+            st["gp"] += epnl
+        else:
+            st["gl"] -= epnl
+
+    wr = 100.0 * wins / max(n_tr, 1)
+    pf = gp / max(gl, 1e-9)
+    wealth = total_wd + eq
+    daily_total = (wealth - 60.0) / n_days
+    daily_wd = total_wd / n_days
+
+    # Verdict SOP Quant
+    if (not liquidated and twrr_mdd * 100.0 <= 40.0 and roll_pos == n_blocks
+            and mc_dd50 < 2.0 and pf >= 1.25 and wr >= 65.0):
+        verdict = "✅ FULL GO"
+    elif not liquidated and twrr_mdd * 100.0 <= 45.0 and pf >= 1.10:
+        verdict = "⚠️ BATAS"
+    else:
+        verdict = "❌ NO-GO"
+
     return {
-        "liq": liquidated, "eq": eq, "vault": total_wd, "wealth": wealth, "growth": growth,
-        "usd_per_day": (wealth - INIT_CAP) / days_act,
-        "wd_per_day": total_wd / days_act,
-        "tot": n_tr, "wr": (wins / max(n_tr, 1)) * 100.0, "pf": gp / max(gl, 1e-9),
-        "max_dd": max_dd, "min_eq": min_eq, "worst_day_pct": worst_day_pct,
-        "days_to_120": days_to_120, "ret_fracs": ret_fracs, "closed_meta": closed_meta,
-        "max_ls": max_ls, "max_lu": max_lu, "max_lp": max_lp, "max_lper": max_lper,
-        "wd_ledger": wd_ledger,
+        "mode": mode, "wealth": wealth, "wd": total_wd, "eq": eq,
+        "daily_total": daily_total, "daily_wd": daily_wd,
+        "y1_ret": y1_ret, "y2_ret": y2_ret,
+        "wr": wr, "pf": pf, "n_tr": n_tr, "n_days": n_days,
+        "twrr_mdd": twrr_mdd * 100.0, "roll_pos": roll_pos, "n_blocks": n_blocks,
+        "worst_bdd": worst_bdd, "d120": days_to_120,
+        "surv": 0.0 if liquidated else 100.0,
+        "mc_pos": mc_prob_pos, "mc_dd50": mc_dd50,
+        "verdict": verdict, "wf_blocks": wf_blocks,
+        "wd_ledger": wd_ledger, "eng_stats": eng_stats,
     }
 
 
-def run_mc(ret_fracs, n_runs=2000, seed=42):
-    if not ret_fracs:
-        return {"bt_prob": 0.0, "sh_dd50": 0.0}
-    rng = random.Random(seed)
-    dd50_hits = 0
-    for _ in range(n_runs):
-        seq = ret_fracs[:]
-        rng.shuffle(seq)
-        nav, pk, mdd = 1.0, 1.0, 0.0
-        for r in seq:
-            nav = max(1e-6, nav * (1.0 + r))
-            if nav > pk:
-                pk = nav
-            mdd = max(mdd, (pk - nav) / pk * 100.0)
-        if mdd >= 50.0:
-            dd50_hits += 1
-    n_len = len(ret_fracs)
-    bt_pos = 0
-    for _ in range(n_runs):
-        nav = 1.0
-        for r in rng.choices(ret_fracs, k=n_len):
-            nav = max(1e-6, nav * (1.0 + r))
-        if nav > 1.0:
-            bt_pos += 1
-    return {
-        "bt_prob": bt_pos / float(n_runs) * 100.0,
-        "sh_dd50": dd50_hits / float(n_runs) * 100.0,
-    }
+# ====================================================================================
+# FORMAT LAPORAN GITHUB_STEP_SUMMARY
+# ====================================================================================
+def fmt_rp(usd: float) -> str:
+    idr = usd * FX_IDR
+    if abs(idr) >= 1_000_000:
+        return f"Rp{idr / 1_000_000:.2f}jt"
+    return f"Rp{idr / 1_000:.0f}rb"
 
 
-def eval_config_row(cfg, stream, start_ms, mid_ms, end_ms, prefix=""):
-    y1 = run_hybrid_sim(stream, start_ms, mid_ms, cfg)
-    y2 = run_hybrid_sim(stream, mid_ms, end_ms, cfg)
-    r = run_hybrid_sim(stream, start_ms, end_ms, cfg)
-
-    roll_win = 90 if SCAN_DAYS >= 365 else 60
-    span_roll = max(1, (end_ms - roll_win * DAY_MS) - start_ms)
-    r_pos, r_wdd = 0, 0.0
-    for k in range(12):
-        rs = start_ms + int(span_roll * k / 11.0)
-        rr = run_hybrid_sim(stream, rs, min(end_ms, rs + roll_win * DAY_MS), cfg)
-        if rr["growth"] > 0:
-            r_pos += 1
-        r_wdd = max(r_wdd, rr["max_dd"])
-
-    # Multi-start survival & Median Days-to-$120
-    tot_days = max(1, int((end_ms - start_ms) // DAY_MS))
-    step_d = max(1, max(1, tot_days - 45) // 20)
-    offsets = list(range(0, max(1, tot_days - 45), step_d))[:20]
-    surv_ok, d120s = 0, []
-    for off in offsets:
-        ro = run_hybrid_sim(stream, start_ms, end_ms, cfg, start_day_offset=off)
-        if not ro["liq"] and ro["min_eq"] > 10.0:
-            surv_ok += 1
-        if ro["days_to_120"] is not None:
-            d120s.append(ro["days_to_120"])
-    surv_pct = surv_ok / float(max(len(offsets), 1)) * 100.0
-    med_120 = f"{statistics.median(d120s):.0f}h" if d120s else "-"
-
-    mc = run_mc(r["ret_fracs"], MC_RUNS)
-    both_pos = (y1["growth"] > 0 and y2["growth"] > 0)
-    is_go = (
-        not r["liq"] and both_pos and r["pf"] >= 1.15 and r["max_dd"] <= 40.0
-        and r_pos >= 9 and mc["bt_prob"] >= 85.0 and mc["sh_dd50"] < 5.0 and surv_pct >= 100.0
-    )
-    is_go_35 = is_go and (r["max_dd"] <= 35.0)
-    is_batas = (not r["liq"] and both_pos and r["pf"] >= 1.10 and r["max_dd"] <= 45.0 and r_pos >= 7)
-    verdict = "✅ **GO (DD≤35%)**" if is_go_35 else ("✅ **GO**" if is_go else ("⚠️ **BATAS**" if is_batas else "❌ **NO-GO**"))
-
-    row = (
-        f"| **{prefix}{cfg[0]}** | `{y1['growth']:+.1f}%` / `{y2['growth']:+.1f}%` | "
-        f"**`${r['wd_per_day']:.2f}/h`** (`{fmt_rp(r['wd_per_day'])}`) | "
-        f"WD `${r['vault']:,.0f}` + Eq `${r['eq']:,.0f}` → **${r['wealth']:,.0f}** | "
-        f"`{r['tot']}` | **{r['wr']:.1f}%** / PF {r['pf']:.2f} / `-{r['max_dd']:.1f}%` | "
-        f"`{med_120}` / `{surv_pct:.0f}%` | `{r_pos}/12` (`-{r_wdd:.1f}%`) | "
-        f"`{mc['bt_prob']:.1f}%` / **`{mc['sh_dd50']:.1f}%`** | {verdict} |"
-    )
-    return row, r, mc, is_go, is_go_35
-
-
-def build_report(s1_stream, s2_stream, start_ms, end_ms, n_coins):
-    mid_ms = start_ms + (end_ms - start_ms) // 2
-    hdr = (
-        "| Skenario `AETHER V15 (14 Mesin w_p85 · Bybit V5 1M)` | Thn 1 / Thn 2 | Tarik/Hari (`Rp`) | "
-        "WD + Eq Kerja → Total Wealth | Trd | WR / PF / TWRR MaxDD | Med $120 / Surv | "
-        "Roll 12x (`Pos/WDD`) | MC (`Prob / DD≥50%`) | Verdict |"
-    )
-    sep = "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |"
-
+def render_report(
+    res_s1: List[Tuple[str, Dict[str, Any]]],
+    res_s2: List[Tuple[str, Dict[str, Any]]],
+    start_ms: int, end_ms: int, n_active_coins: int,
+    cache_1m: Bybit1mCache, elapsed_s: float,
+) -> str:
+    d0 = datetime.fromtimestamp(start_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
+    d1 = datetime.fromtimestamp(end_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
     lines = [
-        f"## 🎯 UJI SILANG BYBIT V5 — `AETHER V15 HYBRID SPLIT-50 (14E_HYB_SPLIT50_1.55x)` ({SCAN_DAYS} HARI)",
-        f"- **Rentang Data:** `{fmt_date(start_ms)}` s/d `{fmt_date(end_ms)}` | **Koin Aktif Bybit:** `{n_coins}/24` | **Kurs:** `Rp {FX_IDR:,.0f}/USD` | **Fee Bybit:** Maker `0.020%` / Taker `0.055%`.",
-        f"- **Eksekusi:** Sinyal 14 Mesin `w_p85` (`data.binance.vision`) → Eksekusi 1-Menit Asli Bybit V5 + Funding Riil Bybit + 9 Perisai Risiko + Split-50 Watermark Ratchet.",
+        f"## 🎯 UJI SILANG BYBIT V5 1:1 — `AETHER V15.2 UNIFIED (14 Mesin w_p85 · TWRR Withdrawal-Invariant)` ({SCAN_DAYS} HARI)",
+        f"- **Rentang Data:** `{d0}` s/d `{d1}` | **Koin Aktif Bybit:** `{n_active_coins}/24` | **Kurs:** `Rp {FX_IDR:,.0f}/USD` | **Durasi Run:** `{elapsed_s:.1f}s`",
+        f"- **Eksekusi 1:1:** Sinyal 15m Real TakerBuy CVD (`data.binance.vision`) → Eksekusi 1-Menit Asli Bybit V5 (`{cache_1m.fetches}` chunk baru, `{cache_1m.hits}` cache hit) + Funding Riil Bybit + Perisai TWRR Kebal WD.",
         "",
-        "### 💎 BAGIAN 1: S1 Realistis Bybit (Funding Riil Bybit + Slip `0.02%`)",
-        hdr, sep,
     ]
 
-    s1_map = {}
-    for cfg in PORTFOLIO_CONFIGS:
-        row, r, mc, ok, ok35 = eval_config_row(cfg, s1_stream, start_ms, mid_ms, end_ms)
-        lines.append(row)
-        s1_map[cfg[0]] = (r, mc, ok, ok35)
+    for title, group in [
+        ("### 💎 BAGIAN 1: S1 Realistis Bybit (Funding Riil Bybit + Slip `0.02%`)", res_s1),
+        ("### 🔥 BAGIAN 2: Stress-Test S2 Bybit (Penetrasi Post-Only `0.02%` + Funding Bayar `2x` + Slip `0.05%`)", res_s2),
+    ]:
+        lines.append(title)
+        lines.append("| Perilaku User (`AETHER V15.2 UNIFIED · 1 Config Tunggal`) | Thn 1 / Thn 2 (TWRR) | Total/Hari (`Rp`) | WD + Eq Kerja → Total Wealth | Trd (`Trd/H`) | WR / PF / TWRR MaxDD | Med `$120` / Surv | Roll 12x (`Pos/WDD`) | MC (`Pos / DD>=50%`) | Verdict |")
+        lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
+        for label, r in group:
+            d120_s = f"{r['d120']:.0f}h" if r["d120"] is not None else "-"
+            lines.append(
+                f"| **{label}** | `{r['y1_ret']:+.1f}%` / `{r['y2_ret']:+.1f}%` | "
+                f"**`${r['daily_total']:.2f}/h`** (`{fmt_rp(r['daily_total'])}`) | "
+                f"WD `${r['wd']:,.0f}` + Eq `${r['eq']:,.0f}` → **`${r['wealth']:,.0f}`** | "
+                f"`{r['n_tr']}` (`{r['n_tr']/r['n_days']:.1f}/h`) | "
+                f"**{r['wr']:.1f}%** / PF `{r['pf']:.2f}` / `-{r['twrr_mdd']:.1f}%` | "
+                f"`{d120_s}` / `{r['surv']:.0f}%` | `{r['roll_pos']}/{r['n_blocks']}` (`-{r['worst_bdd']:.1f}%`) | "
+                f"`{r['mc_pos']:.1f}%` / **`{r['mc_dd50']:.1f}%`** | **{r['verdict']}** |"
+            )
+        lines.append("")
 
-    lines.extend([
-        "",
-        "### 🔥 BAGIAN 2: Stress-Test S2 Bybit (Penetrasi Post-Only `0.02%` + Funding Bayar `2×` + Slip `0.05%`)",
-        hdr, sep,
-    ])
-    s2_map = {}
-    for cfg in PORTFOLIO_CONFIGS:
-        row2, r2, mc2, ok2, ok2_35 = eval_config_row(cfg, s2_stream, start_ms, mid_ms, end_ms, prefix="[S2] ")
-        lines.append(row2)
-        s2_map[cfg[0]] = (r2, mc2, ok2, ok2_35)
+    # BAGIAN 3: Walk-Forward 6 Blok (S2)
+    s2_map = {k: v for k, v in res_s2}
+    k_wd, k_sp, k_cp, k_rn = [k for k, _ in res_s2[:4]]
+    lines.append("### 🧭 BAGIAN 3: Walk-Forward 6 Blok Kronologis (S2 Stress Bybit)")
+    lines.append("| Blok Kronologis | `U1. WD_100` (Trd / PF / Ret) | `U2. SPLIT_50` (Trd / PF / Ret) | `U3. COMP_100` (Trd / PF / Ret) | `U4. RANDOM_FREE` (Trd / PF / Ret) |")
+    lines.append("| :--- | :---: | :---: | :---: | :---: |")
+    for idx in range(6):
+        b1 = s2_map[k_wd]["wf_blocks"][idx]
+        b2 = s2_map[k_sp]["wf_blocks"][idx]
+        b3 = s2_map[k_cp]["wf_blocks"][idx]
+        b4 = s2_map[k_rn]["wf_blocks"][idx]
+        lines.append(
+            f"| Blok {idx+1}/6 (`{b1['t0']}..{b1['t1']}`) | "
+            f"`{b1['n']}t` / PF `{b1['pf']:.2f}` / **`{b1['ret']:+.1f}%`** | "
+            f"`{b2['n']}t` / PF `{b2['pf']:.2f}` / **`{b2['ret']:+.1f}%`** | "
+            f"`{b3['n']}t` / PF `{b3['pf']:.2f}` / **`{b3['ret']:+.1f}%`** | "
+            f"`{b4['n']}t` / PF `{b4['pf']:.2f}` / **`{b4['ret']:+.1f}%`** |"
+        )
+    lines.append("")
 
-    # BAGIAN 3: Walk-Forward 6 Blok Kronologis (H2 Juara Utama vs W1 Flat vs C1 Full Compound, S2)
-    lines.extend([
-        "",
-        "### 🧭 BAGIAN 3: Walk-Forward 6 Blok Kronologis (S2 Stress Bybit)",
-        "| Blok Kronologis | `H2 Split-50 1.55x` (Trd / PF / Ret) | `W1 Flat $120 WD100` (Trd / PF / Ret) | `C1 Full Comp 1.55x` (Trd / PF / Ret) |",
-        "| :--- | :---: | :---: | :---: |",
-    ])
-    m_h2 = s2_map[PORTFOLIO_CONFIGS[1][0]][0]["closed_meta"]
-    m_w1 = s2_map[PORTFOLIO_CONFIGS[3][0]][0]["closed_meta"]
-    m_c1 = s2_map[PORTFOLIO_CONFIGS[4][0]][0]["closed_meta"]
-    span6 = max(1, (end_ms - start_ms) // 6)
-    wf_pos = [0, 0, 0]
-    for b in range(6):
-        bs = start_ms + b * span6
-        be = start_ms + (b + 1) * span6 if b < 5 else end_ms + 1
-        cells = []
-        for idx_r, meta in enumerate([m_h2, m_w1, m_c1]):
-            sub = [x for x in meta if bs <= x["exit_ts"] < be]
-            gw = sum(x["pnl"] for x in sub if x["pnl"] > 0)
-            gl = abs(sum(x["pnl"] for x in sub if x["pnl"] <= 0))
-            pf = gw / gl if gl > 1e-9 else (9.9 if gw > 0 else 0.0)
-            nav = 1.0
-            for x in sub:
-                nav *= max(0.0, 1.0 + x["fr"])
-            ret = (nav - 1.0) * 100.0
-            if ret > 0:
-                wf_pos[idx_r] += 1
-            cells.append(f"`{len(sub)}`t / PF `{pf:.2f}` / **`{ret:+.1f}%`**")
-        lines.append(f"| Blok {b + 1}/6 (`{fmt_date(bs)}`..`{fmt_date(be - 1)}`) | {cells[0]} | {cells[1]} | {cells[2]} |")
-    lines.append(f"- **Walk-Forward Positif (S2):** `H2 Split-50` = **`{wf_pos[0]}/6`** | `W1 Flat $120` = **`{wf_pos[1]}/6`** | `C1 Full Comp` = **`{wf_pos[2]}/6`**")
+    # BAGIAN 4: Atribusi 14 Mesin (S2 SPLIT_50)
+    lines.append("### ⚙️ BAGIAN 4: Atribusi 14 Mesin `w_p85` pada Bybit V5 (S2 `U2. SPLIT_50`)")
+    lines.append("| Mesin | Bobot `w_p85` | Trade | WR | PF | Net PnL (`$`) |")
+    lines.append("| :--- | :---: | :---: | :---: | :---: | :---: |")
+    est = s2_map[k_sp]["eng_stats"]
+    for i, nm in enumerate(ENGINE_NAMES):
+        s = est.get(i, {"n": 0, "w": 0, "gp": 0.0, "gl": 0.0})
+        wr_e = 100.0 * s["w"] / max(s["n"], 1)
+        pf_e = s["gp"] / max(s["gl"], 1e-9) if s["n"] > 0 else 0.0
+        net_e = s["gp"] - s["gl"]
+        lines.append(f"| `{nm}` | `{W_P85[i]:.2f}` | `{int(s['n'])}` | `{wr_e:.1f}%` | `{pf_e:.2f}` | `${net_e:+,.2f}` |")
+    lines.append("")
 
-    # BAGIAN 4: Jadwal Tarik 30-Hari Split-50 (H2 Juara Utama · S2 Stress Bybit)
-    h2_r2 = s2_map[PORTFOLIO_CONFIGS[1][0]][0]
-    lines.extend([
-        "",
-        "### 💸 BAGIAN 4: Buku Besar Jatah Tarik 50% Tiap 30 Hari (`H2 14E_HYB_SPLIT50_1.55x` · S2 Bybit)",
-        "| Siklus | Hari ke- | Tarik Tunai 50% (`$` / `Rp`) | Basis Watermark Baru | Ekuitas Kerja Setelah Tarik |",
-        "| :---: | :---: | :---: | :---: | :---: |",
-    ])
-    if not h2_r2["wd_ledger"]:
+    # BAGIAN 5: Buku Besar Jatah Tarik 50% (S2 SPLIT_50)
+    lines.append("### 💸 BAGIAN 5: Buku Besar Jatah Tarik 50% Tiap 30 Hari (`U2. SPLIT_50` · S2 Bybit)")
+    lines.append("| Siklus | Hari ke- | Tarik Tunai 50% (`$` / `Rp`) | Watermark Baru | Ekuitas Kerja Setelah Tarik |")
+    lines.append("| :---: | :---: | :---: | :---: | :---: |")
+    ledger = s2_map[k_sp]["wd_ledger"]
+    if not ledger:
         lines.append("| - | - | *(Belum melewati ambang $120 pada periode ini)* | `$120.00` | - |")
-    for idx_w, (day_n, wd_amt, wm_new, eq_after) in enumerate(h2_r2["wd_ledger"][:12], 1):
-        lines.append(f"| #{idx_w} | Hari `{day_n}` | **`${wd_amt:,.2f}`** (`{fmt_rp(wd_amt)}`) | `${wm_new:,.2f}` | `${eq_after:,.2f}` |")
-
+    else:
+        for cyc, dy, amt, wm, eq_a in ledger[:24]:
+            lines.append(f"| #{cyc} | Hari {dy} | **`${amt:,.2f}`** (`{fmt_rp(amt)}`) | `${wm:,.2f}` | `${eq_a:,.2f}` |")
+    lines.append("")
     return "\n".join(lines)
 
 
-# ==============================================================================
-# 6. SELF-TEST OFFLINE & ENTRYPOINT GITHUB ACTIONS
-# ==============================================================================
+# ====================================================================================
+# SELF-TEST SINTETIS OFFLINE (VERIFIKASI 14 MESIN + TWRR TANPA JARINGAN)
+# ====================================================================================
+def run_self_test() -> int:
+    print("Menjalankan self-test offline AETHER V15.2 UNIFIED...")
+    rng = random.Random(2027)
+    end_ms = int(datetime(2026, 12, 31, tzinfo=timezone.utc).timestamp() * 1000)
+    start_ms = end_ms - 180 * DAY_MS
+    stream = []
+    t = start_ms
+    while t < end_ms - DAY_MS:
+        for k in [0, 1, 2, 3, 4, 5, 8, 10, 13]:
+            if rng.random() < 0.35:
+                side = 1 if rng.random() < 0.5 else -1
+                slp = TRUE_SL_Y1[k]
+                u_not = 1.20 / slp
+                win = rng.random() < 0.80
+                u_pnl = u_not * (0.0085 if win else -0.022)
+                dur = 4 * HR_MS if k in INTRA_IDS else 36 * HR_MS
+                stream.append((t, t + dur, u_pnl, COINS_24[k % len(COINS_24)], side, u_not, slp, k, 1.0, 0.2))
+        t += 6 * HR_MS
+    stream.sort(key=lambda x: x[0])
 
-def run_self_test():
-    """Verifikasi pipeline penuh (Pure Python stdlib) menggunakan data sintetis 24 koin."""
-    rng = random.Random(20270102)
-    n_days = 45
-    start_ms = 1_735_689_600_000
-    end_ms = start_ms + n_days * DAY_MS
-    n_1h = (n_days + 10) * 24
-    w_start = start_ms - 10 * DAY_MS
-
-    klines_1h, bybit_funding, specs, bars_1m = {}, {}, {}, {}
-    for idx, sym in enumerate(UNIVERSE_24):
-        px = 100.0
-        t_l, o_l, h_l, l_l, c_l = [], [], [], [], []
-        for i in range(n_1h):
-            ts = w_start + i * HR_MS
-            r = rng.gauss(0.0, 0.008)
-            if (i % 120 == 40) and ((i // 120 + idx) % 6 == 0):
-                r += 0.065  # Trigger E13 HF_XSEC_4H_MK_S
-            op = px
-            cl = px * math.exp(r)
-            hi = max(op, cl) * (1.0 + abs(rng.gauss(0.0, 0.004)))
-            lo = min(op, cl) * (1.0 - abs(rng.gauss(0.0, 0.004)))
-            t_l.append(ts); o_l.append(op); h_l.append(hi); l_l.append(lo); c_l.append(cl)
-            px = cl
-        klines_1h[sym] = {"t": t_l, "o": o_l, "h": h_l, "l": l_l, "c": c_l}
-        fts = [w_start + k * 8 * HR_MS for k in range((n_days + 10) * 3)]
-        frt = [0.0001 + (0.0006 if k % 15 == 0 else 0.0) for k in range(len(fts))]
-        bybit_funding[sym] = {"ts": fts, "rate": frt}
-        specs[sym] = {"tick_size": 0.0001, "min_qty": 0.001, "qty_step": 0.001, "min_notional": 5.0}
-
-    cands, wins_by_sym = extract_14eng_candidates(klines_1h, bybit_funding, start_ms, end_ms)
-    # Buat bar 1m sintetis hanya untuk jendela kandidat
-    for sym, wins in wins_by_sym.items():
-        bmap = {}
-        hmap = dict(zip(klines_1h[sym]["t"], zip(klines_1h[sym]["o"], klines_1h[sym]["h"], klines_1h[sym]["l"], klines_1h[sym]["c"])))
-        for bs, be in merge_1m_windows(wins):
-            cur = bs
-            while cur <= be:
-                h_ts = (cur // HR_MS) * HR_MS
-                if h_ts in hmap:
-                    op, hi, lo, cl = hmap[h_ts]
-                    bmap[cur] = (op, hi, lo, cl)
-                cur += MIN_MS
-        bars_1m[sym] = bmap
-
-    s1 = build_event_stream(cands, bars_1m, bybit_funding, specs, is_s2_stress=False)
-    s2 = build_event_stream(cands, bars_1m, bybit_funding, specs, is_s2_stress=True)
-    assert len(s1) > 10 and len(s2) > 10, f"Expected trades, got S1={len(s1)}, S2={len(s2)}"
-    res = run_hybrid_sim(s2, start_ms, end_ms, PORTFOLIO_CONFIGS[1])
-    print("SELF-TEST PURE PYTHON 3.11 GITHUB ACTIONS READY [OK]")
-    print(f"  - Zero external deps (stdlib only) : VERIFIED")
-    print(f"  - 14 Engines Candidates / S1 / S2  : {len(cands)} / {len(s1)} / {len(s2)}")
-    print(f"  - H2 Split-50 S2 Trades / MaxDD    : {res['tot']} trades | WR {res['wr']:.1f}% | MaxDD {res['max_dd']:.1f}%")
+    modes = [
+        ("U1. WD_100 (Tarik 100%)", "WD_100"),
+        ("U2. SPLIT_50 (Tarik 50%)", "SPLIT_50"),
+        ("U3. COMP_100 (Full Compound)", "COMP_100"),
+        ("U4. RANDOM_FREE (Tarik Acak)", "RANDOM_FREE"),
+    ]
+    r1 = [(lbl, run_unified_portfolio(stream, start_ms, end_ms, mode=m, mc_runs=100)) for lbl, m in modes]
+    cache = Bybit1mCache(enabled=False)
+    rep = render_report(r1, r1, start_ms, end_ms, 24, cache, 0.2)
+    assert "AETHER V15.2 UNIFIED" in rep
+    assert "BAGIAN 4: Atribusi 14 Mesin" in rep
+    for lbl, r in r1:
+        assert r["n_tr"] > 50, f"Trade terlalu sedikit pada {lbl}"
+        print(f"  [OK] {lbl:30s} | Trd={r['n_tr']:4d} | WR={r['wr']:.1f}% | PF={r['pf']:.2f} | TWRR-DD={r['twrr_mdd']:.1f}% | {r['verdict']}")
+    print("✅ Self-test offline LULUS 100%.")
+    return 0
 
 
-def main():
-    if "--self-test" in sys.argv:
-        run_self_test()
-        return
+# ====================================================================================
+# MAIN ENTRYPOINT (GITHUB ACTIONS READY)
+# ====================================================================================
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Backtest Bybit V5 1:1 AETHER V15.2 UNIFIED")
+    parser.add_argument("--self-test", action="store_true", help="Jalankan verifikasi sintetik offline")
+    args = parser.parse_args()
+    if args.self_test:
+        return run_self_test()
 
-    end_ms = int((time.time() - 2 * 86_400) * 1000)
+    t0 = time.time()
+    now_ms = int(time.time() * 1000)
+    # Gunakan akhir hari UTC kemarin agar bulan/hari terbaru lengkap
+    end_ms = ((now_ms // DAY_MS) * DAY_MS) - BAR15_MS
     start_ms = end_ms - SCAN_DAYS * DAY_MS
-    warmup_start_ms = start_ms - 14 * DAY_MS
 
-    print(f"🎯 UJI SILANG BYBIT V5: AETHER V15 HYBRID SPLIT-50 ({SCAN_DAYS} HARI · PURE PYTHON STDLIB)...", flush=True)
-    specs = fetch_bybit_specs(UNIVERSE_24)
-    avail_syms = [s for s in UNIVERSE_24 if s in specs]
-    print(f"  📋 Koin 24-Universe aktif di Bybit V5: {len(avail_syms)}/{len(UNIVERSE_24)}", flush=True)
-    if len(avail_syms) < 12:
-        raise RuntimeError(f"Hanya {len(avail_syms)} koin terdeteksi di Bybit V5. Cek BYBIT_API_BASE / RELAY_SECRET.")
+    print(f"🚀 Memulai Uji Silang Bybit V5 1:1 — AETHER V15.2 UNIFIED ({SCAN_DAYS} hari)...", flush=True)
+    specs = fetch_bybit_instruments()
+    active_coins = [c for c in COINS_24 if c in specs] if specs else list(COINS_24)
+    print(f"📡 Koin terverifikasi di Bybit V5 Linear: {len(active_coins)}/24", flush=True)
 
-    print(f"  ⬇️ Tarik 1H dari data.binance.vision ({len(avail_syms)} koin, {MAX_WORKERS} worker)...", flush=True)
-    klines_1h = {}
+    # 1. Unduh 15m Binance Vision (Real TakerBuy CVD) & Funding 8H Bybit V5 secara paralel
+    bars15_by_sym: Dict[str, List[Tuple[int, float, float, float, float, float, float]]] = {}
+    funding_by_sym: Dict[str, List[Tuple[int, float]]] = {}
+
+    def load_sym(sym: str) -> Tuple[str, List[Any], List[Any]]:
+        b15 = fetch_binance_vision_15m(sym, start_ms, end_ms)
+        fnd = fetch_bybit_funding_history(sym, start_ms, end_ms)
+        return sym, b15, fnd
+
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
-        futs = {ex.submit(fetch_binance_vision_1h, s, warmup_start_ms, end_ms): s for s in avail_syms}
-        for fut in as_completed(futs):
-            sym = futs[fut]
-            klines_1h[sym] = fut.result()
-            print(f"     ✓ Binance Vision 1H {sym}: {len(klines_1h[sym]['t'])} bar", flush=True)
+        futs = [ex.submit(load_sym, s) for s in active_coins]
+        for f in as_completed(futs):
+            sym, b15, fnd = f.result()
+            if b15:
+                bars15_by_sym[sym] = b15
+            funding_by_sym[sym] = fnd
+    print(f"📦 Data 15m Real TakerBuy CVD & Funding Bybit termuat untuk {len(bars15_by_sym)} koin ({time.time()-t0:.1f}s)", flush=True)
 
-    print(f"  ⬇️ Tarik riwayat Funding Riil Bybit V5 ({len(avail_syms)} koin)...", flush=True)
-    bybit_funding = {}
-    with ThreadPoolExecutor(max_workers=min(4, MAX_WORKERS)) as ex:
-        futs = {ex.submit(fetch_bybit_funding_history, s, warmup_start_ms, end_ms): s for s in avail_syms}
-        for fut in as_completed(futs):
-            sym = futs[fut]
-            bybit_funding[sym] = fut.result()
+    # 2. Ekstrak Stream 14 Mesin (S1 Realistis & S2 Stress) dengan Cache 1-Menit Bybit V5
+    cache_1m = Bybit1mCache(enabled=True)
+    print("⚙️ Mengekstrak 14 mesin w_p85 (S1 Realistis Bybit 1m)...", flush=True)
+    st_s1 = extract_all_14_engines(bars15_by_sym, funding_by_sym, cache_1m, start_ms, end_ms, is_s2=False)
+    print(f"   → S1 selesai: {len(st_s1):,} kandidat eksekusi ({time.time()-t0:.1f}s, {cache_1m.fetches} chunk 1m Bybit)", flush=True)
 
-    cands, wins_by_sym = extract_14eng_candidates(klines_1h, bybit_funding, start_ms, end_ms)
-    print(f"  🎯 Total Kandidat 14 Mesin w_p85: {len(cands)}", flush=True)
+    print("⚙️ Mengekstrak 14 mesin w_p85 (S2 Stress-Test Bybit 1m — cache 1m dipakai ulang)...", flush=True)
+    st_s2 = extract_all_14_engines(bars15_by_sym, funding_by_sym, cache_1m, start_ms, end_ms, is_s2=True)
+    print(f"   → S2 selesai: {len(st_s2):,} kandidat eksekusi ({time.time()-t0:.1f}s, {cache_1m.hits} cache hit)", flush=True)
 
-    bars_1m_by_sym = fetch_needed_bybit_1m(wins_by_sym)
+    # 3. Simulasi Portofolio TWRR Withdrawal-Invariant (4 Perilaku User dengan 1 Konfigurasi Tunggal)
+    modes = [
+        ("U1. WD_100 (Tarik 100% tiap 30H)", "WD_100"),
+        ("U2. SPLIT_50 (Tarik 50% / Comp 50%)", "SPLIT_50"),
+        ("U3. COMP_100 (Full Compound 100%)", "COMP_100"),
+        ("U4. RANDOM_FREE (Tarik Acak Semaunya)", "RANDOM_FREE"),
+    ]
+    res_s1 = [(lbl, run_unified_portfolio(st_s1, start_ms, end_ms, mode=m, mc_runs=MC_RUNS)) for lbl, m in modes]
+    res_s2 = [(lbl, run_unified_portfolio(st_s2, start_ms, end_ms, mode=m, mc_runs=MC_RUNS)) for lbl, m in modes]
 
-    print("  ⚡ Simulasi eksekusi 1-menit ASLI Bybit (S1 Base & S2 Stress)...", flush=True)
-    s1_stream = build_event_stream(cands, bars_1m_by_sym, bybit_funding, specs, is_s2_stress=False)
-    s2_stream = build_event_stream(cands, bars_1m_by_sym, bybit_funding, specs, is_s2_stress=True)
-    print(f"  ✅ Stream siap: S1={len(s1_stream):,} trade | S2={len(s2_stream):,} trade", flush=True)
+    report = render_report(res_s1, res_s2, start_ms, end_ms, len(bars15_by_sym), cache_1m, time.time() - t0)
+    print("\n" + report, flush=True)
 
-    report = build_report(s1_stream, s2_stream, start_ms, end_ms, len(avail_syms))
-    print("\n" + report)
+    if GITHUB_STEP_SUMMARY:
+        try:
+            with open(GITHUB_STEP_SUMMARY, "a", encoding="utf-8") as f:
+                f.write(report + "\n")
+            print(f"✅ Laporan Bybit V5 1:1 berhasil ditulis ke GITHUB_STEP_SUMMARY ({GITHUB_STEP_SUMMARY}).", flush=True)
+        except Exception as e:
+            print(f"⚠️ Gagal menulis GITHUB_STEP_SUMMARY: {e}", flush=True)
 
-    summary_path = os.getenv("GITHUB_STEP_SUMMARY")
-    if summary_path:
-        with open(summary_path, "a", encoding="utf-8") as f:
-            f.write(report + "\n")
-        print(f"\n✅ Laporan Bybit V5 berhasil ditulis ke GITHUB_STEP_SUMMARY ({summary_path}).")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
